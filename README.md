@@ -1,18 +1,12 @@
 # Iris Lite · Local image generation with limited memory
 
-Iris Lite makes local image generation practical on laptops and desktops with
-limited RAM or VRAM. It is a fork of [Iris](https://github.com/antirez/iris.c).
-It keeps upstream's C inference engine and uses the GPU when available. On
-discrete GPUs, it keeps model weights resident when there is room and streams
-blocks when memory is tight. On CPU, memory-mapped weights and optional BLAS
-provide a path for machines without a supported GPU.
-
-FLUX.2 Klein 4B and Z-Image Turbo BF16 have completed 1024×1024 generation on
-tested NVIDIA GPUs with 8 and 16 GiB of VRAM. These are measured configurations.
-Memory needs depend on the model, resolution, reference images, and free memory
-at runtime. Lower VRAM targets and integrated GPU acceleration are areas for
-future experiments. See the [benchmark and integration notes](CUDA_UPSTREAM_COMPARISON.md#integration-on-2026-11-29)
-and the [low-memory roadmap](LOW_MEMORY_ROADMAP.md).
+> [!NOTE]
+> Iris Lite makes local image generation practical on laptops and desktops with
+> limited RAM or VRAM. It is a fork of [Iris](https://github.com/antirez/iris.c).
+> It keeps upstream's C inference engine and uses the GPU when available. On
+> discrete GPUs, it keeps model weights resident when there is room and streams
+> blocks when memory is tight. On CPU, memory-mapped weights and optional BLAS
+> provide a path for machines without a supported GPU.
 
 Supported model families:
 
