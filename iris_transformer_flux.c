@@ -15,6 +15,9 @@
 
 #include "iris.h"
 #include "iris_kernels.h"
+#ifdef USE_CUDA_OFFLOAD
+#include "iris_cuda_offload.h"
+#endif
 #include "iris_safetensors.h"
 #ifdef IRIS_DEV
 #include "iris_dev.h"
@@ -541,17 +544,17 @@ static int load_double_block_weights(double_block_t *b, safetensors_file_t **fil
     /* Image Q, K, V projections - skip f32 if bf16 available */
     snprintf(name, sizeof(name), "transformer_blocks.%d.attn.to_q.weight", idx);
     if (use_bf16) b->img_q_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!use_bf16) b->img_q_weight = mmap_get_f32(files, num_files, name);
+    if (!b->img_q_weight_bf16) b->img_q_weight = mmap_get_f32(files, num_files, name);
     snprintf(name, sizeof(name), "transformer_blocks.%d.attn.to_k.weight", idx);
     if (use_bf16) b->img_k_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!use_bf16) b->img_k_weight = mmap_get_f32(files, num_files, name);
+    if (!b->img_k_weight_bf16) b->img_k_weight = mmap_get_f32(files, num_files, name);
     snprintf(name, sizeof(name), "transformer_blocks.%d.attn.to_v.weight", idx);
     if (use_bf16) b->img_v_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!use_bf16) b->img_v_weight = mmap_get_f32(files, num_files, name);
+    if (!b->img_v_weight_bf16) b->img_v_weight = mmap_get_f32(files, num_files, name);
 
     snprintf(name, sizeof(name), "transformer_blocks.%d.attn.to_out.0.weight", idx);
     if (use_bf16) b->img_proj_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!use_bf16) b->img_proj_weight = mmap_get_f32(files, num_files, name);
+    if (!b->img_proj_weight_bf16) b->img_proj_weight = mmap_get_f32(files, num_files, name);
 
     /* Image FFN - linear_in contains gate and up fused - skip f32 if bf16 available */
     snprintf(name, sizeof(name), "transformer_blocks.%d.ff.linear_in.weight", idx);
@@ -562,7 +565,8 @@ static int load_double_block_weights(double_block_t *b, safetensors_file_t **fil
             b->img_mlp_gate_weight_bf16 = ff_in_bf16;
             b->img_mlp_up_weight_bf16 = ff_in_bf16 + (size_t)mlp * h;
         }
-    } else {
+    }
+    if (!b->img_mlp_gate_weight_bf16) {
         float *ff_in = mmap_get_f32(files, num_files, name);
         if (ff_in) {
             b->img_mlp_gate_weight = malloc(mlp * h * sizeof(float));
@@ -575,7 +579,7 @@ static int load_double_block_weights(double_block_t *b, safetensors_file_t **fil
 
     snprintf(name, sizeof(name), "transformer_blocks.%d.ff.linear_out.weight", idx);
     if (use_bf16) b->img_mlp_down_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!use_bf16) b->img_mlp_down_weight = mmap_get_f32(files, num_files, name);
+    if (!b->img_mlp_down_weight_bf16) b->img_mlp_down_weight = mmap_get_f32(files, num_files, name);
 
     /* Text stream - QK norm weights (always f32) */
     snprintf(name, sizeof(name), "transformer_blocks.%d.attn.norm_added_q.weight", idx);
@@ -586,17 +590,17 @@ static int load_double_block_weights(double_block_t *b, safetensors_file_t **fil
     /* Text Q, K, V projections - skip f32 if bf16 available */
     snprintf(name, sizeof(name), "transformer_blocks.%d.attn.add_q_proj.weight", idx);
     if (use_bf16) b->txt_q_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!use_bf16) b->txt_q_weight = mmap_get_f32(files, num_files, name);
+    if (!b->txt_q_weight_bf16) b->txt_q_weight = mmap_get_f32(files, num_files, name);
     snprintf(name, sizeof(name), "transformer_blocks.%d.attn.add_k_proj.weight", idx);
     if (use_bf16) b->txt_k_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!use_bf16) b->txt_k_weight = mmap_get_f32(files, num_files, name);
+    if (!b->txt_k_weight_bf16) b->txt_k_weight = mmap_get_f32(files, num_files, name);
     snprintf(name, sizeof(name), "transformer_blocks.%d.attn.add_v_proj.weight", idx);
     if (use_bf16) b->txt_v_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!use_bf16) b->txt_v_weight = mmap_get_f32(files, num_files, name);
+    if (!b->txt_v_weight_bf16) b->txt_v_weight = mmap_get_f32(files, num_files, name);
 
     snprintf(name, sizeof(name), "transformer_blocks.%d.attn.to_add_out.weight", idx);
     if (use_bf16) b->txt_proj_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!use_bf16) b->txt_proj_weight = mmap_get_f32(files, num_files, name);
+    if (!b->txt_proj_weight_bf16) b->txt_proj_weight = mmap_get_f32(files, num_files, name);
 
     /* Text FFN - skip f32 if bf16 available */
     snprintf(name, sizeof(name), "transformer_blocks.%d.ff_context.linear_in.weight", idx);
@@ -607,7 +611,8 @@ static int load_double_block_weights(double_block_t *b, safetensors_file_t **fil
             b->txt_mlp_gate_weight_bf16 = txt_ff_in_bf16;
             b->txt_mlp_up_weight_bf16 = txt_ff_in_bf16 + (size_t)mlp * h;
         }
-    } else {
+    }
+    if (!b->txt_mlp_gate_weight_bf16) {
         float *txt_ff_in = mmap_get_f32(files, num_files, name);
         if (txt_ff_in) {
             b->txt_mlp_gate_weight = malloc(mlp * h * sizeof(float));
@@ -620,7 +625,7 @@ static int load_double_block_weights(double_block_t *b, safetensors_file_t **fil
 
     snprintf(name, sizeof(name), "transformer_blocks.%d.ff_context.linear_out.weight", idx);
     if (use_bf16) b->txt_mlp_down_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!use_bf16) b->txt_mlp_down_weight = mmap_get_f32(files, num_files, name);
+    if (!b->txt_mlp_down_weight_bf16) b->txt_mlp_down_weight = mmap_get_f32(files, num_files, name);
 
     return 0;
 }
@@ -687,12 +692,12 @@ static int load_single_block_weights(single_block_t *b, safetensors_file_t **fil
     /* Fused QKV+MLP input projection - skip f32 if bf16 available */
     snprintf(name, sizeof(name), "single_transformer_blocks.%d.attn.to_qkv_mlp_proj.weight", idx);
     if (use_bf16) b->qkv_mlp_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!use_bf16) b->qkv_mlp_weight = mmap_get_f32(files, num_files, name);
+    if (!b->qkv_mlp_weight_bf16) b->qkv_mlp_weight = mmap_get_f32(files, num_files, name);
 
     /* Fused attn out + MLP down projection - skip f32 if bf16 available */
     snprintf(name, sizeof(name), "single_transformer_blocks.%d.attn.to_out.weight", idx);
     if (use_bf16) b->proj_mlp_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!use_bf16) b->proj_mlp_weight = mmap_get_f32(files, num_files, name);
+    if (!b->proj_mlp_weight_bf16) b->proj_mlp_weight = mmap_get_f32(files, num_files, name);
 
     return 0;
 }
@@ -5522,13 +5527,15 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char 
         return NULL;
     }
 
-    /* Enable bf16 mode if Metal GPU is available */
+    /* Keep compact weights for device projections in mmap mode. */
 #ifdef USE_METAL
     tf->use_bf16 = iris_metal_available();
     if (tf->use_bf16) {
         if (iris_verbose)
             fprintf(stderr, "Using bf16 weights for GPU acceleration (mmap mode)\n");
     }
+#elif defined(USE_CUDA_OFFLOAD)
+    tf->use_bf16 = iris_cuda_offload_available();
 #else
     tf->use_bf16 = 0;
 #endif

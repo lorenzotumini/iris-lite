@@ -28,8 +28,8 @@ record the tested configurations and remaining validation gaps.
 
 - The [Jarvis baseline](LAPTOP_BENCHMARKS.md) measures the laptop's 2 GiB MX330,
   Intel Iris Plus, and CPU OpenBLAS on three FLUX.2 and Qwen3 projections.
-  Prototype selective MX330 offload with BF16 weights widened to FP32 on the
-  device. Measure smaller matrices before setting an offload threshold.
+  The first WSL build offloads large BF16 projections and widens weights to
+  FP32 on the MX330. Measure smaller matrices to tune its cutoff.
 - Compare full 256×256 FLUX.2 generation against CPU OpenBLAS once the
   checkpoint is available on Jarvis. Measure stage times and peak RAM and VRAM.
 - The older Intel iGPU produced mixed DirectML FP32 results. Explore other

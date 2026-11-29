@@ -22,7 +22,7 @@ LIB = libiris.a
 # Debug build flags
 DEBUG_CFLAGS = -Wall -Wextra -g -O0 -DDEBUG -fsanitize=address
 
-.PHONY: all clean debug lib install info test pngtest help generic blas mps cuda rocm
+.PHONY: all clean debug lib install info test pngtest help generic blas mps cuda cuda-offload rocm
 .NOTPARALLEL: mps
 
 # Default: show available targets
@@ -35,6 +35,7 @@ help:
 	@echo "  make generic  - Pure C, no dependencies (slow)"
 	@echo "  make blas     - With BLAS acceleration (~30x faster)"
 	@echo "  make cuda     - NVIDIA GPU (CUDA toolkit)"
+	@echo "  make cuda-offload - OpenBLAS with experimental FP32 CUDA projections"
 	@echo "  make rocm     - AMD GPU (ROCm/HIP)"
 ifeq ($(UNAME_S),Darwin)
 ifeq ($(UNAME_M),arm64)
@@ -92,6 +93,17 @@ cuda: clean
 		DEV_LDFLAGS="-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ $(DEV_BLAS_LIBS)"
 	@echo ""
 	@echo "Built with CUDA backend"
+
+# Keep the inference pipeline on CPU and offload large projections.
+cuda-offload: clean
+	@$(MAKE) --no-print-directory $(TARGET) DEV_OBJS=iris_cuda_offload.o \
+		CFLAGS="$(CFLAGS_BASE) -DUSE_BLAS -DUSE_OPENBLAS -DUSE_CUDA_OFFLOAD -I/usr/include/openblas" \
+		DEV_CC="$(NVCC) -O3 -arch=$(or $(GPU_ARCH),sm_61) -x cu" \
+		DEV_LDFLAGS="-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ -lopenblas"
+	@echo "Built with OpenBLAS and experimental CUDA offload"
+
+iris_cuda_offload.o: iris_cuda_offload.cu iris_cuda_offload.h
+	$(DEV_CC) -c -o $@ $<
 
 rocm: clean
 	@$(MAKE) --no-print-directory $(TARGET) DEV_OBJS=iris_cuda.o CFLAGS="$(DEV_CFLAGS)" \
@@ -189,7 +201,7 @@ install: $(TARGET) $(LIB)
 	install -m 644 iris_kernels.h /usr/local/include/
 
 clean:
-	rm -f $(OBJS) $(CLI_OBJS) *.mps.o iris_metal.o iris_dev_metal.o iris_cuda.o main.o $(TARGET) $(LIB)
+	rm -f $(OBJS) $(CLI_OBJS) *.mps.o iris_metal.o iris_dev_metal.o iris_cuda.o iris_cuda_offload.o main.o $(TARGET) $(LIB)
 	rm -f iris_shaders_source.h
 
 info:
@@ -213,16 +225,16 @@ endif
 # Dependencies
 # =============================================================================
 iris.o: iris.c iris.h iris_kernels.h iris_safetensors.h iris_qwen3.h
-iris_kernels.o: iris_kernels.c iris_kernels.h
+iris_kernels.o: iris_kernels.c iris_kernels.h iris_cuda_offload.h
 iris_tokenizer.o: iris_tokenizer.c iris.h
 iris_vae.o: iris_vae.c iris.h iris_kernels.h
-iris_transformer_flux.o: iris_transformer_flux.c iris.h iris_kernels.h iris_safetensors.h iris_dev.h
+iris_transformer_flux.o: iris_transformer_flux.c iris.h iris_kernels.h iris_safetensors.h iris_dev.h iris_cuda_offload.h
 iris_transformer_zimage.o: iris_transformer_zimage.c iris.h iris_kernels.h iris_safetensors.h iris_dev.h
 iris_transformer_flux3.o: iris_transformer_flux3.c iris.h iris_kernels.h iris_safetensors.h iris_dev.h
 iris_sample.o: iris_sample.c iris.h iris_kernels.h
 iris_image.o: iris_image.c iris.h
 iris_safetensors.o: iris_safetensors.c iris_safetensors.h
-iris_qwen3.o: iris_qwen3.c iris_qwen3.h iris_safetensors.h
+iris_qwen3.o: iris_qwen3.c iris_qwen3.h iris_safetensors.h iris_cuda_offload.h
 iris_qwen3_tokenizer.o: iris_qwen3_tokenizer.c iris_qwen3.h
 terminals.o: terminals.c terminals.h iris.h
 iris_cli.o: iris_cli.c iris_cli.h iris.h iris_qwen3.h embcache.h linenoise.h terminals.h

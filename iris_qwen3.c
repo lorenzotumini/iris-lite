@@ -12,6 +12,9 @@
 #include "iris_qwen3.h"
 #include "iris_safetensors.h"
 #include "iris_kernels.h"
+#ifdef USE_CUDA_OFFLOAD
+#include "iris_cuda_offload.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -149,7 +152,7 @@ struct qwen3_model {
 
 /* Forward declarations for mmap streaming mode */
 static int load_layer_weights(qwen3_layer_t *layer, safetensors_file_t **files,
-                              int num_files, const char *prefix, int layer_idx);
+                              int num_files, const char *prefix, int layer_idx, int map_bf16);
 #ifdef USE_METAL
 static int load_layer_weights_small_f32(qwen3_layer_t *layer, safetensors_file_t **files,
                                         int num_files, const char *prefix, int layer_idx);
@@ -202,6 +205,13 @@ static void qwen3_linear(float *y, const float *x, const float *W,
     }
 #endif
 }
+
+static void qwen3_project(float *y, const float *x, const float *weight,
+                           const uint16_t *bf16, int rows, int in, int out) {
+    if (bf16) iris_linear_nobias_bf16(y, x, bf16, rows, in, out);
+    else qwen3_linear(y, x, weight, rows, in, out);
+}
+
 
 static void qwen3_rms_norm(float *out, const float *x, const float *weight,
                            int seq_len, int hidden, float eps) {
@@ -379,12 +389,12 @@ static void qwen3_attention_forward(qwen3_model_t *model, qwen3_layer_t *layer,
     float scale = 1.0f / sqrtf((float)head_dim);
 
     /* Q, K, V projections */
-    qwen3_linear(model->q_buf, model->norm_buf, layer->attn.q_proj_weight,
-                 seq_len, hidden, q_dim);
-    qwen3_linear(model->k_buf, model->norm_buf, layer->attn.k_proj_weight,
-                 seq_len, hidden, kv_dim);
-    qwen3_linear(model->v_buf, model->norm_buf, layer->attn.v_proj_weight,
-                 seq_len, hidden, kv_dim);
+    qwen3_project(model->q_buf, model->norm_buf, layer->attn.q_proj_weight,
+                  layer->attn.q_proj_weight_bf16, seq_len, hidden, q_dim);
+    qwen3_project(model->k_buf, model->norm_buf, layer->attn.k_proj_weight,
+                  layer->attn.k_proj_weight_bf16, seq_len, hidden, kv_dim);
+    qwen3_project(model->v_buf, model->norm_buf, layer->attn.v_proj_weight,
+                  layer->attn.v_proj_weight_bf16, seq_len, hidden, kv_dim);
 
     /* Q/K RMS normalization (per-head) */
     qwen3_head_rms_norm(model->q_buf, model->q_buf, layer->attn.q_norm_weight,
@@ -496,8 +506,8 @@ static void qwen3_attention_forward(qwen3_model_t *model, qwen3_layer_t *layer,
 output_proj:
 #endif
     /* Output projection */
-    qwen3_linear(model->hidden_state, model->attn_out, layer->attn.o_proj_weight,
-                 seq_len, q_dim, hidden);
+    qwen3_project(model->hidden_state, model->attn_out, layer->attn.o_proj_weight,
+                  layer->attn.o_proj_weight_bf16, seq_len, q_dim, hidden);
 }
 
 /* ========================================================================
@@ -512,17 +522,17 @@ static void qwen3_mlp_forward(qwen3_model_t *model, qwen3_layer_t *layer, int se
     int intermediate = model->intermediate_size;
 
     /* Gate and Up projections */
-    qwen3_linear(model->mlp_gate, model->norm_buf, layer->mlp.gate_proj_weight,
-                 seq_len, hidden, intermediate);
-    qwen3_linear(model->mlp_up, model->norm_buf, layer->mlp.up_proj_weight,
-                 seq_len, hidden, intermediate);
+    qwen3_project(model->mlp_gate, model->norm_buf, layer->mlp.gate_proj_weight,
+                  layer->mlp.gate_proj_weight_bf16, seq_len, hidden, intermediate);
+    qwen3_project(model->mlp_up, model->norm_buf, layer->mlp.up_proj_weight,
+                  layer->mlp.up_proj_weight_bf16, seq_len, hidden, intermediate);
 
     /* SwiGLU: silu(gate) * up - fused for better performance */
     iris_silu_mul(model->mlp_gate, model->mlp_up, seq_len * intermediate);
 
     /* Down projection */
-    qwen3_linear(model->mlp_out, model->mlp_gate, layer->mlp.down_proj_weight,
-                 seq_len, intermediate, hidden);
+    qwen3_project(model->mlp_out, model->mlp_gate, layer->mlp.down_proj_weight,
+                  layer->mlp.down_proj_weight_bf16, seq_len, intermediate, hidden);
 }
 
 /* ========================================================================
@@ -1147,6 +1157,11 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
     }
 #endif
 
+    int map_bf16 = 0;
+#ifdef USE_CUDA_OFFLOAD
+    map_bf16 = model->use_mmap && iris_cuda_offload_available();
+#endif
+
     for (int layer_idx = 0; layer_idx <= last_layer; layer_idx++) {
         /* In mmap mode, load layer weights on-demand */
         if (model->use_mmap) {
@@ -1164,7 +1179,8 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
             } else
 #endif
             {
-                if (load_layer_weights(&model->layers[layer_idx], model->sf_files, model->num_sf_files, model->prefix, layer_idx) != 0) {
+                if (load_layer_weights(&model->layers[layer_idx], model->sf_files, model->num_sf_files, model->prefix, layer_idx, map_bf16) != 0) {
+                    free_layer_weights(&model->layers[layer_idx]);
                     fprintf(stderr, "Failed to load layer %d weights\n", layer_idx);
                     return NULL;
                 }
@@ -1238,7 +1254,7 @@ static float *load_tensor(safetensors_file_t **files, int num_files, const char 
     return NULL;
 }
 
-#if defined(USE_METAL) || defined(QWEN3_DEV)
+#if defined(USE_METAL) || defined(QWEN3_DEV) || defined(USE_CUDA_OFFLOAD)
 /* Helper to load bf16 tensor directly (zero-copy from mmap region) */
 static uint16_t *load_tensor_bf16(safetensors_file_t **files, int num_files, const char *name) {
     for (int f = 0; f < num_files; f++) {
@@ -1278,8 +1294,23 @@ static int load_layer_weights_small_f32(qwen3_layer_t *layer, safetensors_file_t
 }
 #endif
 
+static int load_projection(safetensors_file_t **files, int num_files, const char *name,
+                            int map_bf16, float **f32, uint16_t **bf16) {
+#ifdef USE_CUDA_OFFLOAD
+    if (map_bf16) {
+        *bf16 = load_tensor_bf16(files, num_files, name);
+        if (*bf16) return 1;
+    }
+#else
+    (void)map_bf16;
+    (void)bf16;
+#endif
+    *f32 = load_tensor(files, num_files, name);
+    return *f32 != NULL;
+}
+
 static int load_layer_weights(qwen3_layer_t *layer, safetensors_file_t **files,
-                              int num_files, const char *prefix, int layer_idx) {
+                              int num_files, const char *prefix, int layer_idx, int map_bf16) {
     char name[256];
 
     /* Input layernorm */
@@ -1292,16 +1323,20 @@ static int load_layer_weights(qwen3_layer_t *layer, safetensors_file_t **files,
 
     /* Attention weights */
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.q_proj.weight", prefix, layer_idx);
-    layer->attn.q_proj_weight = load_tensor(files, num_files, name);
+    if (!load_projection(files, num_files, name, map_bf16, &layer->attn.q_proj_weight,
+                         &layer->attn.q_proj_weight_bf16)) return -1;
 
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.k_proj.weight", prefix, layer_idx);
-    layer->attn.k_proj_weight = load_tensor(files, num_files, name);
+    if (!load_projection(files, num_files, name, map_bf16, &layer->attn.k_proj_weight,
+                         &layer->attn.k_proj_weight_bf16)) return -1;
 
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.v_proj.weight", prefix, layer_idx);
-    layer->attn.v_proj_weight = load_tensor(files, num_files, name);
+    if (!load_projection(files, num_files, name, map_bf16, &layer->attn.v_proj_weight,
+                         &layer->attn.v_proj_weight_bf16)) return -1;
 
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.o_proj.weight", prefix, layer_idx);
-    layer->attn.o_proj_weight = load_tensor(files, num_files, name);
+    if (!load_projection(files, num_files, name, map_bf16, &layer->attn.o_proj_weight,
+                         &layer->attn.o_proj_weight_bf16)) return -1;
 
     /* Q/K norm */
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.q_norm.weight", prefix, layer_idx);
@@ -1312,25 +1347,19 @@ static int load_layer_weights(qwen3_layer_t *layer, safetensors_file_t **files,
 
     /* MLP weights */
     snprintf(name, sizeof(name), "%slayers.%d.mlp.gate_proj.weight", prefix, layer_idx);
-    layer->mlp.gate_proj_weight = load_tensor(files, num_files, name);
+    if (!load_projection(files, num_files, name, map_bf16, &layer->mlp.gate_proj_weight,
+                         &layer->mlp.gate_proj_weight_bf16)) return -1;
 
     snprintf(name, sizeof(name), "%slayers.%d.mlp.up_proj.weight", prefix, layer_idx);
-    layer->mlp.up_proj_weight = load_tensor(files, num_files, name);
+    if (!load_projection(files, num_files, name, map_bf16, &layer->mlp.up_proj_weight,
+                         &layer->mlp.up_proj_weight_bf16)) return -1;
 
     snprintf(name, sizeof(name), "%slayers.%d.mlp.down_proj.weight", prefix, layer_idx);
-    layer->mlp.down_proj_weight = load_tensor(files, num_files, name);
+    if (!load_projection(files, num_files, name, map_bf16, &layer->mlp.down_proj_weight,
+                         &layer->mlp.down_proj_weight_bf16)) return -1;
 
-    /* Check that all required tensors were loaded */
-    if (!layer->input_layernorm_weight || !layer->post_attention_layernorm_weight ||
-        !layer->attn.q_proj_weight || !layer->attn.k_proj_weight ||
-        !layer->attn.v_proj_weight || !layer->attn.o_proj_weight ||
-        !layer->attn.q_norm_weight || !layer->attn.k_norm_weight ||
-        !layer->mlp.gate_proj_weight || !layer->mlp.up_proj_weight ||
-        !layer->mlp.down_proj_weight) {
-        return -1;
-    }
-
-    return 0;
+    return layer->input_layernorm_weight && layer->post_attention_layernorm_weight &&
+           layer->attn.q_norm_weight && layer->attn.k_norm_weight ? 0 : -1;
 }
 
 #ifdef USE_METAL
@@ -1889,7 +1918,7 @@ qwen3_model_t *qwen3_model_load(const char *model_dir) {
 
     /* Load layer weights */
     for (int i = 0; i < model->num_layers; i++) {
-        if (load_layer_weights(&model->layers[i], files, num_files, model->prefix, i) != 0) {
+        if (load_layer_weights(&model->layers[i], files, num_files, model->prefix, i, 0) != 0) {
             fprintf(stderr, "qwen3_model_load: failed to load layer %d\n", i);
             goto error;
         }

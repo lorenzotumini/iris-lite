@@ -125,3 +125,58 @@ preview. A native build also needs compiler and library configuration,
 linking, and image regression tests. The syntax check covered generic C
 compilation, so it provides no native link or CUDA compatibility result for
 the full application.
+
+## First WSL offload implementation
+
+`make cuda-offload` builds the OpenBLAS pipeline with a selective FP32 CUDA
+path for mapped BF16 projections in Qwen3 and FLUX.2. It keeps attention,
+normalization, and VAE on CPU. The GPU reuses one device workspace and a
+pinned host staging buffer of up to 32 MiB. Projections with at least 256 rows
+and about 2.15 billion multiply-accumulate operations are eligible if the
+workspace fits. This cutoff is provisional. The default workspace limit is
+640 MiB. CUDA runtime and cuBLAS allocations use additional device memory.
+
+Jarvis's Ubuntu WSL build used CUDA 12.4 and cuBLAS from NVIDIA's WSL packages,
+extracted under the user's home directory. The Windows driver supplied the
+WSL driver interface. In the build below, adjust `cuda_root` to the CUDA 12
+toolkit location. Keep the runtime libraries and the WSL driver interface on
+the library path when running the program.
+
+```sh
+cuda_root="$HOME/iris-lite-laptop/cuda12-root/usr/local/cuda-12.4"
+export LD_LIBRARY_PATH="$cuda_root/lib64:/usr/lib/wsl/lib"
+make cuda-offload CUDA_HOME="$cuda_root" NVCC="$cuda_root/bin/nvcc"
+```
+
+To exercise the same projection dispatch used in inference with deterministic
+synthetic tensors, reuse the offload build's objects:
+
+```sh
+g++ -O3 -march=native -DIRIS_BENCH_OFFLOAD debug/bench_laptop_gemm.cpp \
+    iris_kernels.o iris_cuda_offload.o -L"$cuda_root/lib64" \
+    -lcublas -lcudart -lopenblas -o /tmp/iris-gemm-offload
+OPENBLAS_NUM_THREADS=8 /tmp/iris-gemm-offload 5
+OPENBLAS_NUM_THREADS=8 IRIS_CUDA_OFFLOAD=0 /tmp/iris-gemm-offload 5
+OPENBLAS_NUM_THREADS=8 IRIS_CUDA_OFFLOAD_MIB=64 /tmp/iris-gemm-offload 5
+```
+
+| Projection | MX330 in WSL | OpenBLAS in the same binary |
+|---|---:|---:|
+| Qwen3 gate | 63.7 ms | 286.3 ms |
+| FLUX.2 fused input | 299.2 ms | 891.9 ms |
+| FLUX.2 fused output | 128.4 ms | 416.9 ms |
+
+These are medians from one run of five calls per shape, with one warmup.
+The GPU path includes copies in both directions and widening on the GPU.
+The OpenBLAS path includes widening on the CPU and allocating its temporary
+FP32 weights. Earlier CPU measurements in this file used a separate benchmark
+with preallocated weights and produced different medians. All three modes
+passed the numerical checks. The normal GPU run reported 18 projections and
+446 MiB peak explicit device workspace. With a 64 MiB limit, all three shapes
+took the OpenBLAS fallback and no projection workspace was allocated.
+
+On the workstation, the hybrid build passed the three FLUX.2 image
+regressions and the Z-Image smoke test. A separate 256×256 FLUX.2 CLI run on
+the RTX 5060 Ti reported 579 CUDA projections and 446 MiB of peak explicit
+device workspace. That run verifies end-to-end dispatch; the Jarvis
+measurements above cover standalone projections.

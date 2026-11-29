@@ -1,4 +1,4 @@
-// OpenBLAS, CUDA and DirectML use identical matrices.
+// OpenBLAS, CUDA, Iris CUDA offload and DirectML use identical matrices.
 // See LAPTOP_BENCHMARKS.md for build commands.
 #include <algorithm>
 #include <chrono>
@@ -9,7 +9,11 @@
 #include <cstring>
 #include <vector>
 
-#ifdef __CUDACC__
+#if defined(IRIS_BENCH_OFFLOAD)
+extern "C" {
+#include "../iris_kernels.h"
+}
+#elif defined(__CUDACC__)
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #elif defined(IRIS_BENCH_DIRECTML)
@@ -120,7 +124,14 @@ static void benchmark(const Shape &s, int repeats) {
     for (size_t i = 0; i < x_count; i++)
         input[i] = (static_cast<int>(i % 251) - 125) * 0.0005f;
 
-#ifdef __CUDACC__
+#ifdef IRIS_BENCH_OFFLOAD
+    std::vector<uint16_t> weights(w_count);
+    fill_weights(weights.data(), w_count);
+    measure(s, "iris-bf16-projection", repeats, [&] {
+        iris_linear_nobias_bf16(output.data(), input.data(), weights.data(), s.rows, s.in, s.out);
+    });
+    verify(s, input, weights.data(), output);
+#elif defined(__CUDACC__)
     cudaStream_t stream;
     cublasHandle_t blas;
     check(cudaStreamCreate(&stream));
@@ -223,7 +234,9 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "Usage: %s [repeats: 1–100]\n", argv[0]);
         return 2;
     }
-#ifdef __CUDACC__
+#ifdef IRIS_BENCH_OFFLOAD
+    iris_verbose = 1;
+#elif defined(__CUDACC__)
     cudaDeviceProp props;
     check(cudaGetDeviceProperties(&props, 0));
     size_t free_bytes, total_bytes;

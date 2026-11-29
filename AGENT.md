@@ -61,6 +61,7 @@ iris_metal.m              - Metal GPU acceleration runtime
 iris_metal.h              - Metal/GPU API surface
 iris_dev.h                - Device (CUDA / ROCm / Metal) compute API
 iris_cuda.cu              - CUDA / ROCm (HIP) implementation of iris_dev.h
+iris_cuda_offload.cu      - Optional FP32 CUDA projections from the OpenBLAS path
 iris_dev_metal.m          - Metal implementation of iris_dev.h
 iris_shaders.metal        - Metal compute kernels
 iris_safetensors.c        - Weight loading
@@ -76,13 +77,15 @@ main.c                    - CLI entry point
 
 # Build Targets
 
-This project implements five targets:
+The project provides these inference build targets:
 - MPS: Apple Silicon GPU path. The transformers use iris_dev.h
   (iris_dev_metal.m); the text encoder and the VAE use iris_metal.m.
 - CUDA / ROCm: NVIDIA / AMD GPU path (iris_dev.h, implemented by iris_cuda.cu,
   one source for nvcc and hipcc). All the transformers, the Qwen3 text
   encoder and the VAE.
 - BLAS: optimized CPU inference via BLAS/OpenBLAS.
+- CUDA offload: experimental OpenBLAS build with selective FP32 GPU
+  projections from mapped BF16 weights. Uses CUDA 12.x for Pascal.
 - generic: pure C fallback, very slow.
 
 # Development Rules

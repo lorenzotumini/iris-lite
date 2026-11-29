@@ -6,6 +6,9 @@
  */
 
 #include "iris_kernels.h"
+#ifdef USE_CUDA_OFFLOAD
+#include "iris_cuda_offload.h"
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -310,6 +313,10 @@ void iris_linear_nobias_bf16(float *y, const float *x, const uint16_t *W_bf16,
                               y, out_dim);
         return;
     }
+#endif
+
+#ifdef USE_CUDA_OFFLOAD
+    if (iris_cuda_offload_linear(y, x, W_bf16, seq_len, in_dim, out_dim)) return;
 #endif
 
     /* Fallback: convert bf16 to f32 and use regular linear */

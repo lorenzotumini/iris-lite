@@ -300,6 +300,7 @@ make generic    # Pure C, no dependencies (slow)
 make blas       # BLAS acceleration (~30x faster)
 make mps        # Apple Silicon Metal GPU (fastest, macOS only)
 make cuda       # NVIDIA GPU (needs the CUDA toolkit, with cuBLAS)
+make cuda-offload  # Experimental OpenBLAS and FP32 CUDA hybrid (Linux/WSL)
 make rocm       # AMD GPU (needs ROCm, with hipBLAS)
 ```
 
@@ -322,6 +323,16 @@ resident or stream them. Final VAE decoding can release the transformer and retr
 on the GPU when memory is tight. The next generation reloads the transformer
 if it was released. Use `-v` to see streaming and decode retry messages. See
 [the CUDA comparison](CUDA_UPSTREAM_COMPARISON.md) for the baseline measurements.
+
+For an older NVIDIA GPU with limited VRAM, try `make cuda-offload`. This
+experimental Linux and WSL build uses CUDA for large projections from mapped
+BF16 weights in Qwen3 and FLUX.2. It widens the weights on the GPU and computes
+in FP32. Other operations run on CPU, and OpenBLAS handles projections that
+fall outside the offload policy or fail to fit. The target defaults to
+`GPU_ARCH=sm_61`, which requires a Pascal-compatible CUDA 12.x toolkit.
+Set `IRIS_CUDA_OFFLOAD_MIB` to change the 640 MiB device workspace budget,
+or `IRIS_CUDA_OFFLOAD=0` to compare against CPU-only inference in the same
+binary. See the [laptop benchmarks](LAPTOP_BENCHMARKS.md) for setup and results.
 
 For `make blas` on Linux, install OpenBLAS first:
 ```bash
