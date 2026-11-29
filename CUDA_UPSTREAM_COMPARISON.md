@@ -15,9 +15,9 @@ No backend integration was implemented during this comparison.
 
 ## Method
 
-Unmodified source snapshots exported with git archive to /tmp, leaving the repository and its existing binary unchanged. CUDA toolkit /opt/cuda, GCC, -O3, native GPU targets sm_86 (3070 Ti) and sm_120 (5060 Ti). Both builds enable OpenBLAS. Fork retains its normal --use_fast_math CUDA flag; upstream retains its normal flags. Each implementation runs sequentially, each image in a fresh process, one preliminary run and one repeat. Same local model weights, prompt "A red apple on a wooden table", seed 123, 4 FLUX.2 steps or 8 Z-Image steps, at 512 and 1024 square. Default mmap behavior. No model downloads.
+Unmodified source snapshots exported with git archive to /tmp, leaving the repository and its existing binary unchanged. CUDA toolkit /opt/cuda, GCC, -O3, native GPU targets sm_86 (8 GiB Ampere) and sm_120 (5060 Ti). Both builds enable OpenBLAS. Fork retains its normal --use_fast_math CUDA flag; upstream retains its normal flags. Each implementation runs sequentially, each image in a fresh process, one preliminary run and one repeat. Same local model weights, prompt "A red apple on a wooden table", seed 123, 4 FLUX.2 steps or 8 Z-Image steps, at 512 and 1024 square. Default mmap behavior. No model downloads.
 
-GPU 0: RTX 3070 Ti, 8192 MiB, also drives desktop (~794 MiB occupied initially).
+GPU 0 was an Ampere GPU with 8192 MiB that also drove the desktop. About 794 MiB was occupied initially.
 GPU 1: RTX 5060 Ti, 16311 MiB, essentially idle initially. Observed PCIe link under load: Gen 4 x8. After the user clarified the preferred GPU, all remaining measurements used GPU 1 exclusively; the primary comparison table below is only GPU 1.
 
 Elapsed wall time includes process startup through output saving. Memory is sampled process VRAM via nvidia-smi approximately every 0.15-0.25 seconds, so short-lived peaks can be missed. Logs also record internal stage times. Repeat means fresh-process repeat, not persistent interactive inference; filesystem caching is not guaranteed, particularly for Z-Image. Runs selecting CPU fallback are terminated at the diagnostic; this does not imply upstream cannot complete on CPU, and their partial elapsed time is not a performance result.
@@ -193,11 +193,11 @@ with variable filesystem caching. VRAM is sampled per process.
 |---|---|---:|---:|---:|
 | FLUX.2 Klein 4B | RTX 5060 Ti 16 GiB | 3.14 s | 6.1 s | 13.35 GiB |
 | Z-Image Turbo BF16 | RTX 5060 Ti 16 GiB | 11.04 s | 49.1 s | 12.38 GiB |
-| FLUX.2 Klein 4B | RTX 3070 Ti 8 GiB | 7.47 s | 10.7 s | 6.48 GiB |
-| Z-Image Turbo BF16 | RTX 3070 Ti 8 GiB | 44.23 s | 59.8 s | 6.28 GiB |
+| FLUX.2 Klein 4B | Ampere, 8 GiB | 7.47 s | 10.7 s | 6.48 GiB |
+| Z-Image Turbo BF16 | Ampere, 8 GiB | 44.23 s | 59.8 s | 6.28 GiB |
 
 All four completed on the GPU. The 5060 Ti ran the Z-Image transformer
-resident and retried GPU VAE decoding after releasing it. The 3070 Ti streamed
+resident and retried GPU VAE decoding after releasing it. The 8 GiB GPU streamed
 Qwen3 and transformer weights on both models. Both CUDA builds and the CPU OpenBLAS build passed all
 three FLUX.2 regression tests. A small synthetic FLUX.3 transformer with
 reference conditioning produced identical GPU output with resident and

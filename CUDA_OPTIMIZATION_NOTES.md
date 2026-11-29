@@ -3,9 +3,11 @@
 For the 2026-10-31 comparison against antirez's CUDA backend on the RTX 5060 Ti
 and the proposed integration work, see [CUDA_UPSTREAM_COMPARISON.md](CUDA_UPSTREAM_COMPARISON.md).
 
-Measured on an RTX 3070 Ti 8 GiB with Z-Image Turbo BF16 at 1024 x 1024,
-8 Euler steps: Iris used 3.45 GiB peak board memory and spent 37.05 seconds in
-denoising. The low peak leaves room to trade VRAM for speed.
+The earlier CUDA implementation used 3.45 GiB peak board memory and spent
+37.05 seconds denoising Z-Image Turbo BF16 at 1024 × 1024 over eight Euler
+steps on an 8 GiB Ampere GPU. The integration benchmarks linked above measure
+the current implementation. Compare memory and speed across several VRAM
+budgets to see where retaining weights helps.
 
 ## Highest-value experiments
 

@@ -1,12 +1,17 @@
-# Iris - a C inference pipeline for image synthesis models
+# Iris · Local image generation with limited memory
 
-This fork focuses on running Iris within limited GPU memory. It uses the upstream
-device kernels and streams model blocks when full GPU residency would leave too
-little memory for inference.
+This fork of [Iris](https://github.com/antirez/iris.c) aims to make local image
+generation practical on ordinary laptops and desktops with limited RAM or VRAM.
+It keeps upstream's C inference engine and uses the GPU when available. On
+discrete GPUs, it keeps model weights resident when there is room and streams
+blocks when memory is tight. On CPU, memory-mapped weights and optional BLAS
+provide a path for machines without a supported GPU.
 
-Iris is an inference pipeline that generates images from text prompts using open weights diffusion transformer models. It is implemented entirely in C, with zero external dependencies beyond the C standard library. MPS, CUDA, ROCm and BLAS acceleration are optional but recommended. Under macOS, a BLAS API is part of the system, so nothing is required.
-
-The name comes from the Greek goddess Iris, messenger of the gods and personification of the rainbow.
+FLUX.2 Klein 4B and Z-Image Turbo BF16 have completed 1024×1024 generation on
+tested NVIDIA GPUs with 8 and 16 GiB of VRAM. These are measured configurations.
+Memory needs depend on the model, resolution, reference images, and free memory
+at runtime. Lower VRAM targets and integrated GPU acceleration are areas for
+future experiments. See the [benchmark and integration notes](CUDA_UPSTREAM_COMPARISON.md).
 
 Supported model families:
 
@@ -22,7 +27,7 @@ Supported model families:
   - **5.6B base** (50 steps, CFG. FLUX Kommunity License). Implemented but not tested yet: the weights were not accessible at the time of writing.
   - Text-to-image, editing (`-i image`) and multi-reference generation (`-i` repeated).
 
-All the models run fully on the GPU with the Metal (Apple), CUDA (NVIDIA) and ROCm (AMD) backends.
+Iris provides Metal (Apple), CUDA (NVIDIA), ROCm (AMD), and CPU backends.
 
 ## Quick Start
 
@@ -654,7 +659,7 @@ Memory-mapped weight loading is enabled by default. Use `--no-mmap` to disable a
 - **Text encoder (Qwen3):** Each of the 36 transformer layers (~400MB each) is loaded, processed, and immediately freed. Only ~2GB stays resident instead of ~8GB.
 - **Denoising transformer:** Each of the 5 double-blocks (~300MB) and 20 single-blocks (~150MB) is loaded on-demand and freed after use. Only ~200MB of shared weights stays resident instead of ~4GB.
 
-This reduces peak memory from ~16GB to ~4-5GB, making inference possible on 16GB RAM systems where the Python ML stack cannot run at all.
+For FLUX.2 Klein 4B, the mmap path can reduce host memory from roughly 16 GB to 4–5 GB. Actual memory use varies by configuration.
 
 **Performance varies by backend:**
 
