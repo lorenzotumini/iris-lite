@@ -26,11 +26,12 @@ record the tested configurations and remaining validation gaps.
 
 ## Laptop experiments
 
-- Use the 256×256 FLUX.2 Klein 4B workload to establish a CPU OpenBLAS baseline
-  and compare transfer-inclusive matrix operations on an older 2 GiB discrete
-  GPU. The current CUDA path uses BF16 kernels. An older GPU may need a separate
-  FP32 path and a smaller workspace. Measure before committing to a full port.
-- Evaluate integrated graphics on a machine with shared system memory, using the
-  same workload and CPU baseline. Vulkan compute is a candidate. Measure
-  end-to-end time and host memory pressure before deciding whether to add a
-  backend.
+- The [Jarvis baseline](LAPTOP_BENCHMARKS.md) measures the laptop's 2 GiB MX330,
+  Intel Iris Plus, and CPU OpenBLAS on three FLUX.2 and Qwen3 projections.
+  Prototype selective MX330 offload with BF16 weights widened to FP32 on the
+  device. Measure smaller matrices before setting an offload threshold.
+- Compare full 256×256 FLUX.2 generation against CPU OpenBLAS once the
+  checkpoint is available on Jarvis. Measure stage times and peak RAM and VRAM.
+- The older Intel iGPU produced mixed DirectML FP32 results. Explore other
+  kernels or more capable integrated GPUs if they can improve end-to-end
+  generation under memory pressure.
