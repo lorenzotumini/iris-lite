@@ -439,6 +439,7 @@ typedef struct {
 } f3_dev_block_t;
 
 struct f3_dev {
+    int streaming;
     f3_dev_block_t *mode_blocks[F3_NUM_MODES];
     f3_dev_block_t *single_blocks;
     uint16_t *t_lin1, *t_lin2, *tt_lin1, *tt_lin2;
@@ -525,6 +526,7 @@ static void dev_free_block(f3_dev_block_t *db) {
     iris_dev_free(db->w_out);
     iris_dev_free(db->norm_q);
     iris_dev_free(db->norm_k);
+    memset(db, 0, sizeof(*db));
 }
 
 static void dev_free_activations(struct f3_dev *d) {
@@ -544,8 +546,8 @@ static void dev_free(iris_transformer_flux3_t *tf) {
     struct f3_dev *d = tf->dev;
     if (!d) return;
     for (int m = 0; m < F3_NUM_MODES; m++) {
-        if (!d->mode_blocks[m]) continue;
-        for (int l = 0; l < tf->num_mode_layers; l++) dev_free_block(&d->mode_blocks[m][l]);
+        if (d->mode_blocks[m])
+            for (int l = 0; l < tf->num_mode_layers; l++) dev_free_block(&d->mode_blocks[m][l]);
         free(d->mode_blocks[m]);
         iris_dev_free(d->x_emb[m]);
         iris_dev_free(d->early_mod[m]);
@@ -594,17 +596,24 @@ static int dev_load(iris_transformer_flux3_t *tf) {
     d->proj_out = dev_bf16(tf->proj_out, (size_t)tf->in_channels * dim);
     ok &= d->ctx_emb && d->x_emb[F3_IMG] && d->x_emb[F3_COND] && d->norm_out && d->proj_out;
 
+    size_t block_bytes = dim * (4 * dim + 3 * (size_t)tf->mlp) * sizeof(uint16_t);
+    size_t mod_bytes = (size_t)F3_NUM_MODES * 6 * dim * dim * sizeof(uint16_t);
+    d->streaming = !iris_dev_weights_fit(mod_bytes +
+        block_bytes * (F3_NUM_MODES * tf->num_mode_layers + tf->num_single_layers));
+    if (d->streaming && iris_verbose)
+        fprintf(stderr, "FLUX.3: streaming GPU weights\n");
+
     for (int m = 0; ok && m < F3_NUM_MODES; m++) {
         d->early_mod[m] = dev_bf16(tf->early_mod[m], 3 * dim * dim);
         d->single_mod[m] = dev_bf16(tf->single_mod[m], 3 * dim * dim);
         d->mode_blocks[m] = calloc(tf->num_mode_layers, sizeof(f3_dev_block_t));
         ok &= d->early_mod[m] && d->single_mod[m] && d->mode_blocks[m];
-        for (int l = 0; ok && l < tf->num_mode_layers; l++)
+        for (int l = 0; !d->streaming && ok && l < tf->num_mode_layers; l++)
             ok &= dev_load_block(tf, &d->mode_blocks[m][l], &tf->mode_blocks[m][l]);
     }
     d->single_blocks = ok ? calloc(tf->num_single_layers, sizeof(f3_dev_block_t)) : NULL;
     ok &= d->single_blocks != NULL;
-    for (int l = 0; ok && l < tf->num_single_layers; l++)
+    for (int l = 0; !d->streaming && ok && l < tf->num_single_layers; l++)
         ok &= dev_load_block(tf, &d->single_blocks[l], &tf->single_blocks[l]);
 
     f3_vec_layout_t vl = vec_layout(tf);
@@ -788,10 +797,15 @@ static float *forward_dev(iris_transformer_flux3_t *tf,
         if (mode_len[m] == 0) continue;
         f3_segment_t seg = {0, mode_len[m], early[m]};
         float *xm = d->x + (size_t)mode_start[m] * dim;
-        for (int l = 0; l < tf->num_mode_layers; l++)
-            dev_block_forward(tf, &d->mode_blocks[m][l], xm, mode_len[m], &seg, 1,
+        for (int l = 0; l < tf->num_mode_layers; l++) {
+            f3_dev_block_t *b = &d->mode_blocks[m][l];
+            if (d->streaming && !dev_load_block(tf, b, &tf->mode_blocks[m][l]))
+                goto fail_weights;
+            dev_block_forward(tf, b, xm, mode_len[m], &seg, 1,
                               d->rope_cos + (size_t)mode_start[m] * half,
                               d->rope_sin + (size_t)mode_start[m] * half);
+            if (d->streaming) dev_free_block(b);
+        }
     }
 
     /* 6. Joint blocks. */
@@ -804,9 +818,13 @@ static float *forward_dev(iris_transformer_flux3_t *tf,
         segs[nsegs].mod = single[m];
         nsegs++;
     }
-    for (int l = 0; l < tf->num_single_layers; l++)
-        dev_block_forward(tf, &d->single_blocks[l], d->x, total, segs, nsegs,
-                          d->rope_cos, d->rope_sin);
+    for (int l = 0; l < tf->num_single_layers; l++) {
+        f3_dev_block_t *b = &d->single_blocks[l];
+        if (d->streaming && !dev_load_block(tf, b, &tf->single_blocks[l]))
+            goto fail_weights;
+        dev_block_forward(tf, b, d->x, total, segs, nsegs, d->rope_cos, d->rope_sin);
+        if (d->streaming) dev_free_block(b);
+    }
 
     /* 7. Output layer on the image tokens. */
     iris_dev_layer_norm_mod(d->norm, xi, fin + dim, fin, img_seq, dim, tf->eps);
@@ -820,6 +838,10 @@ static float *forward_dev(iris_transformer_flux3_t *tf,
             out[(size_t)c * img_seq + s] = vel_tokens[(size_t)s * tf->in_channels + c];
     free(vel_tokens);
     return out;
+fail_weights:
+    fprintf(stderr, "FLUX.3: GPU block allocation failed\n");
+    dev_free(tf);
+    return NULL;
 }
 #endif /* IRIS_DEV */
 

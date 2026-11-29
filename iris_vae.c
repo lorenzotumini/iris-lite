@@ -1127,7 +1127,8 @@ static iris_image *vae_decode_dev(iris_vae_t *vae, const float *latent,
                                   int latent_h, int latent_w) {
     if (!vae->dev && !vdev_load(vae)) return NULL;
     int h = latent_h * 2, w = latent_w * 2;   /* unpatchified latent size */
-    if (!vdev_ensure_buffers(vae, h, w)) return NULL;
+    if (!vdev_ensure_buffers(vae, h, w) ||
+        !iris_dev_prepare_convolution()) return NULL;
     struct vae_dev *d = vae->dev;
     int z = vae->z_channels, groups = vae->num_groups;
     int mid = vae->base_channels * vae->ch_mult[3];
@@ -1251,7 +1252,8 @@ static float *vae_encode_dev(iris_vae_t *vae, const float *img, int H, int W,
                              int *out_h, int *out_w) {
     if (!vae->dev && !vdev_load(vae)) return NULL;
     if (!vae->dev->enc_loaded && !vdev_load_encoder(vae)) return NULL;
-    if (!vdev_ensure_buffers(vae, H / 8, W / 8)) return NULL;
+    if (!vdev_ensure_buffers(vae, H / 8, W / 8) ||
+        !iris_dev_prepare_convolution()) return NULL;
     struct vae_dev *d = vae->dev;
     int groups = vae->num_groups, base = vae->base_channels;
     int mid = base * vae->ch_mult[3], z2 = vae->z_channels * 2;
@@ -1325,8 +1327,13 @@ static float *vae_encode_dev(iris_vae_t *vae, const float *img, int H, int W,
 }
 #endif /* VAE_DEV */
 
-iris_image *iris_vae_decode(iris_vae_t *vae, const float *latent,
-                            int batch, int latent_h, int latent_w) {
+iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
+                                       int batch, int latent_h, int latent_w,
+                                       int (*release_memory)(void *), void *opaque) {
+#if !defined(VAE_DEV)
+    (void)release_memory;
+    (void)opaque;
+#endif
 #ifdef USE_METAL
     /* Try GPU-resident path first (eliminates CPU<->GPU round-trips per conv) */
     if (iris_metal_available()) {
@@ -1338,6 +1345,10 @@ iris_image *iris_vae_decode(iris_vae_t *vae, const float *latent,
 #ifdef VAE_DEV
     if (iris_dev_available() && batch == 1) {
         iris_image *gpu_result = vae_decode_dev(vae, latent, latent_h, latent_w);
+        if (!gpu_result && release_memory && release_memory(opaque))
+            gpu_result = vae_decode_dev(vae, latent, latent_h, latent_w);
+        if (iris_dev_memory_available() != SIZE_MAX && vae->dev)
+            vdev_free_buffers(vae->dev);
         if (gpu_result) return gpu_result;
         fprintf(stderr, "VAE: GPU decode failed, using the CPU\n");
     }
@@ -1465,6 +1476,12 @@ iris_image *iris_vae_decode(iris_vae_t *vae, const float *latent,
 
     return img;
 }
+
+iris_image *iris_vae_decode(iris_vae_t *vae, const float *latent,
+                            int batch, int latent_h, int latent_w) {
+    return iris_vae_decode_with_retry(vae, latent, batch, latent_h, latent_w, NULL, NULL);
+}
+
 
 /* ========================================================================
  * VAE Loading and Memory Management

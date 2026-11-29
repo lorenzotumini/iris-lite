@@ -98,6 +98,7 @@ static size_t g_gemm_scratch_elems = 0;
 
 /* Convolution scratch (im2col columns, bf16) and GroupNorm statistics. */
 static uint16_t *g_conv_scratch = NULL;
+static size_t g_conv_scratch_bytes = 0;
 static float *g_gn_scratch = NULL;    /* partial sums, then mean/rstd */
 static size_t g_gn_scratch_size = 0;
 
@@ -146,13 +147,18 @@ extern "C" int iris_dev_init(void) {
 extern "C" int iris_dev_available(void) { return g_ready; }
 extern "C" const char *iris_dev_name(void) { return g_name; }
 
-extern "C" void iris_dev_cleanup(void) {
-    if (!g_ready) return;
+extern "C" size_t iris_dev_memory_available(void) {
+    size_t available, total;
+    return GPU(MemGetInfo)(&available, &total) == GPU(Success) ? available : 0;
+}
+
+extern "C" void iris_dev_release_scratch(void) {
     iris_dev_free(g_attn_scratch);
     g_attn_scratch = NULL;
     g_attn_scratch_size = 0;
     iris_dev_free(g_conv_scratch);
     g_conv_scratch = NULL;
+    g_conv_scratch_bytes = 0;
 #ifdef IRIS_HIP
     iris_dev_free(g_gemm_scratch);
     g_gemm_scratch = NULL;
@@ -161,6 +167,11 @@ extern "C" void iris_dev_cleanup(void) {
     iris_dev_free(g_gn_scratch);
     g_gn_scratch = NULL;
     g_gn_scratch_size = 0;
+}
+
+extern "C" void iris_dev_cleanup(void) {
+    if (!g_ready) return;
+    iris_dev_release_scratch();
     blasDestroy(g_blas);
 #ifndef IRIS_HIP
     for (int i = 0; i < 2; i++) {
@@ -898,9 +909,12 @@ extern "C" void iris_dev_attention(uint16_t *out, int ldo,
     int nq_max = (int)(ATTN_SCRATCH / per_query);
     if (nq_max < 1) nq_max = 1;
     if (nq_max > seq_q) nq_max = seq_q;
-    if (!ensure_attn_scratch(per_query * nq_max)) {
-        fprintf(stderr, "iris_dev: attention scratch allocation failed\n");
-        return;
+    while (!ensure_attn_scratch(per_query * nq_max)) {
+        nq_max /= 2;
+        if (!nq_max) {
+            fprintf(stderr, "iris_dev: attention scratch allocation failed\n");
+            return;
+        }
     }
     float *S = (float *)g_attn_scratch;
     uint16_t *P = (uint16_t *)(S + (size_t)heads * nq_max * seq_k);
@@ -981,6 +995,18 @@ __global__ void k_im2col(uint16_t *cols, const float *in, int h, int w, int cin,
     }
 }
 
+extern "C" int iris_dev_prepare_convolution(void) {
+    if (g_conv_scratch) return 1;
+    for (size_t bytes = CONV_SCRATCH; bytes >= (1u << 20); bytes /= 2) {
+        g_conv_scratch = (uint16_t *)iris_dev_alloc(bytes);
+        if (g_conv_scratch) {
+            g_conv_scratch_bytes = bytes;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 extern "C" void iris_dev_conv2d(float *out, const float *in, const uint16_t *w, const float *bias,
                                 int h, int width, int cin, int cout, int k, int stride,
                                 int pad_before, int pad_after) {
@@ -988,12 +1014,12 @@ extern "C" void iris_dev_conv2d(float *out, const float *in, const uint16_t *w, 
     int ow = (width + pad_before + pad_after - k) / stride + 1;
     int ohw = oh * ow;
     int row_len = k * k * cin;
-    if (!g_conv_scratch) g_conv_scratch = (uint16_t *)iris_dev_alloc(CONV_SCRATCH);
-    if (!g_conv_scratch) {
+    if (!iris_dev_prepare_convolution() ||
+        g_conv_scratch_bytes < (size_t)row_len * sizeof(uint16_t)) {
         fprintf(stderr, "iris_dev: convolution scratch allocation failed\n");
         return;
     }
-    int chunk = (int)(CONV_SCRATCH / ((size_t)row_len * sizeof(uint16_t)));
+    int chunk = (int)(g_conv_scratch_bytes / ((size_t)row_len * sizeof(uint16_t)));
     if (chunk > ohw) chunk = ohw;
     for (int p0 = 0; p0 < ohw; p0 += chunk) {
         int np = ohw - p0 < chunk ? ohw - p0 : chunk;

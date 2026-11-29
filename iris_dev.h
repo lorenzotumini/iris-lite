@@ -28,6 +28,18 @@ extern "C" {
 int iris_dev_init(void);
 int iris_dev_available(void);
 const char *iris_dev_name(void);
+/* Available device memory; SIZE_MAX means no discrete memory budget. */
+size_t iris_dev_memory_available(void);
+void iris_dev_release_scratch(void);
+int iris_dev_prepare_convolution(void);
+
+/* Leave space for activations and library scratch when choosing residency.
+ * Recheck allocations at the actual sequence size. */
+static inline int iris_dev_weights_fit(size_t bytes) {
+    size_t available = iris_dev_memory_available();
+    const size_t reserve = (size_t)2 << 30;
+    return available > reserve && bytes <= available - reserve;
+}
 void iris_dev_cleanup(void);   /* Release the stream and BLAS handle */
 
 /* Memory */

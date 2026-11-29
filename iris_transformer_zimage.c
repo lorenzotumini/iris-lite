@@ -68,8 +68,11 @@ static inline double zi_time_ms(void) {
  * Data Structures
  * ======================================================================== */
 
+enum { ZI_Q, ZI_K, ZI_V, ZI_OUT, ZI_W1, ZI_W2, ZI_W3, ZI_MATRIX_COUNT };
+
 /* Single transformer block weights */
 typedef struct {
+    const uint16_t *mapped_bf16[ZI_MATRIX_COUNT];
     /* Attention */
     float *attn_q_weight;       /* [dim, dim] */
     float *attn_k_weight;       /* [dim, dim] */
@@ -798,7 +801,7 @@ static void zi_ffn(float *out, const float *x, const zi_block_t *block,
  * uses 4 parameters per block: scale_msa, gate_msa, scale_mlp, gate_mlp.
  * Note: no additive shift in Z-Image's block modulation (unlike Flux's
  * AdaLN which has shift). */
-static void zi_block_forward(float *x, const zi_block_t *block,
+static void zi_block_forward_f32(float *x, const zi_block_t *block,
                               const int *pos_ids, const int *mask,
                               const float *t_emb, int seq,
                               zi_transformer_t *tf) {
@@ -879,6 +882,38 @@ static void zi_block_forward(float *x, const zi_block_t *block,
         for (int i = 0; i < n; i++) x[i] += norm_out[i];
     }
 }
+
+static int zi_block_forward(float *x, const zi_block_t *block,
+                            const int *pos_ids, const int *mask,
+                            const float *t_emb, int seq, zi_transformer_t *tf) {
+    if (!block->mapped_bf16[0]) {
+        zi_block_forward_f32(x, block, pos_ids, mask, t_emb, seq, tf);
+        return 1;
+    }
+
+    zi_block_t weights = *block;
+    size_t dim = tf->dim, dd = dim * dim, md = dim * tf->ffn_dim;
+    float *scratch = malloc((4 * dd + 3 * md) * sizeof(float));
+    if (!scratch) return 0;
+    float **host[ZI_MATRIX_COUNT] = {
+        &weights.attn_q_weight, &weights.attn_k_weight, &weights.attn_v_weight,
+        &weights.attn_out_weight, &weights.ffn_w1, &weights.ffn_w2, &weights.ffn_w3
+    };
+    size_t offset = 0;
+    for (int i = 0; i < ZI_MATRIX_COUNT; i++) {
+        size_t count = i < ZI_W1 ? dd : md;
+        *host[i] = scratch + offset;
+        for (size_t j = 0; j < count; j++) {
+            uint32_t bits = (uint32_t)block->mapped_bf16[i][j] << 16;
+            memcpy(scratch + offset + j, &bits, sizeof(bits));
+        }
+        offset += count;
+    }
+    zi_block_forward_f32(x, &weights, pos_ids, mask, t_emb, seq, tf);
+    free(scratch);
+    return 1;
+}
+
 
 /* ========================================================================
  * GPU Forward Pass (Metal)
@@ -1697,6 +1732,7 @@ typedef struct {
 } zi_dev_block_t;
 
 struct zi_dev {
+    int streaming;
     zi_dev_block_t *noise, *context, *layers;
     uint16_t *t_lin1, *t_lin2, *img_in, *cap_in, *mod_final, *proj_final;
     float *t_bias1, *t_bias2, *img_bias, *cap_bias, *cap_norm;
@@ -1751,6 +1787,19 @@ static uint16_t *zi_dev_bf16(const float *p, size_t n) {
     return zi_dev_rows(&p, &n, 1);
 }
 
+static uint16_t *zi_dev_upload_rows(const float *const *parts,
+                                    const uint16_t *const *bf16, size_t count, int n) {
+    if (!bf16[0]) {
+        size_t counts[3] = {count, count, count};
+        return zi_dev_rows(parts, counts, n);
+    }
+    uint16_t *out = iris_dev_alloc(count * n * sizeof(uint16_t));
+    if (out)
+        for (int i = 0; i < n; i++)
+            iris_dev_upload(out + i * count, bf16[i], count * sizeof(uint16_t));
+    return out;
+}
+
 static float *zi_dev_f32(const float *p, size_t n) {
     if (!p) return NULL;
     float *out = iris_dev_alloc(n * sizeof(float));
@@ -1758,16 +1807,30 @@ static float *zi_dev_f32(const float *p, size_t n) {
     return out;
 }
 
-static int zi_dev_load_block(zi_transformer_t *tf, zi_dev_block_t *d, const zi_block_t *b) {
+static int zi_dev_load_matrices(zi_transformer_t *tf, zi_dev_block_t *d, const zi_block_t *b) {
     size_t dim = tf->dim, dd = dim * dim, md = dim * tf->ffn_dim;
     const float *qkv[] = {b->attn_q_weight, b->attn_k_weight, b->attn_v_weight};
-    size_t qkv_n[] = {dd, dd, dd};
+    const float *proj = b->attn_out_weight, *down = b->ffn_w2;
     const float *ff[] = {b->ffn_w1, b->ffn_w3};
-    size_t ff_n[] = {md, md};
-    d->qkv = zi_dev_rows(qkv, qkv_n, 3);
-    d->proj = zi_dev_bf16(b->attn_out_weight, dd);
-    d->ff_in = zi_dev_rows(ff, ff_n, 2);
-    d->ff_out = zi_dev_bf16(b->ffn_w2, md);
+    const uint16_t *up[] = {b->mapped_bf16[ZI_W1], b->mapped_bf16[ZI_W3]};
+    d->qkv = zi_dev_upload_rows(qkv, b->mapped_bf16, dd, 3);
+    d->proj = zi_dev_upload_rows(&proj, &b->mapped_bf16[ZI_OUT], dd, 1);
+    d->ff_in = zi_dev_upload_rows(ff, up, md, 2);
+    d->ff_out = zi_dev_upload_rows(&down, &b->mapped_bf16[ZI_W2], md, 1);
+    return d->qkv && d->proj && d->ff_in && d->ff_out;
+}
+
+static void zi_dev_free_matrices(zi_dev_block_t *b) {
+    iris_dev_free(b->qkv);
+    iris_dev_free(b->proj);
+    iris_dev_free(b->ff_in);
+    iris_dev_free(b->ff_out);
+    b->qkv = b->proj = b->ff_in = b->ff_out = NULL;
+}
+
+static int zi_dev_load_block(zi_transformer_t *tf, zi_dev_block_t *d, const zi_block_t *b) {
+    size_t dim = tf->dim;
+    if (!tf->dev->streaming && !zi_dev_load_matrices(tf, d, b)) return 0;
     d->norm_q = zi_dev_f32(b->attn_norm_q, tf->head_dim);
     d->norm_k = zi_dev_f32(b->attn_norm_k, tf->head_dim);
     d->attn_norm1 = zi_dev_f32(b->attn_norm1, dim);
@@ -1779,17 +1842,14 @@ static int zi_dev_load_block(zi_transformer_t *tf, zi_dev_block_t *d, const zi_b
         d->mod_bias = zi_dev_f32(b->adaln_bias, 4 * dim);
         if (!d->mod || !d->mod_bias) return 0;
     }
-    return d->qkv && d->proj && d->ff_in && d->ff_out && d->norm_q && d->norm_k &&
+    return d->norm_q && d->norm_k &&
            d->attn_norm1 && d->attn_norm2 && d->ffn_norm1 && d->ffn_norm2;
 }
 
 static void zi_dev_free_blocks(zi_dev_block_t *b, int n) {
     if (!b) return;
     for (int i = 0; i < n; i++) {
-        iris_dev_free(b[i].qkv);
-        iris_dev_free(b[i].proj);
-        iris_dev_free(b[i].ff_in);
-        iris_dev_free(b[i].ff_out);
+        zi_dev_free_matrices(&b[i]);
         iris_dev_free(b[i].mod);
         iris_dev_free(b[i].mod_bias);
         iris_dev_free(b[i].norm_q);
@@ -1873,6 +1933,12 @@ static int zi_dev_load(zi_transformer_t *tf) {
     d->context = calloc(tf->n_refiner, sizeof(*d->context));
     d->layers = calloc(tf->n_layers, sizeof(*d->layers));
     if ((tf->n_refiner && (!d->noise || !d->context)) || (tf->n_layers && !d->layers)) goto fail;
+    size_t matrix_bytes = dim * (4 * dim + 3 * (size_t)tf->ffn_dim) * sizeof(uint16_t);
+    size_t mod_bytes = (tf->n_refiner + tf->n_layers) * 4 * dim * ad * sizeof(uint16_t);
+    d->streaming = !iris_dev_weights_fit(matrix_bytes * (2 * tf->n_refiner + tf->n_layers)
+                                        + mod_bytes);
+    if (d->streaming && iris_verbose)
+        fprintf(stderr, "Z-Image: streaming GPU weights\n");
     for (int i = 0; i < tf->n_refiner; i++) {
         if (!zi_dev_load_block(tf, &d->noise[i], &tf->noise_refiner[i]) ||
             !zi_dev_load_block(tf, &d->context[i], &tf->context_refiner[i])) goto fail;
@@ -2040,23 +2106,35 @@ static float *zi_forward_dev(zi_transformer_t *tf, const float *latent, int late
     double embed_time = zi_time_ms() - start;
     start = zi_time_ms();
     for (int i = 0; i < tf->n_refiner; i++) {
-        zi_dev_block(tf, &d->noise[i], d->x, ip, 0, d->mods + (size_t)i * 4 * dim,
+        zi_dev_block_t *block = &d->noise[i];
+        if (d->streaming && !zi_dev_load_matrices(tf, block, &tf->noise_refiner[i]))
+            goto fail_weights;
+        zi_dev_block(tf, block, d->x, ip, 0, d->mods + (size_t)i * 4 * dim,
                      ip == img_seq ? NULL : d->mask);
+        if (d->streaming) zi_dev_free_matrices(block);
         if (iris_substep_callback) iris_substep_callback(IRIS_SUBSTEP_DOUBLE_BLOCK, i, 2 * tf->n_refiner);
     }
     iris_dev_sync();
     double noise_time = zi_time_ms() - start;
     start = zi_time_ms();
     for (int i = 0; i < tf->n_refiner; i++) {
-        zi_dev_block(tf, &d->context[i], cap, cp, ip, NULL, cp == cap_seq ? NULL : d->mask + ip);
+        zi_dev_block_t *block = &d->context[i];
+        if (d->streaming && !zi_dev_load_matrices(tf, block, &tf->context_refiner[i]))
+            goto fail_weights;
+        zi_dev_block(tf, block, cap, cp, ip, NULL, cp == cap_seq ? NULL : d->mask + ip);
+        if (d->streaming) zi_dev_free_matrices(block);
         if (iris_substep_callback) iris_substep_callback(IRIS_SUBSTEP_DOUBLE_BLOCK, tf->n_refiner + i, 2 * tf->n_refiner);
     }
     iris_dev_sync();
     double context_time = zi_time_ms() - start;
     start = zi_time_ms();
     for (int i = 0; i < tf->n_layers; i++) {
-        zi_dev_block(tf, &d->layers[i], d->x, seq, 0, d->mods + (size_t)(tf->n_refiner + i) * 4 * dim,
+        zi_dev_block_t *block = &d->layers[i];
+        if (d->streaming && !zi_dev_load_matrices(tf, block, &tf->layers[i]))
+            goto fail_weights;
+        zi_dev_block(tf, block, d->x, seq, 0, d->mods + (size_t)(tf->n_refiner + i) * 4 * dim,
                      ip == img_seq && cp == cap_seq ? NULL : d->mask);
+        if (d->streaming) zi_dev_free_matrices(block);
         if (iris_substep_callback) iris_substep_callback(IRIS_SUBSTEP_SINGLE_BLOCK, i, tf->n_layers);
     }
     iris_dev_sync();
@@ -2077,8 +2155,11 @@ static float *zi_forward_dev(zi_transformer_t *tf, const float *latent, int late
     iris_timing_zi_total += embed_time + noise_time + context_time + main_time + final_time;
     if (iris_substep_callback) iris_substep_callback(IRIS_SUBSTEP_FINAL_LAYER, 0, 1);
     return output;
+fail_weights:
+    free(tokens);
+    free(output);
 fail:
-    fprintf(stderr, "Z-Image: GPU workspace allocation failed, using the CPU\n");
+    fprintf(stderr, "Z-Image: GPU allocation failed, using the CPU\n");
     zi_dev_free(tf);
     return NULL;
 }
@@ -2294,16 +2375,26 @@ float *iris_transformer_forward_zimage(zi_transformer_t *tf,
 
     /* 5. Noise refiner: image-only self-attention with modulation */
     for (int i = 0; i < tf->n_refiner; i++) {
-        zi_block_forward(img_emb, &tf->noise_refiner[i], img_pos, img_mask,
-                          t_emb, img_padded, tf);
+        if (!zi_block_forward(img_emb, &tf->noise_refiner[i], img_pos, img_mask,
+                              t_emb, img_padded, tf)) {
+            free(img_emb); free(cap_emb);
+            free(img_pos); free(cap_pos);
+            free(img_mask); free(cap_mask);
+            return NULL;
+        }
         if (iris_substep_callback)
             iris_substep_callback(IRIS_SUBSTEP_DOUBLE_BLOCK, i, refiner_total);
     }
 
     /* 6. Context refiner: caption-only self-attention without modulation */
     for (int i = 0; i < tf->n_refiner; i++) {
-        zi_block_forward(cap_emb, &tf->context_refiner[i], cap_pos, cap_mask,
-                          NULL, cap_padded, tf);
+        if (!zi_block_forward(cap_emb, &tf->context_refiner[i], cap_pos, cap_mask,
+                              NULL, cap_padded, tf)) {
+            free(img_emb); free(cap_emb);
+            free(img_pos); free(cap_pos);
+            free(img_mask); free(cap_mask);
+            return NULL;
+        }
         if (iris_substep_callback)
             iris_substep_callback(IRIS_SUBSTEP_DOUBLE_BLOCK, tf->n_refiner + i, refiner_total);
     }
@@ -2344,8 +2435,12 @@ float *iris_transformer_forward_zimage(zi_transformer_t *tf,
 
     /* 8. Main transformer layers */
     for (int i = 0; i < tf->n_layers; i++) {
-        zi_block_forward(unified, &tf->layers[i], unified_pos, unified_mask,
-                          t_emb, unified_seq, tf);
+        if (!zi_block_forward(unified, &tf->layers[i], unified_pos, unified_mask,
+                              t_emb, unified_seq, tf)) {
+            free(unified_pos);
+            free(unified_mask);
+            return NULL;
+        }
         if (iris_substep_callback)
             iris_substep_callback(IRIS_SUBSTEP_SINGLE_BLOCK, i, tf->n_layers);
     }
@@ -2428,21 +2523,49 @@ static int zi_all_tensors_f32(safetensors_file_t **files, int n_files) {
     return 1;
 }
 
+static const uint16_t *zi_get_bf16(safetensors_file_t **files, int n_files,
+                                   const char *name, size_t elements) {
+    for (int f = 0; f < n_files; f++) {
+        const safetensor_t *t = safetensors_find(files[f], name);
+        if (t && t->dtype == DTYPE_BF16 && t->data_size == elements * sizeof(uint16_t))
+            return safetensors_data(files[f], t);
+    }
+    return NULL;
+}
+
 static int zi_load_block(zi_block_t *block, safetensors_file_t **files,
                           int n_files, const char *prefix, int has_modulation,
                           int dim, int ffn_dim, int use_gpu,
-                          int mmap_f32_weights) {
+                          int mmap_f32_weights, int map_bf16) {
     char name[256];
 
-    /* Attention weights */
-    snprintf(name, sizeof(name), "%s.attention.to_q.weight", prefix);
-    block->attn_q_weight = zi_get_tensor(files, n_files, name, mmap_f32_weights);
-    snprintf(name, sizeof(name), "%s.attention.to_k.weight", prefix);
-    block->attn_k_weight = zi_get_tensor(files, n_files, name, mmap_f32_weights);
-    snprintf(name, sizeof(name), "%s.attention.to_v.weight", prefix);
-    block->attn_v_weight = zi_get_tensor(files, n_files, name, mmap_f32_weights);
-    snprintf(name, sizeof(name), "%s.attention.to_out.0.weight", prefix);
-    block->attn_out_weight = zi_get_tensor(files, n_files, name, mmap_f32_weights);
+    const char *matrices[ZI_MATRIX_COUNT] = {
+        "attention.to_q.weight", "attention.to_k.weight", "attention.to_v.weight",
+        "attention.to_out.0.weight", "feed_forward.w1.weight",
+        "feed_forward.w2.weight", "feed_forward.w3.weight"
+    };
+    float **host[ZI_MATRIX_COUNT] = {
+        &block->attn_q_weight, &block->attn_k_weight, &block->attn_v_weight,
+        &block->attn_out_weight, &block->ffn_w1, &block->ffn_w2, &block->ffn_w3
+    };
+    if (map_bf16) {
+        for (int i = 0; i < ZI_MATRIX_COUNT; i++) {
+            size_t n = (size_t)dim * (i < ZI_W1 ? dim : ffn_dim);
+            snprintf(name, sizeof(name), "%s.%s", prefix, matrices[i]);
+            block->mapped_bf16[i] = zi_get_bf16(files, n_files, name, n);
+            if (!block->mapped_bf16[i]) {
+                memset(block->mapped_bf16, 0, sizeof(block->mapped_bf16));
+                break;
+            }
+        }
+    }
+    if (!block->mapped_bf16[0]) {
+        for (int i = 0; i < ZI_MATRIX_COUNT; i++) {
+            snprintf(name, sizeof(name), "%s.%s", prefix, matrices[i]);
+            *host[i] = zi_get_tensor(files, n_files, name, mmap_f32_weights);
+            if (!*host[i]) return 0;
+        }
+    }
 
     /* QK norm */
     snprintf(name, sizeof(name), "%s.attention.norm_q.weight", prefix);
@@ -2455,14 +2578,6 @@ static int zi_load_block(zi_block_t *block, safetensors_file_t **files,
     block->attn_norm1 = zi_get_tensor(files, n_files, name, mmap_f32_weights);
     snprintf(name, sizeof(name), "%s.attention_norm2.weight", prefix);
     block->attn_norm2 = zi_get_tensor(files, n_files, name, mmap_f32_weights);
-
-    /* FFN weights */
-    snprintf(name, sizeof(name), "%s.feed_forward.w1.weight", prefix);
-    block->ffn_w1 = zi_get_tensor(files, n_files, name, mmap_f32_weights);
-    snprintf(name, sizeof(name), "%s.feed_forward.w2.weight", prefix);
-    block->ffn_w2 = zi_get_tensor(files, n_files, name, mmap_f32_weights);
-    snprintf(name, sizeof(name), "%s.feed_forward.w3.weight", prefix);
-    block->ffn_w3 = zi_get_tensor(files, n_files, name, mmap_f32_weights);
 
     /* FFN norms */
     snprintf(name, sizeof(name), "%s.ffn_norm1.weight", prefix);
@@ -2481,11 +2596,8 @@ static int zi_load_block(zi_block_t *block, safetensors_file_t **files,
         block->adaln_bias = NULL;
     }
 
-    if (!block->attn_q_weight || !block->attn_k_weight || !block->attn_v_weight ||
-        !block->attn_out_weight || !block->attn_norm_q || !block->attn_norm_k ||
-        !block->attn_norm1 || !block->attn_norm2 || !block->ffn_w1 ||
-        !block->ffn_w2 || !block->ffn_w3 || !block->ffn_norm1 ||
-        !block->ffn_norm2) {
+    if (!block->attn_norm_q || !block->attn_norm_k || !block->attn_norm1 ||
+        !block->attn_norm2 || !block->ffn_norm1 || !block->ffn_norm2) {
         return 0;
     }
     if (has_modulation && (!block->adaln_weight || !block->adaln_bias)) {
@@ -2603,6 +2715,11 @@ zi_transformer_t *zi_transformer_load_safetensors(const char *model_dir,
     /* Try index file first for sharded models */
     snprintf(path, sizeof(path), "%s/transformer/diffusion_pytorch_model.safetensors.index.json", model_dir);
     FILE *idx_f = fopen(path, "r");
+    if (!idx_f) {
+        snprintf(path, sizeof(path), "%s/transformer/diffusion_pytorch_model.safetensors.index.bf16.json",
+                 model_dir);
+        idx_f = fopen(path, "r");
+    }
 
     safetensors_file_t *files[ZI_MAX_SHARDS] = {0};
     int n_files = 0;
@@ -2712,6 +2829,11 @@ zi_transformer_t *zi_transformer_load_safetensors(const char *model_dir,
             fprintf(stderr, "  Z-Image: CPU mmap mode enabled (zero-copy f32 weights)\n");
     }
 
+    int map_bf16 = 0;
+#ifdef ZI_DEV
+    map_bf16 = iris_dev_available() && !mmap_f32_weights;
+#endif
+
     /* Load timestep embedder */
     tf->t_emb_mlp0_weight = zi_get_tensor(files, n_files, "t_embedder.mlp.0.weight", mmap_f32_weights);
     tf->t_emb_mlp0_bias = zi_get_tensor(files, n_files, "t_embedder.mlp.0.bias", mmap_f32_weights);
@@ -2752,7 +2874,7 @@ zi_transformer_t *zi_transformer_load_safetensors(const char *model_dir,
     for (int i = 0; i < n_refiner; i++) {
         snprintf(name, sizeof(name), "noise_refiner.%d", i);
         if (!zi_load_block(&tf->noise_refiner[i], files, n_files, name, 1,
-                           dim, tf->ffn_dim, use_gpu, mmap_f32_weights)) {
+                           dim, tf->ffn_dim, use_gpu, mmap_f32_weights, map_bf16)) {
             goto error;
         }
     }
@@ -2763,7 +2885,7 @@ zi_transformer_t *zi_transformer_load_safetensors(const char *model_dir,
     for (int i = 0; i < n_refiner; i++) {
         snprintf(name, sizeof(name), "context_refiner.%d", i);
         if (!zi_load_block(&tf->context_refiner[i], files, n_files, name, 0,
-                           dim, tf->ffn_dim, use_gpu, mmap_f32_weights)) {
+                           dim, tf->ffn_dim, use_gpu, mmap_f32_weights, map_bf16)) {
             goto error;
         }
     }
@@ -2774,7 +2896,7 @@ zi_transformer_t *zi_transformer_load_safetensors(const char *model_dir,
     for (int i = 0; i < n_layers; i++) {
         snprintf(name, sizeof(name), "layers.%d", i);
         if (!zi_load_block(&tf->layers[i], files, n_files, name, 1,
-                           dim, tf->ffn_dim, use_gpu, mmap_f32_weights)) {
+                           dim, tf->ffn_dim, use_gpu, mmap_f32_weights, map_bf16)) {
             goto error;
         }
     }
@@ -2812,7 +2934,7 @@ zi_transformer_t *zi_transformer_load_safetensors(const char *model_dir,
 #endif
 
     /* Close safetensors files unless CPU mmap mode is active. */
-    if (!mmap_f32_weights) {
+    if (!mmap_f32_weights && !map_bf16) {
         for (int f = 0; f < n_files; f++) {
             if (tf->sf_files[f]) {
                 safetensors_close(tf->sf_files[f]);

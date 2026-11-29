@@ -1413,6 +1413,7 @@ typedef struct {
 
 struct qwen3_dev {
     qwen3_dev_layer_t *layers;    /* [num_layers] */
+    int streaming;
     int num_loaded;               /* layers [0, num_loaded) are uploaded */
     int seq;                      /* activations sized for seq tokens */
     float *x, *out;               /* [seq, hidden] residual stream, sublayer out */
@@ -1499,20 +1500,22 @@ static void qwen3_dev_free_activations(struct qwen3_dev *d) {
     d->seq = 0;
 }
 
+static void qwen3_dev_free_layer(qwen3_dev_layer_t *dl) {
+    iris_dev_free(dl->w_qkv);
+    iris_dev_free(dl->w_o);
+    iris_dev_free(dl->w_gate_up);
+    iris_dev_free(dl->w_down);
+    iris_dev_free(dl->in_norm);
+    iris_dev_free(dl->post_norm);
+    iris_dev_free(dl->q_norm);
+    iris_dev_free(dl->k_norm);
+    memset(dl, 0, sizeof(*dl));
+}
+
 static void qwen3_dev_free(qwen3_model_t *model) {
     struct qwen3_dev *d = model->dev;
     if (!d) return;
-    for (int i = 0; i < d->num_loaded; i++) {
-        qwen3_dev_layer_t *dl = &d->layers[i];
-        iris_dev_free(dl->w_qkv);
-        iris_dev_free(dl->w_o);
-        iris_dev_free(dl->w_gate_up);
-        iris_dev_free(dl->w_down);
-        iris_dev_free(dl->in_norm);
-        iris_dev_free(dl->post_norm);
-        iris_dev_free(dl->q_norm);
-        iris_dev_free(dl->k_norm);
-    }
+    for (int i = 0; i < d->num_loaded; i++) qwen3_dev_free_layer(&d->layers[i]);
     free(d->layers);
     qwen3_dev_free_activations(d);
     free(d);
@@ -1526,9 +1529,16 @@ static int qwen3_dev_prepare(qwen3_model_t *model, int last_layer, int seq) {
         if (!model->dev) return 0;
         model->dev->layers = calloc(model->num_layers, sizeof(qwen3_dev_layer_t));
         if (!model->dev->layers) return 0;
+        size_t hidden = model->hidden_size;
+        size_t heads = model->num_heads + model->num_kv_heads;
+        size_t weights = (2 * heads * model->head_dim + 3 * model->intermediate_size)
+                         * hidden * sizeof(uint16_t);
+        model->dev->streaming = !iris_dev_weights_fit(weights * (last_layer + 1));
+        if (model->dev->streaming && iris_verbose)
+            fprintf(stderr, "Qwen3: streaming GPU weights\n");
     }
     struct qwen3_dev *d = model->dev;
-    while (d->num_loaded <= last_layer) {
+    while (!d->streaming && d->num_loaded <= last_layer) {
         int ok = qwen3_dev_load_layer(model, &d->layers[d->num_loaded], d->num_loaded);
         d->num_loaded++;   /* free() handles a partially uploaded layer */
         if (!ok) return 0;
@@ -1565,11 +1575,7 @@ static int qwen3_dev_prepare(qwen3_model_t *model, int last_layer, int seq) {
 static int qwen3_forward_dev(qwen3_model_t *model, int seq_len, const int *attention_mask,
                              const int *out_layers, int num_out) {
     int last_layer = out_layers[num_out - 1];
-    if (!qwen3_dev_prepare(model, last_layer, seq_len)) {
-        fprintf(stderr, "Qwen3: GPU allocation failed, using the CPU\n");
-        qwen3_dev_free(model);
-        return 0;
-    }
+    if (!qwen3_dev_prepare(model, last_layer, seq_len)) goto fail;
     struct qwen3_dev *d = model->dev;
     int hidden = model->hidden_size, inter = model->intermediate_size, hd = model->head_dim;
     int q_dim = model->num_heads * hd, kv_dim = model->num_kv_heads * hd;
@@ -1582,7 +1588,12 @@ static int qwen3_forward_dev(qwen3_model_t *model, int seq_len, const int *atten
     if (attention_mask) iris_dev_upload(d->mask, attention_mask, seq_len * sizeof(int));
 
     for (int l = 0; l <= last_layer; l++) {
-        qwen3_dev_layer_t *dl = &d->layers[l];
+        qwen3_dev_layer_t temporary = {0};
+        qwen3_dev_layer_t *dl = d->streaming ? &temporary : &d->layers[l];
+        if (d->streaming && !qwen3_dev_load_layer(model, dl, l)) {
+            qwen3_dev_free_layer(dl);
+            goto fail;
+        }
 
         /* Self-attention (causal, padding keys masked) */
         iris_dev_rms_norm(d->norm, d->x, dl->in_norm, seq_len, hidden, eps);
@@ -1608,10 +1619,15 @@ static int qwen3_forward_dev(qwen3_model_t *model, int seq_len, const int *atten
             if (l == out_layers[i])
                 iris_dev_download(model->layer_outputs[i], d->x,
                                   (size_t)seq_len * hidden * sizeof(float));
+        if (d->streaming) qwen3_dev_free_layer(dl);
         if (iris_text_progress_callback)
             iris_text_progress_callback(l, model->num_layers);
     }
     return 1;
+fail:
+    fprintf(stderr, "Qwen3: GPU allocation failed, using the CPU\n");
+    qwen3_dev_free(model);
+    return 0;
 }
 #endif /* QWEN3_DEV */
 

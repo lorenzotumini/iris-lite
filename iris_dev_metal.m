@@ -329,6 +329,10 @@ int iris_dev_init(void) {
 }
 
 int iris_dev_available(void) { return g_ready; }
+
+size_t iris_dev_memory_available(void) { return SIZE_MAX; }
+void iris_dev_release_scratch(void) {}
+int iris_dev_prepare_convolution(void) { return 1; }
 const char *iris_dev_name(void) { return g_name; }
 
 /* Commit the open command buffer and wait for it. */

@@ -163,3 +163,43 @@ completing Z-Image 1024 GPU decoding on the 5060 Ti and retaining a useful
 streaming path for smaller GPUs. No persistent-process benchmark, FLUX.3
 benchmark, or controlled ablation of individual kernel optimizations was
 performed in this session.
+
+## Integration on 2026-11-29
+
+The integration branch uses the upstream FLUX.3 and device backends. Qwen3,
+FLUX.2, FLUX.3 and Z-Image check free device memory before loading large weight
+sets. When residency would leave less than 2 GiB free, they stream layers or
+blocks and keep the activations on the device. Metal retains its residency
+policy. The reserve is a heuristic and the required workspace grows with
+resolution and reference count.
+
+Z-Image uploads large BF16 matrices directly from the mapped checkpoint.
+Its CPU fallback expands one block at a time if device inference has to fall
+back. Final image decoding can release the transformer and retry on the GPU
+after an allocation failure. If the transformer was released, the next image
+reloads it. Convolution and attention scratch can use smaller tiles when an
+allocation fails.
+
+The next laptop experiment can reuse the 256-pixel FLUX.2 baseline described
+above. For the 8 GiB path, the remaining performance questions are how much
+weight retention and next-block prefetch help, and whether a smaller VAE
+workspace can reclaim room for the display or higher resolutions.
+
+Validation on the integration build used the same prompt, seed, checkpoints and
+step counts as the earlier comparison. These are individual fresh-process runs
+with variable filesystem caching. VRAM is sampled per process.
+
+| 1024×1024 workload | GPU | Denoising | Total reported | Peak VRAM |
+|---|---|---:|---:|---:|
+| FLUX.2 Klein 4B | RTX 5060 Ti 16 GiB | 3.14 s | 6.1 s | 13.35 GiB |
+| Z-Image Turbo BF16 | RTX 5060 Ti 16 GiB | 11.04 s | 49.1 s | 12.38 GiB |
+| FLUX.2 Klein 4B | RTX 3070 Ti 8 GiB | 7.47 s | 10.7 s | 6.48 GiB |
+| Z-Image Turbo BF16 | RTX 3070 Ti 8 GiB | 44.23 s | 59.8 s | 6.28 GiB |
+
+All four completed on the GPU. The 5060 Ti ran the Z-Image transformer
+resident and retried GPU VAE decoding after releasing it. The 3070 Ti streamed
+Qwen3 and transformer weights on both models. Both CUDA builds and the CPU OpenBLAS build passed all
+three FLUX.2 regression tests. A small synthetic FLUX.3 transformer with
+reference conditioning produced identical GPU output with resident and
+streamed weights. Full checkpoint FLUX.3 inference and ROCm and Metal runtime
+testing remain open.

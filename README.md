@@ -1,5 +1,9 @@
 # Iris - a C inference pipeline for image synthesis models
 
+This fork focuses on running Iris within limited GPU memory. It uses the upstream
+device kernels and streams model blocks when full GPU residency would leave too
+little memory for inference.
+
 Iris is an inference pipeline that generates images from text prompts using open weights diffusion transformer models. It is implemented entirely in C, with zero external dependencies beyond the C standard library. MPS, CUDA, ROCm and BLAS acceleration are optional but recommended. Under macOS, a BLAS API is part of the system, so nothing is required.
 
 The name comes from the Greek goddess Iris, messenger of the gods and personification of the rainbow.
@@ -306,6 +310,12 @@ GPU (text encoder, transformer, VAE), in bf16 with f32 accumulation. Add
 out of memory). The build targets the GPU of the machine it runs on; set
 `GPU_ARCH` (e.g. `GPU_ARCH=sm_121` or `GPU_ARCH=gfx1151`) to build for
 another one, and `CUDA_HOME` / `ROCM_HOME` for non-standard install paths.
+
+On discrete GPUs, Iris uses currently available VRAM to choose between resident
+weights and streaming. Final VAE decoding can release the transformer and retry
+on the GPU when memory is tight. The next generation reloads the transformer
+if it was released. Use `-v` to see streaming and decode retry messages. See
+[the CUDA comparison](CUDA_UPSTREAM_COMPARISON.md) for the baseline measurements.
 
 For `make blas` on Linux, install OpenBLAS first:
 ```bash
@@ -648,7 +658,10 @@ This reduces peak memory from ~16GB to ~4-5GB, making inference possible on 16GB
 
 **Performance varies by backend:**
 
-- **MPS, CUDA, ROCm:** mmap is the **fastest** mode. The weights are stored in bf16 format and go from the memory-mapped files to GPU memory without conversion; the transformer weights are uploaded once, at load time.
+- **MPS, CUDA, ROCm:** BF16 transformer weights can be uploaded directly from
+  memory-mapped files. On CUDA and ROCm, the transformer uploads weights once
+  when memory permits and streams blocks when necessary. Z-Image accepts the
+  standard weight index and the `.index.bf16.json` variant.
 
 - **BLAS (CPU):** mmap is **slightly slower** but uses much less RAM. BLAS requires f32 weights, so each block must be converted from bf16->f32 on every step (25 blocks x 4 steps = 100 conversions). With `--no-mmap`, this conversion happens once at startup. **Recommendation:** If you have 32GB+ RAM and use BLAS, try `--no-mmap` for faster inference. If RAM is limited, mmap lets you run at all.
 

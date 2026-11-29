@@ -6,6 +6,9 @@
  */
 
 #include "iris.h"
+#if defined(IRIS_DEV) && !defined(USE_METAL)
+#include "iris_dev.h"
+#endif
 #include "iris_kernels.h"
 #include "iris_safetensors.h"
 #include "iris_qwen3.h"
@@ -45,6 +48,9 @@ extern float *iris_vae_encode(iris_vae_t *vae, const float *img,
                               int batch, int H, int W, int *out_h, int *out_w);
 extern iris_image *iris_vae_decode(iris_vae_t *vae, const float *latent,
                                    int batch, int latent_h, int latent_w);
+extern iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
+                                              int batch, int latent_h, int latent_w,
+                                              int (*release_memory)(void *), void *opaque);
 extern float *iris_image_to_tensor(const iris_image *img);
 
 extern iris_transformer_flux_t *iris_transformer_load_flux(FILE *f);
@@ -601,6 +607,31 @@ void iris_release_text_encoder(iris_ctx *ctx) {
 #endif
 }
 
+#if defined(IRIS_DEV) && !defined(USE_METAL)
+static int iris_release_transformers_for_decode(void *opaque) {
+    iris_ctx *ctx = opaque;
+    if (iris_verbose)
+        fprintf(stderr, "VAE: releasing transformer weights and retrying GPU decode\n");
+    iris_transformer_free_flux(ctx->transformer);
+    iris_transformer_free_flux3(ctx->flux3_transformer);
+    iris_transformer_free_zimage(ctx->zi_transformer);
+    ctx->transformer = NULL;
+    ctx->flux3_transformer = NULL;
+    ctx->zi_transformer = NULL;
+    iris_dev_release_scratch();
+    return 1;
+}
+#endif
+
+static iris_image *iris_decode_final(iris_ctx *ctx, const float *latent, int h, int w) {
+#if defined(IRIS_DEV) && !defined(USE_METAL)
+    return iris_vae_decode_with_retry(ctx->vae, latent, 1, h, w,
+                                      iris_release_transformers_for_decode, ctx);
+#else
+    return iris_vae_decode(ctx->vae, latent, 1, h, w);
+#endif
+}
+
 /* Lazy-load the Flux transformer from safetensors files. Deferred to
  * generation time because the text encoder must be freed first -- both
  * are too large to fit in memory simultaneously. Once loaded, the
@@ -820,7 +851,7 @@ static iris_image *iris_generate_zimage_with_embeddings(iris_ctx *ctx,
     iris_image *img = NULL;
     if (ctx->vae) {
         if (iris_phase_callback) iris_phase_callback("decoding image", 0);
-        img = iris_vae_decode(ctx->vae, latent, 1, post_h, post_w);
+        img = iris_decode_final(ctx, latent, post_h, post_w);
         if (iris_phase_callback) iris_phase_callback("decoding image", 1);
     }
 
@@ -891,7 +922,7 @@ static iris_image *iris_generate_flux3_with_embeddings(iris_ctx *ctx,
     }
 
     if (iris_phase_callback) iris_phase_callback("decoding image", 0);
-    iris_image *img = iris_vae_decode(ctx->vae, latent, 1, latent_h, latent_w);
+    iris_image *img = iris_decode_final(ctx, latent, latent_h, latent_w);
     if (iris_phase_callback) iris_phase_callback("decoding image", 1);
     free(latent);
     return img;
@@ -1073,7 +1104,7 @@ static iris_image *iris_generate_flux3_refs(iris_ctx *ctx, const char *prompt,
         goto done;
     }
     if (iris_phase_callback) iris_phase_callback("decoding image", 0);
-    img = iris_vae_decode(ctx->vae, latent, 1, latent_h, latent_w);
+    img = iris_decode_final(ctx, latent, latent_h, latent_w);
     if (iris_phase_callback) iris_phase_callback("decoding image", 1);
     free(latent);
 
@@ -1254,7 +1285,7 @@ iris_image *iris_generate(iris_ctx *ctx, const char *prompt,
     iris_image *img = NULL;
     if (ctx->vae) {
         if (iris_phase_callback) iris_phase_callback("decoding image", 0);
-        img = iris_vae_decode(ctx->vae, latent, 1, latent_h, latent_w);
+        img = iris_decode_final(ctx, latent, latent_h, latent_w);
         if (iris_phase_callback) iris_phase_callback("decoding image", 1);
     }
 
@@ -1357,7 +1388,7 @@ iris_image *iris_generate_with_embeddings(iris_ctx *ctx,
     iris_image *img = NULL;
     if (ctx->vae) {
         if (iris_phase_callback) iris_phase_callback("decoding image", 0);
-        img = iris_vae_decode(ctx->vae, latent, 1, latent_h, latent_w);
+        img = iris_decode_final(ctx, latent, latent_h, latent_w);
         if (iris_phase_callback) iris_phase_callback("decoding image", 1);
     } else {
         set_error("No VAE loaded");
@@ -1453,7 +1484,7 @@ iris_image *iris_generate_with_embeddings_and_noise(iris_ctx *ctx,
     iris_image *img = NULL;
     if (ctx->vae) {
         if (iris_phase_callback) iris_phase_callback("decoding image", 0);
-        img = iris_vae_decode(ctx->vae, latent, 1, latent_h, latent_w);
+        img = iris_decode_final(ctx, latent, latent_h, latent_w);
         if (iris_phase_callback) iris_phase_callback("decoding image", 1);
     } else {
         set_error("No VAE loaded");
@@ -1734,7 +1765,7 @@ iris_image *iris_img2img(iris_ctx *ctx, const char *prompt,
     iris_image *result = NULL;
     if (ctx->vae) {
         if (iris_phase_callback) iris_phase_callback("decoding image", 0);
-        result = iris_vae_decode(ctx->vae, latent, 1, out_lat_h, out_lat_w);
+        result = iris_decode_final(ctx, latent, out_lat_h, out_lat_w);
         if (iris_phase_callback) iris_phase_callback("decoding image", 1);
     }
 
@@ -1970,7 +2001,7 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
     iris_image *result = NULL;
     if (ctx->vae) {
         if (iris_phase_callback) iris_phase_callback("decoding image", 0);
-        result = iris_vae_decode(ctx->vae, latent, 1, latent_h, latent_w);
+        result = iris_decode_final(ctx, latent, latent_h, latent_w);
         if (iris_phase_callback) iris_phase_callback("decoding image", 1);
     }
 
@@ -2174,7 +2205,7 @@ iris_image *iris_img2img_debug_py(iris_ctx *ctx, const iris_params *params) {
     iris_image *result = NULL;
     if (ctx->vae) {
         if (iris_phase_callback) iris_phase_callback("decoding image", 0);
-        result = iris_vae_decode(ctx->vae, latent, 1, latent_h, latent_w);
+        result = iris_decode_final(ctx, latent, latent_h, latent_w);
         if (iris_phase_callback) iris_phase_callback("decoding image", 1);
     }
 

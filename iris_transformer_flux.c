@@ -3499,6 +3499,7 @@ typedef struct {
 } dev_single_flux_t;
 
 struct dev_flux {
+    int streaming;
     dev_stream_flux_t *streams;  /* [double_layers, 2]: text, image */
     dev_single_flux_t *single;
     uint16_t *img_in, *txt_in, *t_lin1, *t_lin2;
@@ -3573,30 +3574,35 @@ static void dev_free_activations_flux(struct dev_flux *d) {
     d->seq = 0;
 }
 
+static void dev_free_stream_flux(dev_stream_flux_t *s) {
+    iris_dev_free(s->qkv);
+    iris_dev_free(s->proj);
+    iris_dev_free(s->ff_in);
+    iris_dev_free(s->ff_out);
+    iris_dev_free(s->norm_q);
+    iris_dev_free(s->norm_k);
+    memset(s, 0, sizeof(*s));
+}
+
+static void dev_free_single_flux(dev_single_flux_t *s) {
+    iris_dev_free(s->w_in);
+    iris_dev_free(s->w_out);
+    iris_dev_free(s->norm_q);
+    iris_dev_free(s->norm_k);
+    memset(s, 0, sizeof(*s));
+}
+
 static void dev_free_flux(iris_transformer_flux_t *tf) {
     struct dev_flux *d = tf->dev;
     if (!d) return;
-    if (d->streams) {
-        for (int i = 0; i < 2 * tf->num_double_layers; i++) {
-            dev_stream_flux_t *s = &d->streams[i];
-            iris_dev_free(s->qkv);
-            iris_dev_free(s->proj);
-            iris_dev_free(s->ff_in);
-            iris_dev_free(s->ff_out);
-            iris_dev_free(s->norm_q);
-            iris_dev_free(s->norm_k);
-        }
-        free(d->streams);
-    }
-    if (d->single) {
-        for (int i = 0; i < tf->num_single_layers; i++) {
-            iris_dev_free(d->single[i].w_in);
-            iris_dev_free(d->single[i].w_out);
-            iris_dev_free(d->single[i].norm_q);
-            iris_dev_free(d->single[i].norm_k);
-        }
-        free(d->single);
-    }
+    if (d->streams)
+        for (int i = 0; i < 2 * tf->num_double_layers; i++)
+            dev_free_stream_flux(&d->streams[i]);
+    if (d->single)
+        for (int i = 0; i < tf->num_single_layers; i++)
+            dev_free_single_flux(&d->single[i]);
+    free(d->streams);
+    free(d->single);
     iris_dev_free(d->img_in);
     iris_dev_free(d->txt_in);
     iris_dev_free(d->t_lin1);
@@ -3613,6 +3619,41 @@ static void dev_free_flux(iris_transformer_flux_t *tf) {
     iris_dev_free(d->in_bf16);
     free(d);
     tf->dev = NULL;
+}
+
+static int dev_load_double_flux(iris_transformer_flux_t *tf, int i) {
+    struct dev_flux *d = tf->dev;
+    size_t dim = tf->hidden_size, mlp = tf->mlp_hidden;
+    double_block_t b = {0};
+    load_double_block_weights(&b, tf->sf_files, tf->num_sf_files, i, dim, mlp, 1);
+    int ok = dev_load_stream_flux(&d->streams[2*i],
+        b.txt_q_weight_bf16, b.txt_k_weight_bf16, b.txt_v_weight_bf16,
+        b.txt_proj_weight_bf16, b.txt_mlp_gate_weight_bf16, b.txt_mlp_up_weight_bf16,
+        b.txt_mlp_down_weight_bf16, b.txt_norm_q_weight, b.txt_norm_k_weight,
+        dim, mlp, tf->head_dim);
+    if (ok) ok = dev_load_stream_flux(&d->streams[2*i+1],
+        b.img_q_weight_bf16, b.img_k_weight_bf16, b.img_v_weight_bf16,
+        b.img_proj_weight_bf16, b.img_mlp_gate_weight_bf16, b.img_mlp_up_weight_bf16,
+        b.img_mlp_down_weight_bf16, b.img_norm_q_weight, b.img_norm_k_weight,
+        dim, mlp, tf->head_dim);
+    free_double_block_weights(&b);
+    return ok;
+}
+
+static int dev_load_single_flux(iris_transformer_flux_t *tf, int i) {
+    struct dev_flux *d = tf->dev;
+    size_t dim = tf->hidden_size, mlp = tf->mlp_hidden;
+    single_block_t b = {0};
+    load_single_block_weights(&b, tf->sf_files, tf->num_sf_files, i, dim, mlp, 1);
+    dev_single_flux_t *s = &d->single[i];
+    const uint16_t *in = b.qkv_mlp_weight_bf16, *out = b.proj_mlp_weight_bf16;
+    size_t ni = (3 * dim + 2 * mlp) * dim, no = dim * (dim + mlp);
+    s->w_in = dev_rows_flux(&in, &ni, 1);
+    s->w_out = dev_rows_flux(&out, &no, 1);
+    s->norm_q = dev_f32_flux(b.norm_q_weight, tf->head_dim);
+    s->norm_k = dev_f32_flux(b.norm_k_weight, tf->head_dim);
+    free_single_block_weights(&b);
+    return s->w_in && s->w_out && s->norm_q && s->norm_k;
 }
 
 static int dev_load_flux(iris_transformer_flux_t *tf) {
@@ -3636,34 +3677,16 @@ static int dev_load_flux(iris_transformer_flux_t *tf) {
     d->streams = calloc(2 * tf->num_double_layers, sizeof(*d->streams));
     d->single = calloc(tf->num_single_layers, sizeof(*d->single));
     if ((!d->streams && tf->num_double_layers) || (!d->single && tf->num_single_layers)) goto fail;
-    for (int i = 0; i < tf->num_double_layers; i++) {
-        double_block_t b = {0};
-        load_double_block_weights(&b, tf->sf_files, tf->num_sf_files, i, dim, mlp, 1);
-        int ok = dev_load_stream_flux(&d->streams[2*i],
-            b.txt_q_weight_bf16, b.txt_k_weight_bf16, b.txt_v_weight_bf16,
-            b.txt_proj_weight_bf16, b.txt_mlp_gate_weight_bf16, b.txt_mlp_up_weight_bf16,
-            b.txt_mlp_down_weight_bf16, b.txt_norm_q_weight, b.txt_norm_k_weight,
-            dim, mlp, tf->head_dim);
-        if (ok) ok = dev_load_stream_flux(&d->streams[2*i+1],
-            b.img_q_weight_bf16, b.img_k_weight_bf16, b.img_v_weight_bf16,
-            b.img_proj_weight_bf16, b.img_mlp_gate_weight_bf16, b.img_mlp_up_weight_bf16,
-            b.img_mlp_down_weight_bf16, b.img_norm_q_weight, b.img_norm_k_weight,
-            dim, mlp, tf->head_dim);
-        free_double_block_weights(&b);
-        if (!ok) goto fail;
-    }
-    for (int i = 0; i < tf->num_single_layers; i++) {
-        single_block_t b = {0};
-        load_single_block_weights(&b, tf->sf_files, tf->num_sf_files, i, dim, mlp, 1);
-        dev_single_flux_t *s = &d->single[i];
-        const uint16_t *in = b.qkv_mlp_weight_bf16, *out = b.proj_mlp_weight_bf16;
-        size_t ni = (3 * dim + 2 * mlp) * dim, no = dim * (dim + mlp);
-        s->w_in = dev_rows_flux(&in, &ni, 1);
-        s->w_out = dev_rows_flux(&out, &no, 1);
-        s->norm_q = dev_f32_flux(b.norm_q_weight, tf->head_dim);
-        s->norm_k = dev_f32_flux(b.norm_k_weight, tf->head_dim);
-        free_single_block_weights(&b);
-        if (!s->w_in || !s->w_out || !s->norm_q || !s->norm_k) goto fail;
+    size_t block_bytes = (4 * dim * dim + 3 * dim * mlp) * sizeof(uint16_t);
+    size_t weights = block_bytes * (2 * tf->num_double_layers + tf->num_single_layers);
+    d->streaming = !iris_dev_weights_fit(weights);
+    if (!d->streaming) {
+        for (int i = 0; i < tf->num_double_layers; i++)
+            if (!dev_load_double_flux(tf, i)) goto fail;
+        for (int i = 0; i < tf->num_single_layers; i++)
+            if (!dev_load_single_flux(tf, i)) goto fail;
+    } else if (iris_verbose) {
+        fprintf(stderr, "FLUX.2: streaming GPU weights\n");
     }
     d->vec = iris_dev_alloc((tc + 19 * dim) * sizeof(float));
     d->vec_bf16 = iris_dev_alloc((tc + dim) * sizeof(uint16_t));
@@ -3784,6 +3807,7 @@ static float *forward_dev_flux(iris_transformer_flux_t *tf,
     double start = tf_get_time_ms();
 
     for (int l = 0; l < tf->num_double_layers; l++) {
+        if (d->streaming && !dev_load_double_flux(tf, l)) goto fail_weights;
         /* Two QKV GEMMs write contiguous rows of the joint attention input. */
         for (int m = 0; m < 2; m++) {
             dev_stream_flux_t *b = &d->streams[2*l + m];
@@ -3821,12 +3845,17 @@ static float *forward_dev_flux(iris_transformer_flux_t *tf,
             iris_dev_linear_f32(d->out, d->cat, b->ff_out, n, mlp, dim);
             iris_dev_residual(x, d->out, mod + 5 * dim, n, dim);
         }
+        if (d->streaming) {
+            dev_free_stream_flux(&d->streams[2*l]);
+            dev_free_stream_flux(&d->streams[2*l + 1]);
+        }
         if (iris_substep_callback) iris_substep_callback(IRIS_SUBSTEP_DOUBLE_BLOCK, l, tf->num_double_layers);
     }
     iris_dev_sync();
     double double_time = tf_get_time_ms() - start;
     start = tf_get_time_ms();
     for (int l = 0; l < tf->num_single_layers; l++) {
+        if (d->streaming && !dev_load_single_flux(tf, l)) goto fail_weights;
         dev_single_flux_t *b = &d->single[l];
         int ldh = 3 * dim + 2 * mlp, ldc = dim + mlp;
         iris_dev_layer_norm_mod(d->norm, d->x, mod_single, mod_single + dim, seq, dim, 1e-6f);
@@ -3840,6 +3869,7 @@ static float *forward_dev_flux(iris_transformer_flux_t *tf,
         iris_dev_swiglu(d->cat + dim, ldc, d->h + 3 * dim, d->h + 3 * dim + mlp, ldh, seq, mlp);
         iris_dev_linear_f32(d->out, d->cat, b->w_out, seq, ldc, dim);
         iris_dev_residual(d->x, d->out, mod_single + 2 * dim, seq, dim);
+        if (d->streaming) dev_free_single_flux(b);
         if (iris_substep_callback) iris_substep_callback(IRIS_SUBSTEP_SINGLE_BLOCK, l, tf->num_single_layers);
     }
     iris_dev_sync();
@@ -3860,8 +3890,11 @@ static float *forward_dev_flux(iris_transformer_flux_t *tf,
     iris_timing_transformer_total += double_time + single_time + final_time;
     if (iris_substep_callback) iris_substep_callback(IRIS_SUBSTEP_FINAL_LAYER, 0, 1);
     return output;
+fail_weights:
+    free(tokens);
+    free(output);
 fail:
-    fprintf(stderr, "FLUX.2: GPU workspace allocation failed, using the CPU\n");
+    fprintf(stderr, "FLUX.2: GPU allocation allocation failed, using the CPU\n");
     dev_free_flux(tf);
     return NULL;
 }
