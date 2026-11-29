@@ -1,4 +1,8 @@
-# MPS Speed Optimization Log
+# Historical upstream MPS optimization log
+
+These measurements describe upstream Iris on Apple Silicon in February 2026.
+See the [Iris Lite integration benchmarks](CUDA_UPSTREAM_COMPARISON.md#integration-on-2026-11-29)
+and the [low-memory roadmap](LOW_MEMORY_ROADMAP.md) for the fork's work.
 
 ## Guidelines
 - Complexity increase must be justified by speed results
@@ -9,8 +13,8 @@
 - **Before committing**: run `make test` to verify no regressions
 - **Benchmark command**:
   ```bash
-  ./flux -d flux-klein-4b -p "A woman wearing sunglasses" -o /tmp/bench.png -W 256 -H 256 -v --seed 42
-  ./flux -d flux-klein-4b -p "A woman wearing sunglasses" -o /tmp/bench.png -W 512 -H 512 -v --seed 42
+  ./iris -d flux-klein-4b -p "A woman wearing sunglasses" -o /tmp/bench.png -W 256 -H 256 -v --seed 42
+  ./iris -d flux-klein-4b -p "A woman wearing sunglasses" -o /tmp/bench.png -W 512 -H 512 -v --seed 42
   ```
 
 ## Pipeline
@@ -22,7 +26,7 @@
 4. VAE Decode:       latents -> VAE decoder -> RGB image
 ```
 
-## Current Baseline (2026-02-06 / MacBook Pro M3 Max 40-core GPU, 128 GB, 400 GB/s)
+## February 2026 Baseline (2026-02-06 / MacBook Pro M3 Max 40-core GPU, 128 GB, 400 GB/s)
 
 ### 256x256 (seq=256+512=768 tokens)
 - Text encoding: 1.0s (Qwen3, GPU-resident forward, was 1.9s)
@@ -154,7 +158,7 @@
 - **Result: 256x256 VAE 0.4s → 0.2s (50% faster), 512x512 VAE 1.6s → 0.5s (69% faster)**
 - **End-to-end: 256x256 5.4s → 5.2s, 512x512 8.6s → 7.5s (13% faster)**
 
-### Next targets
+### Targets identified at the time
 - **Text encoder (Qwen3)**: now 1.0s — theoretical ~430ms. Bottleneck is cache fill + GPU overlap.
 - **VAE decoder**: now 0.2s/0.5s — mid-block attention still on CPU (~50ms at 512x512)
   - Could move attention to GPU for small additional gain

@@ -5,7 +5,7 @@ Recorded 2026-10-31. Compared this fork at `c08d239` against
 (upstream commit dated 2026-10-23). These are historical measurements, not a
 claim about later upstream versions.
 
-## Decision to revisit
+## What the October comparison showed
 
 Use upstream as the long-term integration base, preserving this fork's direct
 BF16 loading, bounded weight streaming, and VAE memory handling. Upstream is
@@ -126,47 +126,21 @@ Upstream is the stronger foundation for model coverage and GPU execution when we
 
 A practical consolidation would use upstream as the base and port the fork's low-memory loading, streaming and VAE improvements. A resident path when the complete pipeline fits, with a budgeted offload path otherwise, would combine the advantages. Persistent-process latency was not measured here; the expectation that it amortizes upstream's loading cost is an inference from retained model state.
 
-## Implementation work to resume
+## Earlier fork measurements
 
-1. Create a separate integration branch from upstream and preserve the measured
-   fork commit for reference. Adapt useful behavior to `iris_dev.h` instead of
-   carrying both CUDA implementations forward unchanged.
-2. Port direct BF16 Z-Image loading, including variant-index discovery and
-   mmap-backed matrix access. Avoid expanding the whole checkpoint to FP32
-   host weights and then converting it back to BF16 for upload. Keep support
-   for the official FP32 checkpoint.
-3. Budget VRAM for the complete pipeline: transformer weights, activations,
-   attention/convolution scratch, and VAE decode. The observed upstream
-   1024 Z-Image failure occurred during GPU VAE decode after successful
-   denoising. Profile allocations to confirm which buffers dominate; then
-   evict/release transformer buffers before decode or use bounded VAE
-   workspaces. Preserve interactive reload behavior deliberately.
-4. Support full residency when it fits and bounded block streaming otherwise.
-   Replace the fork's fixed 1.5 GiB FLUX retention ceiling with a measured,
-   configurable/adaptive budget. Add a Z-Image retention policy; its current
-   path invalidates each block after use. Include Qwen3 in the memory policy.
-5. Retain upstream FlashAttention and fused normalization/RoPE while evaluating
-   the fork's fused upsample-convolution and residual spilling. Validate
-   numerical output for the differing BF16/TF32 convolution paths.
-6. Once the baseline is correct, profile transfer stalls. Evaluate pinned
-   staging and next-block prefetch with a separate transfer stream and two
-   reusable weight arenas. See [CUDA_OPTIMIZATION_NOTES.md](CUDA_OPTIMIZATION_NOTES.md)
-   for the earlier optimization candidates.
-7. Re-run `make test` on both baselines and the integrated build. Benchmark
-   FLUX.2 and Z-Image at 512 and 1024 square, plus FLUX.3 once suitable weights
-   are available. Keep fresh-process, persistent-process, cached-prompt, and
-   changed-prompt results separate. Record host RAM, process VRAM, load time,
-   denoising, VAE decode, and total time. Confirm device selection explicitly.
+Before integration, Z-Image Turbo BF16 at 1024×1024 and eight Euler steps
+used 3.45 GiB of peak board memory and took 37.05 seconds to denoise on an
+8 GiB Ampere GPU. The table below reports sampled process VRAM, a different
+memory metric.
 
-A successful integration should preserve upstream's resident-path speed while
-completing Z-Image 1024 GPU decoding on the 5060 Ti and retaining a useful
-streaming path for smaller GPUs. No persistent-process benchmark, FLUX.3
-benchmark, or controlled ablation of individual kernel optimizations was
-performed in this session.
+A separate ComfyUI comparison measured 26.20 seconds for the first complete
+workflow and 12.29 seconds for a repeat in the same process with the same prompt.
+That repeat reused model objects and the prompt embedding, which differs from
+the fresh-process timings below.
 
 ## Integration on 2026-11-29
 
-The integration branch uses the upstream FLUX.3 and device backends. Qwen3,
+Iris Lite uses the upstream FLUX.3 and device backends. Qwen3,
 FLUX.2, FLUX.3 and Z-Image check free device memory before loading large weight
 sets. When residency would leave less than 2 GiB free, they stream layers or
 blocks and keep the activations on the device. Metal retains its residency
@@ -180,10 +154,7 @@ after an allocation failure. If the transformer was released, the next image
 reloads it. Convolution and attention scratch can use smaller tiles when an
 allocation fails.
 
-The next laptop experiment can reuse the 256-pixel FLUX.2 baseline described
-above. For the 8 GiB path, the remaining performance questions are how much
-weight retention and next-block prefetch help, and whether a smaller VAE
-workspace can reclaim room for the display or higher resolutions.
+See the [low-memory roadmap](LOW_MEMORY_ROADMAP.md) for planned experiments.
 
 Validation on the integration build used the same prompt, seed, checkpoints and
 step counts as the earlier comparison. These are individual fresh-process runs

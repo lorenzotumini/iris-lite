@@ -11,7 +11,8 @@ FLUX.2 Klein 4B and Z-Image Turbo BF16 have completed 1024×1024 generation on
 tested NVIDIA GPUs with 8 and 16 GiB of VRAM. These are measured configurations.
 Memory needs depend on the model, resolution, reference images, and free memory
 at runtime. Lower VRAM targets and integrated GPU acceleration are areas for
-future experiments. See the [benchmark and integration notes](CUDA_UPSTREAM_COMPARISON.md).
+future experiments. See the [benchmark and integration notes](CUDA_UPSTREAM_COMPARISON.md#integration-on-2026-11-29)
+and the [low-memory roadmap](LOW_MEMORY_ROADMAP.md).
 
 Supported model families:
 
@@ -416,6 +417,10 @@ pip install huggingface_hub && python download_model.py zimage-turbo
 
 ## How Fast Is It?
 
+See the [Iris Lite benchmarks](CUDA_UPSTREAM_COMPARISON.md#integration-on-2026-11-29)
+for measured 8 GiB and 16 GiB configurations. The timings below are from
+upstream Iris and community reports.
+
 Benchmarks on **Apple M3 Max** (128GB RAM), Flux distilled model (4 steps).
 
 The MPS implementation is faster than the PyTorch optimized pipeline at all resolutions.
@@ -433,7 +438,7 @@ The MPS implementation is faster than the PyTorch optimized pipeline at all reso
 - The `make generic` backend (pure C, no BLAS) is approximately 30x slower than BLAS and not included in benchmarks.
 - The fastest implementation for Metal remains [the Draw Things app](https://drawthings.ai/) that can produce a 1024x1024 image in just 14.23 seconds (in the same hardware), however it is worth noting that it uses 6-bit quantized weights, while this implementation uses the official BF16 weights. The 6-bit quantization used by Draw Things provides both a big memory win and a moderate speed advantage (not nearly as much as it could in an LLM, where causal attention is dominated by memory bandwidth); if we account for this, the performance is comparable.
 
-### Timings on recent GPUs
+### Upstream FLUX.3 and other GPU timings
 
 FLUX.3 Image Klein distilled, default 16 steps, wall clock including model
 loading:
