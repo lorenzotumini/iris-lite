@@ -1,4 +1,4 @@
-# Iris - C Image Generation Engine
+# Iris Lite - C Image Generation Engine
 # Supported models: FLUX.2 Klein (4B/9B), Z-Image-Turbo (6B), FLUX.3 Image Klein
 # Makefile
 
@@ -29,7 +29,7 @@ DEBUG_CFLAGS = -Wall -Wextra -g -O0 -DDEBUG -fsanitize=address
 all: help
 
 help:
-	@echo "Iris - Build Targets"
+	@echo "Iris Lite - Build Targets"
 	@echo ""
 	@echo "Choose a backend:"
 	@echo "  make generic  - Pure C, no dependencies (slow)"

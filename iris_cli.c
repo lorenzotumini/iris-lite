@@ -1,5 +1,5 @@
 /*
- * Iris Interactive CLI Mode
+ * Iris Lite Interactive CLI Mode
  *
  * A REPL-style interface for image generation. Type prompts to generate
  * images, use bang commands (!help, !save, etc.) for control.
@@ -1087,7 +1087,7 @@ static int process_prompt(char *line) {
  * ====================================================================== */
 
 static void print_banner(void) {
-    printf("\nIris Interactive Mode\n");
+    printf("\nIris Lite Interactive Mode\n");
     printf("=====================\n");
     printf("Model: %s\n", state.model_dir);
 

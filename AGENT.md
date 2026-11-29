@@ -3,7 +3,7 @@ This is a C implementation of three image synthesis model families:
 - Z-Image-Turbo (6B)
 - FLUX.3 Image Klein (5.6B)
 
-The project is called "Iris" (from the Greek goddess of the rainbow).
+The project is called "Iris Lite". It is a fork of Iris focused on local image generation with limited memory.
 The Flux models are created by Black Forest Labs.
 Z-Image-Turbo is published as `Tongyi-MAI/Z-Image-Turbo`.
 

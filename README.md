@@ -1,7 +1,7 @@
-# Iris · Local image generation with limited memory
+# Iris Lite · Local image generation with limited memory
 
-This fork of [Iris](https://github.com/antirez/iris.c) aims to make local image
-generation practical on ordinary laptops and desktops with limited RAM or VRAM.
+Iris Lite makes local image generation practical on laptops and desktops with
+limited RAM or VRAM. It is a fork of [Iris](https://github.com/antirez/iris.c).
 It keeps upstream's C inference engine and uses the GPU when available. On
 discrete GPUs, it keeps model weights resident when there is room and streams
 blocks when memory is tight. On CPU, memory-mapped weights and optional BLAS
@@ -27,7 +27,7 @@ Supported model families:
   - **5.6B base** (50 steps, CFG. FLUX Kommunity License). Implemented but not tested yet: the weights were not accessible at the time of writing.
   - Text-to-image, editing (`-i image`) and multi-reference generation (`-i` repeated).
 
-Iris provides Metal (Apple), CUDA (NVIDIA), ROCm (AMD), and CPU backends.
+Iris Lite provides Metal (Apple), CUDA (NVIDIA), ROCm (AMD), and CPU backends.
 
 ## Quick Start
 
@@ -316,8 +316,8 @@ out of memory). The build targets the GPU of the machine it runs on; set
 `GPU_ARCH` (e.g. `GPU_ARCH=sm_121` or `GPU_ARCH=gfx1151`) to build for
 another one, and `CUDA_HOME` / `ROCM_HOME` for non-standard install paths.
 
-On discrete GPUs, Iris uses currently available VRAM to choose between resident
-weights and streaming. Final VAE decoding can release the transformer and retry
+On discrete GPUs, Iris Lite uses available VRAM to choose whether to keep weights
+resident or stream them. Final VAE decoding can release the transformer and retry
 on the GPU when memory is tight. The next generation reloads the transformer
 if it was released. Use `-v` to see streaming and decode retry messages. See
 [the CUDA comparison](CUDA_UPSTREAM_COMPARISON.md) for the baseline measurements.
