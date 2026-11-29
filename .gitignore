@@ -3,6 +3,7 @@
 
 # Compiled binaries
 flux
+/iris
 
 # Model weights (large files)
 flux-klein-*/
@@ -23,6 +24,11 @@ documents/
 *.swo
 *~
 .DS_Store
+
+# Local development environments
+/.test-venv/
+/.venv/
+/.envrc
 
 # Build artifacts
 *.a
