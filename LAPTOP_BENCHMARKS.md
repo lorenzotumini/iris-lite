@@ -87,3 +87,41 @@ Then compare the same workload with a prototype that offloads large
 transformer projections to the MX330 while keeping the other operations on
 the CPU. The existing Iris CUDA backend uses Ampere-class BF16 GPU
 operations. This Pascal probe uses BF16 storage and FP32 compute.
+
+## Native Windows versus WSL on the MX330
+
+The same `sm_61` cubin, assembled with the Windows CUDA 12.4 toolkit, ran and
+returned the expected value through the CUDA driver API on both Windows and
+Ubuntu WSL2. The WSL test used its existing driver interface. A Linux CUDA
+compiler and cuBLAS were outside this check.
+
+The probe used the same 64 MiB pinned host buffer and device allocation for
+both copy sizes. Values below are the range of two run medians, with OS order
+reversed in the second run. They include host call overhead. Each run warmed
+up each buffer size and direction before measuring 101 small copies and 15
+large copies.
+
+| Pinned CUDA copy | Native Windows | Ubuntu WSL2 |
+|---|---:|---:|
+| 4 KiB host → device | 15–16 µs | 62–77 µs |
+| 4 KiB device → host | 13–14 µs | 44–65 µs |
+| 64 MiB host → device | 2.99–3.03 GB/s | 3.02 GB/s |
+| 64 MiB device → host | 3.15–3.19 GB/s | 3.11–3.14 GB/s |
+
+This makes WSL2 a reasonable place to prototype large projection offload.
+The native latency advantage could matter for frequent small transfers or
+synchronization. Compare the same full pipeline and model when deciding whether
+to port for speed. Keep the WSL checkpoint on its Linux filesystem to avoid
+measuring the Windows mount as part of CUDA overhead. See [Microsoft's WSL
+filesystem guidance](https://learn.microsoft.com/en-us/windows/wsl/interop)
+and [NVIDIA's WSL CUDA limitations](https://docs.nvidia.com/cuda/wsl-user-guide/index.html).
+
+A Windows UCRT64 GCC syntax check on the generic C sources found three
+blocking files. `iris_safetensors.c` uses `sys/mman.h`, which needs a read-only
+Windows mapping implementation that handles multi-GiB model shards.
+`linenoise.c` needs a Windows console implementation or can be omitted from
+a first one-shot build. `terminals.c` uses `mkstemps` for a terminal image
+preview. A native build also needs compiler and library configuration,
+linking, and image regression tests. The syntax check covered generic C
+compilation, so it provides no native link or CUDA compatibility result for
+the full application.
