@@ -30,8 +30,11 @@ record the tested configurations and remaining validation gaps.
   Intel Iris Plus, and CPU OpenBLAS on three FLUX.2 and Qwen3 projections.
   The first WSL build offloads large BF16 projections and widens weights to
   FP32 on the MX330. Measure smaller matrices to tune its cutoff.
-- Compare full 256×256 FLUX.2 generation against CPU OpenBLAS once the
-  checkpoint is available on Jarvis. Measure stage times and peak RAM and VRAM.
+- The [full-image baseline](LAPTOP_BENCHMARKS.md#full-image-results-on-jarvis)
+  shows a 39–42% wall-time reduction at 256×256. Profile the single-block
+  projections and CPU attention, which together took about 59 s in the
+  repeated offload run. Measure bulk transfers and total VRAM alongside
+  the explicit CUDA workspace.
 - The older Intel iGPU produced mixed DirectML FP32 results. Explore other
   kernels or more capable integrated GPUs if they can improve end-to-end
   generation under memory pressure.

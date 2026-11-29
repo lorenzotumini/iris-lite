@@ -69,24 +69,20 @@ range. The NVCC command above needed
 for the probe. Use a host compiler supported by your CUDA toolkit for a
 regular build.
 
-## Full image baseline
+## Full-image setup
 
-Iris Lite built successfully with `make blas` in Jarvis's Ubuntu WSL. Its local
-FLUX.2 cache contained revision references and no checkpoint files. The
-workstation has the checkpoint, but a 32 MiB SSH transfer probe took about
-13 seconds, putting a 15 GiB transfer on the order of an hour or more at that
-rate. Repeat the full image run once the checkpoint is available on Jarvis:
+Jarvis uses the workstation's FLUX.2 Klein 4B checkpoint, copied by USB HDD
+and placed at `~/models/flux-klein-4b` on WSL's ext4 filesystem. Build
+`cuda-offload` as described below, then run:
 
 ```sh
-OPENBLAS_NUM_THREADS=8 ./iris -d /path/to/flux-klein-4b \
+IRIS_CUDA_OFFLOAD=1 ./iris -d "$HOME/models/flux-klein-4b" \
     -p "A red apple on a wooden table" --seed 123 --steps 4 \
-    -W 256 -H 256 -o jarvis-flux2-cpu.png -v
+    --blas-threads 8 -W 256 -H 256 -o jarvis-flux2.png -v
 ```
 
-Then compare the same workload with a prototype that offloads large
-transformer projections to the MX330 while keeping the other operations on
-the CPU. The existing Iris CUDA backend uses Ampere-class BF16 GPU
-operations. This Pascal probe uses BF16 storage and FP32 compute.
+Set `IRIS_CUDA_OFFLOAD=0` and use a different output filename for the
+CPU-only comparison. See the [full-image results](#full-image-results-on-jarvis).
 
 ## Native Windows versus WSL on the MX330
 
@@ -180,3 +176,33 @@ regressions and the Z-Image smoke test. A separate 256×256 FLUX.2 CLI run on
 the RTX 5060 Ti reported 579 CUDA projections and 446 MiB of peak explicit
 device workspace. That run verifies end-to-end dispatch; the Jarvis
 measurements above cover standalone projections.
+
+## Full-image results on Jarvis
+
+Measured 2026-11-29 with commit `ba4a548` under Ubuntu WSL2. Each run used
+FLUX.2 Klein 4B distilled, 256×256, four steps, seed 123, the prompt
+“A red apple on a wooden table”, mmap weights and eight OpenBLAS threads.
+The three runs used fresh Iris processes in the order shown. The OS file
+cache was left in its normal state.
+
+| Run | Wall time | Text encoding | Denoising | Decode | Peak process RSS | Peak CUDA projection workspace |
+|---|---:|---:|---:|---:|---:|---:|
+| MX330 offload | 118.24 s | 22.5 s | 83.76 s | 8.6 s | 9.97 GiB | 446 MiB |
+| CPU OpenBLAS | 192.42 s | 30.0 s | 147.46 s | 11.4 s | 9.79 GiB | — |
+| MX330 offload repeat | 111.59 s | 13.9 s | 86.24 s | 8.4 s | 9.97 GiB | 446 MiB |
+
+Both offload runs completed 579 CUDA projections. The explicit projection
+workspace figure excludes CUDA runtime, cuBLAS and other GPU allocations.
+RSS includes resident mappings of model files. Offload shortened wall time by
+39–42% against the single CPU run. The GPU runs differed most during text
+encoding, which is sensitive to model loading and the OS cache.
+
+The two GPU images matched pixel for pixel. CPU and GPU differed by at most one
+RGB channel level on the 0–255 scale, with a mean absolute channel difference
+of 0.0030. All outputs and raw logs are in
+`~/iris-lite-laptop/flux2-256.sSrJXi` on Jarvis.
+
+The repeat spent 65.18 s in single transformer blocks, including 38.66 s
+in the two large projections and 20.47 s in CPU attention. A follow-up can
+measure transfer and compute separately in those projections, and compare
+different BLAS thread counts for the remaining CPU work.
