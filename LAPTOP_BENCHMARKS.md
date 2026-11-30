@@ -203,6 +203,68 @@ of 0.0030. All outputs and raw logs are in
 `~/iris-lite-laptop/flux2-256.sSrJXi` on Jarvis.
 
 The repeat spent 65.18 s in single transformer blocks, including 38.66 s
-in the two large projections and 20.47 s in CPU attention. A follow-up can
-measure transfer and compute separately in those projections, and compare
-different BLAS thread counts for the remaining CPU work.
+in the two large projections and 20.47 s in CPU attention.
+
+## MX330 denoising profile at 256 and 384 pixels
+
+Measured 2026-11-30 on Jarvis under Ubuntu WSL2 with the same checkpoint,
+prompt, seed, mmap settings and four steps as the full-image baseline.
+The WSL checkout was at `7d979ff`, which has the same inference code as
+the previous build at `ba4a548`. Each row is one fresh process, listed
+in run order. The OS file cache was left in its normal state.
+
+| Resolution | BLAS threads | Wall | Text encode | Denoise | Decode | Peak process RSS | Peak CUDA workspace | Sampled GPU memory peak |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256×256 | 8 | 123.75 s | 20.6 s | 89.78 s | 8.4 s | 9.97 GiB | 446 MiB | 493 MiB |
+| 384×384 | 8 | 161.79 s | 15.0 s | 121.57 s | 22.3 s | 10.45 GiB | 483.5 MiB | 531 MiB |
+| 384×384 | 4 | 136.07 s | 16.2 s | 97.67 s | 18.1 s | 10.61 GiB | 483.5 MiB | 531 MiB |
+| 256×256 | 4 | 102.19 s | 13.9 s | 75.34 s | 8.1 s | 9.97 GiB | 446 MiB | 493 MiB |
+
+GPU memory is the maximum device-wide usage reported by `nvidia-smi`
+at roughly 500 ms intervals. A Windows-side query during the 384×384
+eight-thread run also reported 531 MiB used out of 2,048 MiB. This is a
+sampled driver reading and can miss short-lived peaks. All four runs
+offloaded 579 projections. For each resolution, the four- and eight-thread
+PNGs were byte-identical. The 256×256 PNGs also matched the previous
+offload repeat.
+
+| Resolution | BLAS threads | Single-block input projection | Single-block output projection | Single-block CPU attention |
+|---|---:|---:|---:|---:|
+| 256×256 | 8 | 26.47 s | 13.85 s | 19.46 s |
+| 384×384 | 8 | 32.87 s | 15.32 s | 34.81 s |
+| 384×384 | 4 | 36.07 s | 14.68 s | 20.49 s |
+| 256×256 | 4 | 28.02 s | 12.25 s | 13.68 s |
+
+Four BLAS threads reduced denoising by 16% at 256×256 and 20% at
+384×384 in this run. The largest measured change in the single blocks
+was CPU attention. Full wall time also includes model-loading variability.
+
+### CUDA projection timings
+
+A separate scratch build timed the two FLUX.2 Klein 4B single-block
+projection shapes with four BLAS threads. Each projection ran 80 times
+per image (20 blocks × four steps). Host timing measured total calls and
+the memcpy from mapped weights into pinned staging. CUDA events measured
+stream intervals for transfers, BF16-to-FP32 widening, and FP32 SGEMM.
+Host staging can overlap device work, and event timing adds overhead.
+Use the call wall time for totals.
+
+| Resolution | Projection | Call wall | Host weight staging | Activation upload | Weight upload | BF16 widening | FP32 SGEMM | Output readback |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 256×256 | Fused QKV + MLP | 27.74 s | 4.72 s | 0.27 s | 4.46 s | 0.93 s | 15.88 s | 2.51 s |
+| 256×256 | Output | 12.37 s | 2.22 s | 1.07 s | 1.97 s | 0.42 s | 6.84 s | 0.30 s |
+| 384×384 | Fused QKV + MLP | 35.28 s | 5.29 s | 0.38 s | 4.50 s | 0.94 s | 21.67 s | 3.69 s |
+| 384×384 | Output | 14.89 s | 2.04 s | 1.63 s | 1.99 s | 0.42 s | 8.92 s | 0.40 s |
+
+At 384×384, the two projections accounted for about 51 s of the 98 s
+uninstrumented denoising run with four BLAS threads. In the scratch
+build, SGEMM accounted for about 31 s of those calls, and weight staging
+and upload together accounted for about 14 s. BF16 widening took about
+1.4 s at either resolution. Test bounded weight retention or overlapping
+uploads to address weight movement. A larger improvement would also
+need faster matrix multiplication. CPU attention still took 20.5 s in
+single blocks at 384×384 with four threads.
+
+The instrumented PNGs matched their uninstrumented counterparts byte
+for byte. Logs, GPU memory samples, PNGs and the instrumentation scripts
+are on Jarvis in `~/iris-lite-laptop/flux2-profile.4Bx8mG`.

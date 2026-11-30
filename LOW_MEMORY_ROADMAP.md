@@ -31,10 +31,12 @@ record the tested configurations and remaining validation gaps.
   The first WSL build offloads large BF16 projections and widens weights to
   FP32 on the MX330. Measure smaller matrices to tune its cutoff.
 - The [full-image baseline](LAPTOP_BENCHMARKS.md#full-image-results-on-jarvis)
-  shows a 39–42% wall-time reduction at 256×256. Profile the single-block
-  projections and CPU attention, which together took about 59 s in the
-  repeated offload run. Measure bulk transfers and total VRAM alongside
-  the explicit CUDA workspace.
+  shows a 39–42% wall-time reduction at 256×256. The
+  [384×384 profile](LAPTOP_BENCHMARKS.md#mx330-denoising-profile-at-256-and-384-pixels)
+  measured 136 s wall time and 531 MiB of sampled GPU memory with four
+  OpenBLAS threads. Use four threads for the next Jarvis baseline. Test
+  bounded weight retention or overlapping weight uploads, and measure
+  whether tiled FP32 attention can improve on the four-thread CPU path.
 - The older Intel iGPU produced mixed DirectML FP32 results. Explore other
   kernels or more capable integrated GPUs if they can improve end-to-end
   generation under memory pressure.
