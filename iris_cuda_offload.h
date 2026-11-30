@@ -11,6 +11,11 @@ int iris_cuda_offload_available(void);
 /* Return 1 after writing the result. Return 0 to use the CPU projection. */
 int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
                              int rows, int in, int out);
+/* Full, noncausal attention on FP32 [seq, heads, head_dim] tensors.
+ * Return 1 after writing the result, or 0 to use CPU attention. */
+int iris_cuda_offload_attention(float *out, const float *q, const float *k,
+                                const float *v, int seq, int heads, int head_dim,
+                                float scale);
 
 #ifdef __cplusplus
 }

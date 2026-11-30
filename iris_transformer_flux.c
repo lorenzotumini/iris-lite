@@ -3445,7 +3445,11 @@ static void single_block_forward(float *hidden, const single_block_t *block,
 
     /* Self-attention - use pre-allocated buffer */
     float *attn_out = tf->single_attn_out;
-    mha_forward(attn_out, q, k, v, seq, heads, head_dim, tf);
+#ifdef USE_CUDA_OFFLOAD
+    if (!iris_cuda_offload_attention(attn_out, q, k, v, seq, heads, head_dim,
+                                     1.0f / sqrtf((float)head_dim)))
+#endif
+        mha_forward(attn_out, q, k, v, seq, heads, head_dim, tf);
     double _t5 = prof_get_time();
     prof_single_attention += _t5 - _t4;
 

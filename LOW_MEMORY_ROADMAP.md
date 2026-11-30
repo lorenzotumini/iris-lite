@@ -37,8 +37,10 @@ record the tested configurations and remaining validation gaps.
   OpenBLAS threads. Use four threads for the next Jarvis baseline.
   [Double-buffered weight staging](LAPTOP_BENCHMARKS.md#double-buffered-weight-upload-on-the-mx330)
   saved about 2.5 s across the two single-block projections with no
-  full-image speedup in four timed runs. Measure whether tiled FP32
-  attention can improve on the four-thread CPU path.
+  full-image speedup in four timed runs. The
+  [tiled FP32 attention path](LAPTOP_BENCHMARKS.md#tiled-fp32-attention-on-the-mx330)
+  cut average denoising time by 20% at 384×384 with the same sampled
+  GPU memory peak. Profile the remaining CPU work in the double blocks.
 - The older Intel iGPU produced mixed DirectML FP32 results. Explore other
   kernels or more capable integrated GPUs if they can improve end-to-end
   generation under memory pressure.

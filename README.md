@@ -321,12 +321,14 @@ if it was released. Use `-v` to see streaming and decode retry messages. See
 For an older NVIDIA GPU with limited VRAM, try `make cuda-offload`. This
 experimental Linux and WSL build uses CUDA for large projections from mapped
 BF16 weights in Qwen3 and FLUX.2. It widens the weights on the GPU and computes
-in FP32. Other operations run on CPU, and OpenBLAS handles projections that
-fall outside the offload policy or fail to fit. The target defaults to
+in FP32. It also uses tiled FP32 attention for eligible FLUX.2 single blocks,
+with CPU fallback when the operation is outside the offload policy or
+cannot fit. The target defaults to
 `GPU_ARCH=sm_61`, which requires a Pascal-compatible CUDA 12.x toolkit.
 Set `IRIS_CUDA_OFFLOAD_MIB` to change the 640 MiB device workspace budget,
-or `IRIS_CUDA_OFFLOAD=0` to compare against CPU-only inference in the same
-binary. See the [laptop benchmarks](LAPTOP_BENCHMARKS.md) for setup and results.
+`IRIS_CUDA_ATTENTION=0` to keep attention on CPU, or `IRIS_CUDA_OFFLOAD=0`
+to run entirely on CPU. See the [laptop benchmarks](LAPTOP_BENCHMARKS.md)
+for setup and results.
 
 For `make blas` on Linux, install OpenBLAS first:
 ```bash

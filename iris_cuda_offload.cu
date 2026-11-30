@@ -2,6 +2,7 @@
 #include "iris_cuda_offload.h"
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,8 @@ static void *workspace;
 static uint16_t *staging;
 static size_t workspace_size, staging_size, peak_workspace;
 static size_t projections;
+static size_t attention_calls;
+static int attention_enabled;
 static int initialized, available;
 
 static void free_workspace(void) {
@@ -29,6 +32,8 @@ static void cleanup(void) {
     if (iris_verbose && available)
         fprintf(stderr, "CUDA offload: %zu projections, %.1f MiB peak device workspace\n",
                 projections, (double)peak_workspace / mib);
+    if (iris_verbose && attention_calls)
+        fprintf(stderr, "CUDA offload: %zu tiled FP32 attention calls\n", attention_calls);
     free_workspace();
     if (staging) cudaFreeHost(staging);
     if (blas) cublasDestroy(blas);
@@ -40,6 +45,8 @@ int iris_cuda_offload_available(void) {
     initialized = 1;
     const char *enabled = getenv("IRIS_CUDA_OFFLOAD");
     if (enabled && !strcmp(enabled, "0")) return 0;
+    const char *attention = getenv("IRIS_CUDA_ATTENTION");
+    attention_enabled = !attention || strcmp(attention, "0") != 0;
     const char *limit = getenv("IRIS_CUDA_OFFLOAD_MIB");
     if (limit) {
         char *end;
@@ -158,5 +165,117 @@ int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
         warned = 1;
         fputs("CUDA offload: GPU projection failed, using OpenBLAS for this operation\n", stderr);
     }
+    return 0;
+}
+
+static const int softmax_threads = 128;
+
+__device__ static float reduce_row(float value, float *scratch, bool maximum) {
+    scratch[threadIdx.x] = value;
+    __syncthreads();
+    for (int width = softmax_threads / 2; width > 0; width /= 2) {
+        if (threadIdx.x < width) {
+            float other = scratch[threadIdx.x + width];
+            scratch[threadIdx.x] = maximum ? fmaxf(scratch[threadIdx.x], other)
+                                           : scratch[threadIdx.x] + other;
+        }
+        __syncthreads();
+    }
+    float result = scratch[0];
+    __syncthreads();
+    return result;
+}
+
+__global__ static void softmax_rows(float *scores, int seq) {
+    __shared__ float scratch[softmax_threads];
+    float *row = scores + (size_t)blockIdx.x * seq;
+    float maximum = -CUDART_INF_F;
+    for (int key = threadIdx.x; key < seq; key += softmax_threads)
+        maximum = fmaxf(maximum, row[key]);
+    maximum = reduce_row(maximum, scratch, true);
+
+    float sum = 0.0f;
+    for (int key = threadIdx.x; key < seq; key += softmax_threads) {
+        float weight = expf(row[key] - maximum);
+        row[key] = weight;
+        sum += weight;
+    }
+    float inv_sum = 1.0f / reduce_row(sum, scratch, false);
+    for (int key = threadIdx.x; key < seq; key += softmax_threads)
+        row[key] *= inv_sum;
+}
+
+__global__ static void interleave_heads(float *out, const float *in, int seq,
+                                        int heads, int dim, size_t elements) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= elements) return;
+    size_t position = index / dim;
+    size_t token = position / heads;
+    size_t head = position % heads;
+    out[index] = in[(head * seq + token) * dim + index % dim];
+}
+
+int iris_cuda_offload_attention(float *out, const float *q, const float *k,
+                                const float *v, int seq, int heads, int dim,
+                                float scale) {
+    if (seq < 512 || heads < 1 || dim != 128 ||
+        !iris_cuda_offload_available() || !attention_enabled)
+        return 0;
+
+    size_t positions = (size_t)seq * heads;
+    if (positions > workspace_limit / (4 * dim * sizeof(float))) return 0;
+    size_t elements = positions * dim;
+    size_t matrix_bytes = elements * sizeof(float);
+    size_t score_budget = workspace_limit - 4 * matrix_bytes;
+    if (score_budget > 32 * mib) score_budget = 32 * mib;
+    size_t score_row_bytes = positions * sizeof(float);
+    int tile = (int)(score_budget / score_row_bytes);
+    if (tile > 256) tile = 256;
+    if (tile > seq) tile = seq;
+    if (!tile || !prepare(4 * matrix_bytes + tile * score_row_bytes, 0)) return 0;
+
+    float *dq = (float *)workspace;
+    float *dk = dq + elements;
+    float *dv = dk + elements;
+    float *result = dv + elements;
+    float *scores = result + elements;
+    const int hidden = heads * dim;
+    const long long head_stride = (long long)seq * dim;
+    const float one = 1.0f, zero = 0.0f;
+    if (cudaMemcpyAsync(dq, q, matrix_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaMemcpyAsync(dk, k, matrix_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaMemcpyAsync(dv, v, matrix_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess)
+        goto failed;
+
+    for (int start = 0; start < seq; start += tile) {
+        int rows = seq - start < tile ? seq - start : tile;
+        long long score_stride = (long long)rows * seq;
+        // Q, K and V are interleaved. Each tile writes distinct head-major outputs.
+        if (cublasSgemmStridedBatched(blas, CUBLAS_OP_T, CUBLAS_OP_N, seq, rows, dim, &scale,
+                                     dk, hidden, dim, dq + (size_t)start * hidden, hidden, dim,
+                                     &zero, scores, seq, score_stride, heads) != CUBLAS_STATUS_SUCCESS)
+            goto failed;
+        softmax_rows<<<heads * rows, softmax_threads, 0, stream>>>(scores, seq);
+        if (cudaGetLastError() != cudaSuccess ||
+            cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, dim, rows, seq, &one,
+                                     dv, hidden, dim, scores, seq, score_stride, &zero,
+                                     result + (size_t)start * dim, dim, head_stride,
+                                     heads) != CUBLAS_STATUS_SUCCESS)
+            goto failed;
+    }
+    // The input Q buffer is now free to hold the final interleaved result.
+    interleave_heads<<<(unsigned)((elements + 255) / 256), 256, 0, stream>>>(
+        dq, result, seq, heads, dim, elements);
+    if (cudaGetLastError() == cudaSuccess &&
+        cudaMemcpyAsync(out, dq, matrix_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+        cudaStreamSynchronize(stream) == cudaSuccess) {
+        attention_calls++;
+        return 1;
+    }
+
+failed:
+    // Complete pending transfers before the caller computes the CPU fallback.
+    cudaStreamSynchronize(stream);
+    cudaGetLastError();
     return 0;
 }

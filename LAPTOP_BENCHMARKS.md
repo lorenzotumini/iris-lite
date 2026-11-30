@@ -297,3 +297,42 @@ Keep the single-buffer path. The extra pinned buffer and scheduling
 complexity yielded a small projection gain and no demonstrated full-image
 gain on this workload. The prototype patch, scripts, logs, and PNGs are
 on Jarvis in `~/iris-lite-laptop/flux2-staging.j6DJTe`.
+
+### Tiled FP32 attention on the MX330
+
+The hybrid build can run FLUX.2 single-block attention on GPU using
+batched FP32 matrix multiplies and a softmax over the full key sequence.
+It tiles queries to limit the score buffer to 32 MiB and reuses the
+workspace already allocated for projections. Queries, keys, and values
+come from CPU memory, and the output returns to CPU memory.
+
+The comparison uses the same binary in both modes. Set
+`IRIS_CUDA_ATTENTION=0` to keep attention on CPU and
+`IRIS_CUDA_ATTENTION=1` to enable offload. Projection offload stays
+enabled in both modes. The workload uses the same 384×384 image, prompt,
+seed, four steps, and four OpenBLAS threads as the previous comparison.
+After a one-step GPU attention warm-up, four fresh processes ran in
+CPU, GPU, GPU, CPU order.
+
+| Single-block attention | Wall | Denoise | Single-block attention time | Peak RSS | Sampled GPU memory peak |
+|---|---:|---:|---:|---:|---:|
+| CPU | 136.50 s | 102.45 s | 20.87 s | 10.49 GiB | 531 MiB |
+| MX330 | 121.95 s | 80.54 s | 4.44 s | 10.65 GiB | 531 MiB |
+| MX330 | 125.47 s | 81.52 s | 6.40 s | 10.73 GiB | 531 MiB |
+| CPU | 139.27 s | 101.38 s | 20.42 s | 10.75 GiB | 531 MiB |
+
+GPU attention reduced average wall time by 10% and denoising by 20%.
+The attention timings include host transfers. Each GPU run completed
+80 attention calls. All runs offloaded 579 projections and reached
+483.5 MiB of explicit device workspace. GPU memory was sampled at roughly
+500 ms intervals.
+
+Within each mode the two output PNGs matched byte for byte. Across modes,
+72 of 442,368 RGB channel values differed, each by one level out of 255.
+All three FLUX.2 regressions passed. A direct attention comparison at
+1,088 tokens and 24 heads had a maximum absolute error of `1.2e-7`
+against OpenBLAS. The CPU fallback worked with a 32 MiB workspace cap
+and with attention offload disabled.
+
+Raw logs, memory samples, images, and scripts are on Jarvis in
+`~/iris-lite-laptop/flux2-attention.BzHeTL`.
