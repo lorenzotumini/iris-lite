@@ -34,9 +34,11 @@ record the tested configurations and remaining validation gaps.
   shows a 39–42% wall-time reduction at 256×256. The
   [384×384 profile](LAPTOP_BENCHMARKS.md#mx330-denoising-profile-at-256-and-384-pixels)
   measured 136 s wall time and 531 MiB of sampled GPU memory with four
-  OpenBLAS threads. Use four threads for the next Jarvis baseline. Test
-  bounded weight retention or overlapping weight uploads, and measure
-  whether tiled FP32 attention can improve on the four-thread CPU path.
+  OpenBLAS threads. Use four threads for the next Jarvis baseline.
+  [Double-buffered weight staging](LAPTOP_BENCHMARKS.md#double-buffered-weight-upload-on-the-mx330)
+  saved about 2.5 s across the two single-block projections with no
+  full-image speedup in four timed runs. Measure whether tiled FP32
+  attention can improve on the four-thread CPU path.
 - The older Intel iGPU produced mixed DirectML FP32 results. Explore other
   kernels or more capable integrated GPUs if they can improve end-to-end
   generation under memory pressure.

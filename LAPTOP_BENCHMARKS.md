@@ -268,3 +268,32 @@ single blocks at 384×384 with four threads.
 The instrumented PNGs matched their uninstrumented counterparts byte
 for byte. Logs, GPU memory samples, PNGs and the instrumentation scripts
 are on Jarvis in `~/iris-lite-laptop/flux2-profile.4Bx8mG`.
+
+### Double-buffered weight upload on the MX330
+
+Both builds used the same sources at `e09f97b`, CUDA 12.4, and the
+384×384, four-thread, four-step workload above. The prototype allocated a
+second 32 MiB pinned host buffer for multi-chunk weights. An event after
+each copy signaled when the CPU could reuse that buffer. A single CUDA
+stream ordered widening and reuse of the existing device staging area.
+
+After one single-buffer warm-up at 384×384 and one denoising step, the
+four timed runs ran as fresh processes in the order shown.
+
+| Host staging | Wall | Denoise | Two large single-block projections | Single-block CPU attention | Peak RSS | Sampled GPU memory peak |
+|---|---:|---:|---:|---:|---:|---:|
+| Single buffer | 128.66 s | 93.78 s | 50.46 s | 17.29 s | 10.28 GiB | 531 MiB |
+| Double buffer | 144.20 s | 106.79 s | 49.27 s | 24.60 s | 10.45 GiB | 537 MiB |
+| Double buffer | 133.21 s | 97.56 s | 49.15 s | 22.51 s | 10.50 GiB | 531 MiB |
+| Single buffer | 143.12 s | 104.72 s | 53.05 s | 21.39 s | 10.50 GiB | 531 MiB |
+
+The double-buffer runs averaged 2.54 s less across the two projections.
+The end-to-end and denoising timings overlapped, with variation in CPU
+attention larger than the projection savings. All four PNGs matched byte
+for byte and reported 579 offloaded projections and a 483.5 MiB peak
+device workspace. GPU memory was sampled at roughly 500 ms intervals.
+
+Keep the single-buffer path. The extra pinned buffer and scheduling
+complexity yielded a small projection gain and no demonstrated full-image
+gain on this workload. The prototype patch, scripts, logs, and PNGs are
+on Jarvis in `~/iris-lite-laptop/flux2-staging.j6DJTe`.
