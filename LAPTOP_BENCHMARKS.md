@@ -454,3 +454,54 @@ and workspace fallback checks. Keep the existing per-projection
 uploads for this workload.
 Logs, images, and the prototype patch are in
 `~/iris-lite-laptop/flux2-cache.r4WIVa`.
+
+### INT8 single-block projections on the MX330
+
+The standalone benchmark used the first single block's real weights and
+1,536 rows of activations captured during a 512×512 apple generation.
+The prototype prequantized each weight row with a separate FP32 scale.
+Each timed INT8 call uploaded those weights and scales, uploaded and
+quantized the activations per row, ran cuBLAS GEMM with INT32
+accumulation, then rescaled and downloaded the FP32 output. Each
+mode had one warm-up and seven timed calls. Weight preparation and
+workspace allocation were outside the timed calls.
+
+| Projection | BF16 upload + FP32 GEMM | INT8 full projection | FP32 / INT8 explicit workspace |
+|---|---:|---:|---:|
+| Fused QKV + MLP, 3072 → 27648 | 513.7 ms | 262.9 ms | 536.0 / 265.6 MiB |
+| Output, 12288 → 3072 | 240.4 ms | 128.2 ms | 266.0 / 144.0 MiB |
+
+Relative L2 error against the FP32 outputs ranged from 1.11% to 2.18%
+across the five fused components and was 3.23% for the output projection.
+The sidecar for all 40 single-block matrices took 17 s to prepare and
+occupied 2,342.4 MiB. The hybrid prototype uses it for those projections
+and reads the existing checkpoint for the rest of the model.
+
+The full comparison used FLUX.2 Klein 4B, 512×512, four steps, and four
+OpenBLAS threads, with one run per mode per prompt. Order was FP32 then
+INT8 for apple and city, and INT8 then FP32 for portrait.
+
+| Prompt and seed | FP32 wall | INT8 wall | FP32 / INT8 denoising | Mean absolute RGB difference |
+|---|---:|---:|---:|---:|
+| Apple, 123 | 135.43 s | 108.31 s | 104.93 / 83.06 s | 6.09 / 255 |
+| Violin maker, 914 | 142.26 s | 105.86 s | 105.74 / 74.77 s | 6.79 / 255 |
+| Rainy city, 56 | 145.53 s | 108.79 s | 113.94 / 74.15 s | 8.64 / 255 |
+
+INT8 reduced average wall time by 24%. Each INT8 run used that path for
+160 projections and used the FP32 CUDA path for 419. Both modes reached
+599 MiB peak sampled GPU memory and 550.3 MiB peak explicit shared
+workspace. The side-by-side images retain the main subjects and
+composition. Fine textures and reflections differ, with both city
+images rendering the requested OPEN sign. All three FLUX.2
+regressions passed, including image-to-image.
+
+The runnable scratch build, sidecar, raw logs, source patch, and
+`comparison.png` are in `~/iris-lite-laptop/flux2-int8.5zef4T`. From that
+directory, `run-int8.sh` accepts the normal Iris arguments and selects
+the sidecar built for Jarvis's FLUX.2 Klein 4B checkpoint.
+
+The repo's `iris-quantize` tool packed the same 40 matrices in 24 s on
+Jarvis. Its sidecar carries the identity of the source files. The repo
+build used all 160 INT8 projections and reproduced the pilot's apple
+PNG byte for byte. It passed all three FLUX.2 regressions and selected
+the FP32 path when given the older pilot sidecar without source identity.

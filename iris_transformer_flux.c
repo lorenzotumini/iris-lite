@@ -217,6 +217,9 @@ typedef struct {
 
 /* Full transformer context */
 typedef struct iris_transformer_flux {
+#ifdef USE_CUDA_OFFLOAD
+    safetensors_file_t *int8_weights;
+#endif
 #ifdef IRIS_DEV
     struct dev_flux *dev;
 #endif
@@ -3343,6 +3346,58 @@ cleanup:
 }
 #endif /* USE_METAL */
 
+#ifdef USE_CUDA_OFFLOAD
+static safetensors_file_t *open_int8_weights(const iris_transformer_flux_t *tf,
+                                             const char *path) {
+    safetensors_file_t *weights = safetensors_open(path);
+    if (!weights) return NULL;
+    const safetensor_t *id = safetensors_find(weights, IRIS_INT8_SOURCE_TENSOR);
+    size_t stride = sizeof(tf->sf_files[0]->file_id);
+    if (id && id->dtype == DTYPE_I64 && id->ndim == 2 &&
+        id->shape[0] == tf->num_sf_files && id->shape[1] == SAFETENSORS_FILE_ID_WORDS &&
+        id->data_size == (size_t)tf->num_sf_files * stride) {
+        const char *data = safetensors_data(weights, id);
+        int matched = 0;
+        if (data) {
+            for (int i = 0; i < tf->num_sf_files; i++) {
+                for (int j = 0; j < tf->num_sf_files; j++) {
+                    if (memcmp(data + j * stride, tf->sf_files[i]->file_id, stride) == 0) {
+                        matched++;
+                        break;
+                    }
+                }
+            }
+        }
+        if (matched == tf->num_sf_files) return weights;
+    }
+    fprintf(stderr, "INT8 weights do not match the loaded transformer files: %s\n", path);
+    safetensors_close(weights);
+    return NULL;
+}
+
+static int single_block_int8(iris_transformer_flux_t *tf, const single_block_t *block,
+                              const char *projection, float *out, const float *x,
+                              int seq, int in_dim, int out_dim) {
+    safetensors_file_t *weights = tf->int8_weights;
+    if (!weights) return 0;
+    char name[256];
+    snprintf(name, sizeof(name), "single_transformer_blocks.%td.attn.%s.weight",
+             block - tf->single_blocks, projection);
+    const safetensor_t *q = safetensors_find(weights, name);
+    if (!q || q->dtype != DTYPE_I8 || q->ndim != 2 || q->shape[0] != out_dim ||
+        q->shape[1] != in_dim || q->data_size != (size_t)in_dim * out_dim) return 0;
+    size_t n = strlen(name);
+    snprintf(name + n, sizeof(name) - n, ".scale");
+    const safetensor_t *s = safetensors_find(weights, name);
+    if (!s || s->dtype != DTYPE_F32 || s->ndim != 1 || s->shape[0] != out_dim ||
+        s->data_size != (size_t)out_dim * sizeof(float)) return 0;
+    const int8_t *packed = safetensors_data(weights, q);
+    const float *scales = safetensors_data(weights, s);
+    return packed && scales &&
+        iris_cuda_offload_linear_int8(out, x, packed, scales, seq, in_dim, out_dim);
+}
+#endif
+
 /* Single-stream DiT block operating on concatenated [text, image] tokens.
  * Unlike double blocks, text and image share the same self-attention and are
  * processed as one sequence. Uses a fused projection that outputs [Q, K, V,
@@ -3400,8 +3455,11 @@ static void single_block_forward(float *hidden, const single_block_t *block,
      * Layout per position: [3072 Q, 3072 K, 3072 V, 9216 gate, 9216 up] = 27648 total
      */
     float *fused_out = tf->work2;
-    LINEAR_BF16_OR_F32(fused_out, norm, block->qkv_mlp_weight, block->qkv_mlp_weight_bf16,
-                       seq, h_size, fused_dim);
+#ifdef USE_CUDA_OFFLOAD
+    if (!single_block_int8(tf, block, "to_qkv_mlp_proj", fused_out, norm, seq, h_size, fused_dim))
+#endif
+        LINEAR_BF16_OR_F32(fused_out, norm, block->qkv_mlp_weight, block->qkv_mlp_weight_bf16,
+                           seq, h_size, fused_dim);
     double _t2 = prof_get_time();
     prof_single_fused_matmul += _t2 - _t1;
 
@@ -3479,8 +3537,11 @@ static void single_block_forward(float *hidden, const single_block_t *block,
     }
 
     float *proj_out = tf->work1;
-    LINEAR_BF16_OR_F32(proj_out, concat, block->proj_mlp_weight, block->proj_mlp_weight_bf16,
-                       seq, h_size + mlp_hidden, h_size);
+#ifdef USE_CUDA_OFFLOAD
+    if (!single_block_int8(tf, block, "to_out", proj_out, concat, seq, h_size + mlp_hidden, h_size))
+#endif
+        LINEAR_BF16_OR_F32(proj_out, concat, block->proj_mlp_weight, block->proj_mlp_weight_bf16,
+                           seq, h_size + mlp_hidden, h_size);
 
     double _t7 = prof_get_time();
     prof_single_proj_matmul += _t7 - _t6;
@@ -5011,6 +5072,9 @@ error:
 
 void iris_transformer_free_flux(iris_transformer_flux_t *tf) {
     if (!tf) return;
+#ifdef USE_CUDA_OFFLOAD
+    if (tf->int8_weights) safetensors_close(tf->int8_weights);
+#endif
 #ifdef IRIS_DEV
     dev_free_flux(tf);
 #endif
@@ -5547,6 +5611,9 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char 
     }
 #elif defined(USE_CUDA_OFFLOAD)
     tf->use_bf16 = iris_cuda_offload_available();
+    const char *int8_path = getenv("IRIS_CUDA_INT8_WEIGHTS");
+    if (tf->use_bf16 && int8_path && *int8_path)
+        tf->int8_weights = open_int8_weights(tf, int8_path);
 #else
     tf->use_bf16 = 0;
 #endif

@@ -4,6 +4,7 @@
 # Compiled binaries
 flux
 /iris
+/iris-quantize
 
 # Model weights (large files)
 flux-klein-*/

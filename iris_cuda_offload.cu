@@ -17,7 +17,7 @@ static cublasHandle_t blas;
 static void *workspace;
 static uint16_t *staging;
 static size_t workspace_size, staging_size, peak_workspace;
-static size_t projections;
+static size_t projections, int8_projections;
 static size_t attention_calls;
 static size_t joint_attention_calls;
 static int attention_enabled;
@@ -43,6 +43,8 @@ static void cleanup(void) {
                 joint_attention_calls);
     if (iris_verbose && vae_convolutions)
         fprintf(stderr, "CUDA offload: %zu tiled FP32 VAE convolutions\n", vae_convolutions);
+    if (iris_verbose && int8_projections)
+        fprintf(stderr, "CUDA offload: %zu INT8 single-block projections\n", int8_projections);
     free_workspace();
     if (staging) cudaFreeHost(staging);
     if (blas) cublasDestroy(blas);
@@ -400,6 +402,94 @@ int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,
 
 failed:
     // The CPU fallback overwrites the result once any pending copies finish.
+    cudaStreamSynchronize(stream);
+    cudaGetLastError();
+    return 0;
+}
+
+__global__ static void quantize_rows(int8_t *dst, float *scales, const float *src, int cols) {
+    __shared__ float maxima[256];
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x;
+    size_t base = static_cast<size_t>(row) * cols;
+    float max_abs = 0;
+    for (int col = lane; col < cols; col += blockDim.x)
+        max_abs = fmaxf(max_abs, fabsf(src[base + col]));
+    maxima[lane] = max_abs;
+    __syncthreads();
+    for (int step = 128; step; step /= 2) {
+        if (lane < step) maxima[lane] = fmaxf(maxima[lane], maxima[lane + step]);
+        __syncthreads();
+    }
+    const float scale = maxima[0] > 0 ? maxima[0] / 127.0f : 1.0f;
+    if (lane == 0) scales[row] = scale;
+    for (int col = lane; col < cols; col += blockDim.x) {
+        int value = __float2int_rn(src[base + col] / scale);
+        dst[base + col] = static_cast<int8_t>(max(-127, min(127, value)));
+    }
+}
+
+__global__ static void dequantize_int8_result(int32_t *buffer, const float *row_scale,
+                                              const float *weight_scale, int cols, size_t count) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count)
+        buffer[i] = __float_as_int(static_cast<float>(buffer[i]) *
+                                  row_scale[i / cols] * weight_scale[i % cols]);
+}
+
+
+int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weights,
+                                  const float *scales, int rows, int in, int out) {
+    if (rows < 256 || in <= 0 || out <= 0 || in % 4 || in > INT32_MAX / (127 * 127))
+        return 0;
+    if ((double)rows * in * out < 2147483648.0 || !iris_cuda_offload_available())
+        return 0;
+    size_t x_count = (size_t)rows * in;
+    size_t w_count = (size_t)out * in;
+    size_t y_count = (size_t)rows * out;
+    size_t x_bytes = align_bytes(x_count * sizeof(float));
+    size_t x8_bytes = align_bytes(x_count);
+    size_t w_bytes = align_bytes(w_count);
+    size_t y_bytes = align_bytes(y_count * sizeof(int32_t));
+    size_t row_scale_bytes = align_bytes(rows * sizeof(float));
+    size_t bytes = x_bytes + x8_bytes + w_bytes + y_bytes + row_scale_bytes + out * sizeof(float);
+    size_t pin_bytes = w_count < staging_limit ? w_count : staging_limit;
+    if (bytes > workspace_limit || !prepare(bytes, pin_bytes)) return 0;
+    char *base = (char *)workspace;
+    float *dx = (float *)base;
+    int8_t *dx8 = (int8_t *)(base + x_bytes);
+    int8_t *dw8 = dx8 + x8_bytes;
+    int32_t *accum = (int32_t *)(dw8 + w_bytes);
+    float *row_scale = (float *)((char *)accum + y_bytes);
+    float *weight_scale = (float *)((char *)row_scale + row_scale_bytes);
+    const int32_t one = 1, zero = 0;
+    if (cudaMemcpyAsync(dx, x, x_count * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+        goto failed;
+    quantize_rows<<<rows, 256, 0, stream>>>(dx8, row_scale, dx, in);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(weight_scale, scales, out * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+        goto failed;
+    for (size_t offset = 0; offset < w_count; offset += pin_bytes) {
+        size_t chunk = w_count - offset < pin_bytes ? w_count - offset : pin_bytes;
+        memcpy(staging, weights + offset, chunk);
+        if (cudaMemcpyAsync(dw8 + offset, staging, chunk, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) goto failed;
+    }
+    if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in,
+                     &one, dw8, CUDA_R_8I, in, dx8, CUDA_R_8I, in, &zero,
+                     accum, CUDA_R_32I, out, CUBLAS_COMPUTE_32I,
+                     CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+        goto failed;
+    dequantize_int8_result<<<(unsigned)((y_count + 255) / 256), 256, 0, stream>>>(
+        accum, row_scale, weight_scale, out, y_count);
+    if (cudaGetLastError() == cudaSuccess &&
+        cudaMemcpyAsync(y, accum, y_count * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+        cudaStreamSynchronize(stream) == cudaSuccess) {
+        int8_projections++;
+        return 1;
+    }
+
+failed:
     cudaStreamSynchronize(stream);
     cudaGetLastError();
     return 0;

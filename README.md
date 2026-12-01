@@ -332,6 +332,26 @@ Set `IRIS_CUDA_OFFLOAD_MIB` to change the 640 MiB device workspace budget,
 to run entirely on CPU. See
 the [laptop benchmarks](LAPTOP_BENCHMARKS.md) for setup and results.
 
+The hybrid build also offers opt-in **INT8 FLUX.2 single-block projections**.
+Build the sidecar once from the BF16 transformer files, then select it
+when generating an image:
+
+```bash
+make iris-quantize
+model=./flux-klein-4b
+sidecar="$model/transformer/iris-single-int8.safetensors"
+./iris-quantize "$sidecar" \
+    "$model"/transformer/diffusion_pytorch_model*.safetensors
+IRIS_CUDA_INT8_WEIGHTS="$sidecar" \
+    ./iris -d "$model" -p "a red apple on a wooden table" -o apple.png
+```
+
+The INT8 path requires the default memory-mapped loader. The sidecar is
+tied to those local transformer files. Regenerate it if the checkpoint
+is copied or replaced. Keep the BF16 checkpoint for the rest
+of the model and for fallback. INT8 changes some image details. Leave
+`IRIS_CUDA_INT8_WEIGHTS` unset to use the usual BF16/FP32 path.
+
 For `make blas` on Linux, install OpenBLAS first:
 ```bash
 # Ubuntu/Debian

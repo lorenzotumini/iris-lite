@@ -15,6 +15,8 @@
 
 /* Maximum number of tensors per file */
 #define SAFETENSORS_MAX_TENSORS 512
+#define SAFETENSORS_FILE_ID_WORDS 5
+#define IRIS_INT8_SOURCE_TENSOR "iris_int8_source_v1"
 
 /* Tensor data types */
 typedef enum {
@@ -24,6 +26,7 @@ typedef enum {
     DTYPE_I32 = 3,
     DTYPE_I64 = 4,
     DTYPE_BOOL = 5,
+    DTYPE_I8 = 6,
     DTYPE_UNKNOWN = -1
 } safetensor_dtype_t;
 
@@ -46,6 +49,7 @@ typedef struct {
     char *header_json;
     int num_tensors;
     safetensor_t tensors[SAFETENSORS_MAX_TENSORS];
+    int64_t file_id[SAFETENSORS_FILE_ID_WORDS]; /* device, inode, size, mtime, ctime */
 } safetensors_file_t;
 
 /* Open a safetensors file (memory-mapped) */

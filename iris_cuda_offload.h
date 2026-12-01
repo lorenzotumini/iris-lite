@@ -8,6 +8,8 @@ extern "C" {
 #endif
 
 int iris_cuda_offload_available(void);
+int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weights,
+                                  const float *scales, int rows, int in, int out);
 /* Return 1 after writing the result. Return 0 to use the CPU projection. */
 int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
                              int rows, int in, int out);

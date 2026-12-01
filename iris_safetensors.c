@@ -63,6 +63,7 @@ static safetensor_dtype_t parse_dtype(const char *s) {
     if (strcmp(s, "I32") == 0) return DTYPE_I32;
     if (strcmp(s, "I64") == 0) return DTYPE_I64;
     if (strcmp(s, "BOOL") == 0) return DTYPE_BOOL;
+    if (strcmp(s, "I8") == 0) return DTYPE_I8;
     return DTYPE_UNKNOWN;
 }
 
@@ -253,6 +254,16 @@ safetensors_file_t *safetensors_open(const char *path) {
     sf->data = data;
     sf->file_size = file_size;
     sf->header_size = (size_t)header_size;
+    sf->file_id[0] = (int64_t)st.st_dev;
+    sf->file_id[1] = (int64_t)st.st_ino;
+    sf->file_id[2] = (int64_t)st.st_size;
+#ifdef __APPLE__
+    sf->file_id[3] = (int64_t)st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec;
+    sf->file_id[4] = (int64_t)st.st_ctimespec.tv_sec * 1000000000 + st.st_ctimespec.tv_nsec;
+#else
+    sf->file_id[3] = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
+    sf->file_id[4] = (int64_t)st.st_ctim.tv_sec * 1000000000 + st.st_ctim.tv_nsec;
+#endif
 
     /* Copy header JSON for parsing */
     sf->header_json = malloc(header_size + 1);
@@ -275,7 +286,7 @@ safetensors_file_t *safetensors_open(const char *path) {
     size_t data_region = file_size - 8 - (size_t)header_size;
     for (int i = 0; i < sf->num_tensors; i++) {
         safetensor_t *t = &sf->tensors[i];
-        if (t->data_offset + t->data_size > data_region) {
+        if (t->data_offset > data_region || t->data_size > data_region - t->data_offset) {
             fprintf(stderr, "safetensors_open: %s: truncated file\n"
                     "  tensor '%s' needs data at offset %zu-%zu, "
                     "but file only has %zu bytes of tensor data.\n"
@@ -438,8 +449,8 @@ uint16_t *safetensors_get_bf16_direct(const safetensors_file_t *sf, const safete
 }
 
 void safetensor_print(const safetensor_t *t) {
-    const char *dtype_names[] = {"F32", "F16", "BF16", "I32", "I64", "BOOL"};
-    const char *dtype_name = t->dtype >= 0 && t->dtype <= 5 ?
+    const char *dtype_names[] = {"F32", "F16", "BF16", "I32", "I64", "BOOL", "I8"};
+    const char *dtype_name = t->dtype >= 0 && t->dtype <= DTYPE_I8 ?
                              dtype_names[t->dtype] : "UNKNOWN";
 
     printf("%s: dtype=%s, shape=[", t->name, dtype_name);

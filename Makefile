@@ -46,6 +46,7 @@ endif
 	@echo "Other targets:"
 	@echo "  make clean    - Remove build artifacts"
 	@echo "  make test     - Run inference test"
+	@echo "  make iris-quantize - Build the FLUX.2 INT8 sidecar packer"
 	@echo "  make pngtest  - Compare PNG load on compressed image"
 	@echo "  make info     - Show build configuration"
 	@echo "  make lib      - Build static library"
@@ -168,6 +169,11 @@ $(LIB): $(OBJS)
 
 %.o: %.c iris.h iris_kernels.h
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+iris_safetensors.o iris_transformer_flux.o: iris_safetensors.h
+
+iris-quantize: iris_quantize.c iris_safetensors.c iris_safetensors.h
+	$(CC) -O3 -Wall -Wextra -o $@ iris_quantize.c iris_safetensors.c $(LDFLAGS)
 
 # Debug build
 debug: CFLAGS = $(DEBUG_CFLAGS)
