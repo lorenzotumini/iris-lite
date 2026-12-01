@@ -40,7 +40,9 @@ record the tested configurations and remaining validation gaps.
   full-image speedup in four timed runs. The
   [tiled FP32 attention path](LAPTOP_BENCHMARKS.md#tiled-fp32-attention-on-the-mx330)
   cut average denoising time by 20% at 384×384 with the same sampled
-  GPU memory peak. Profile the remaining CPU work in the double blocks.
+  GPU memory peak. [Joint attention offload](LAPTOP_BENCHMARKS.md#tiled-fp32-joint-attention-on-the-mx330)
+  reduced the 512×512 joint-attention stage from 10.9–20.8 s to about
+  2.1 s, with the same 599 MiB sampled GPU peak.
 - [Tiled VAE decoder convolutions](LAPTOP_BENCHMARKS.md#tiled-fp32-vae-decode-on-the-mx330)
   reduced isolated 512×512 decode time from about 29 s to 9 s. The next
   memory trade-off to measure is a bounded BF16 weight cache across

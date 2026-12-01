@@ -1705,6 +1705,13 @@ static void joint_attention(float *img_out, float *txt_out,
     memcpy(cat_k + txt_seq * hidden, img_k, img_seq * hidden * sizeof(float));
     memcpy(cat_v + txt_seq * hidden, img_v, img_seq * hidden * sizeof(float));
 
+#ifdef USE_CUDA_OFFLOAD
+    if (iris_cuda_offload_joint_attention(txt_out, img_out, txt_q, img_q,
+                                          cat_k, cat_v, txt_seq, img_seq,
+                                          heads, head_dim, scale))
+        return;
+#endif
+
 #ifdef USE_METAL
     /* Try fused attention kernel first - operates directly on [seq, hidden] layout
      * This avoids CPU transpose overhead */

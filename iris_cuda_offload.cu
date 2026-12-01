@@ -19,7 +19,9 @@ static uint16_t *staging;
 static size_t workspace_size, staging_size, peak_workspace;
 static size_t projections;
 static size_t attention_calls;
+static size_t joint_attention_calls;
 static int attention_enabled;
+static int joint_attention_enabled;
 static size_t vae_convolutions;
 static int vae_enabled;
 static int initialized, available;
@@ -36,6 +38,9 @@ static void cleanup(void) {
                 projections, (double)peak_workspace / mib);
     if (iris_verbose && attention_calls)
         fprintf(stderr, "CUDA offload: %zu tiled FP32 attention calls\n", attention_calls);
+    if (iris_verbose && joint_attention_calls)
+        fprintf(stderr, "CUDA offload: %zu tiled FP32 joint attention calls\n",
+                joint_attention_calls);
     if (iris_verbose && vae_convolutions)
         fprintf(stderr, "CUDA offload: %zu tiled FP32 VAE convolutions\n", vae_convolutions);
     free_workspace();
@@ -51,6 +56,8 @@ int iris_cuda_offload_available(void) {
     if (enabled && !strcmp(enabled, "0")) return 0;
     const char *attention = getenv("IRIS_CUDA_ATTENTION");
     attention_enabled = !attention || strcmp(attention, "0") != 0;
+    const char *joint_attention = getenv("IRIS_CUDA_JOINT_ATTENTION");
+    joint_attention_enabled = !joint_attention || strcmp(joint_attention, "0") != 0;
     const char *vae = getenv("IRIS_CUDA_VAE");
     vae_enabled = !vae || strcmp(vae, "0") != 0;
     const char *limit = getenv("IRIS_CUDA_OFFLOAD_MIB");
@@ -221,11 +228,15 @@ __global__ static void interleave_heads(float *out, const float *in, int seq,
     out[index] = in[(head * seq + token) * dim + index % dim];
 }
 
-int iris_cuda_offload_attention(float *out, const float *q, const float *k,
-                                const float *v, int seq, int heads, int dim,
-                                float scale) {
+static int offload_attention(float *first_out, float *second_out,
+                             const float *first_q, const float *second_q,
+                             const float *k, const float *v,
+                             int first_seq, int second_seq, int heads,
+                             int dim, float scale) {
+    int seq = first_seq + second_seq;
     if (seq < 512 || heads < 1 || dim != 128 ||
-        !iris_cuda_offload_available() || !attention_enabled)
+        !iris_cuda_offload_available() || !attention_enabled ||
+        (second_seq && !joint_attention_enabled))
         return 0;
 
     size_t positions = (size_t)seq * heads;
@@ -246,9 +257,14 @@ int iris_cuda_offload_attention(float *out, const float *q, const float *k,
     float *result = dv + elements;
     float *scores = result + elements;
     const int hidden = heads * dim;
+    const size_t first_elements = (size_t)first_seq * hidden;
+    const size_t first_bytes = first_elements * sizeof(float);
+    const size_t second_bytes = matrix_bytes - first_bytes;
     const long long head_stride = (long long)seq * dim;
     const float one = 1.0f, zero = 0.0f;
-    if (cudaMemcpyAsync(dq, q, matrix_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+    if (cudaMemcpyAsync(dq, first_q, first_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        (second_seq && cudaMemcpyAsync(dq + first_elements, second_q, second_bytes,
+                                      cudaMemcpyHostToDevice, stream) != cudaSuccess) ||
         cudaMemcpyAsync(dk, k, matrix_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
         cudaMemcpyAsync(dv, v, matrix_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess)
         goto failed;
@@ -273,9 +289,12 @@ int iris_cuda_offload_attention(float *out, const float *q, const float *k,
     interleave_heads<<<(unsigned)((elements + 255) / 256), 256, 0, stream>>>(
         dq, result, seq, heads, dim, elements);
     if (cudaGetLastError() == cudaSuccess &&
-        cudaMemcpyAsync(out, dq, matrix_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+        cudaMemcpyAsync(first_out, dq, first_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+        (!second_seq || cudaMemcpyAsync(second_out, dq + first_elements, second_bytes,
+                                       cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
         cudaStreamSynchronize(stream) == cudaSuccess) {
-        attention_calls++;
+        if (second_seq) joint_attention_calls++;
+        else attention_calls++;
         return 1;
     }
 
@@ -284,6 +303,21 @@ failed:
     cudaStreamSynchronize(stream);
     cudaGetLastError();
     return 0;
+}
+
+int iris_cuda_offload_attention(float *out, const float *q, const float *k,
+                                const float *v, int seq, int heads, int dim,
+                                float scale) {
+    return offload_attention(out, NULL, q, NULL, k, v, seq, 0, heads, dim, scale);
+}
+
+int iris_cuda_offload_joint_attention(float *first_out, float *second_out,
+                                      const float *first_q, const float *second_q,
+                                      const float *k, const float *v,
+                                      int first_seq, int second_seq, int heads,
+                                      int dim, float scale) {
+    return offload_attention(first_out, second_out, first_q, second_q, k, v,
+                              first_seq, second_seq, heads, dim, scale);
 }
 
 __global__ static void vae_im2col(float *columns, const float *in, int h, int w,

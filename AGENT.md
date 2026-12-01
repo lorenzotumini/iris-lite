@@ -85,8 +85,8 @@ The project provides these inference build targets:
   encoder and the VAE.
 - BLAS: optimized CPU inference via BLAS/OpenBLAS.
 - CUDA offload: experimental OpenBLAS build with selective FP32 GPU
-  projections from mapped BF16 weights and tiled FLUX.2 single-block
-  attention and VAE decoder convolutions. Uses CUDA 12.x for Pascal.
+  projections from mapped BF16 weights, tiled FLUX.2 attention, and VAE
+  decoder convolutions. Uses CUDA 12.x for Pascal.
 - generic: pure C fallback, very slow.
 
 # Development Rules

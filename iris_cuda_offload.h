@@ -17,6 +17,14 @@ int iris_cuda_offload_attention(float *out, const float *q, const float *k,
                                 const float *v, int seq, int heads, int head_dim,
                                 float scale);
 
+/* Noncausal attention for two query streams. K and V are concatenated
+ * in the same order as the queries. Return 0 to use CPU attention. */
+int iris_cuda_offload_joint_attention(float *first_out, float *second_out,
+                                      const float *first_q, const float *second_q,
+                                      const float *k, const float *v,
+                                      int first_seq, int second_seq, int heads,
+                                      int head_dim, float scale);
+
 /* Batch-one NCHW 3x3 convolution with stride and padding of one.
  * Return 1 after writing the result, or 0 to use CPU convolution. */
 int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,

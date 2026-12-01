@@ -378,3 +378,39 @@ All three FLUX.2 regressions passed, including image-to-image. With a
 values differed from the CPU baseline by one level.
 Raw logs, the saved latent, and PNGs are in
 `~/iris-lite-laptop/flux2-vae.tBnmhK`.
+
+### Tiled FP32 joint attention on the MX330
+
+The hybrid path uses the same FP32 attention kernel for double-stream
+blocks. The text and image queries occupy consecutive ranges in the
+device buffer. K and V use the existing text-first concatenation, and
+the results copy back into the separate text and image outputs.
+
+The 512×512 test uses FLUX.2 Klein 4B, seed 123, four steps, the same
+apple prompt, and four OpenBLAS threads. Projection, single-block
+attention, and VAE offload are enabled in both modes. The first CPU
+run used the previous implementation with an added timer. The other
+three runs used the new build and the same timer, with joint offload
+enabled for both GPU runs and disabled for the last CPU run by
+`IRIS_CUDA_JOINT_ATTENTION=0`.
+
+| Joint attention device | Wall | Denoise | Double blocks | Joint attention time | Sampled GPU memory peak |
+|---|---:|---:|---:|---:|---:|
+| CPU | 159.86 s | 127.94 s | 46.89 s | 20.77 s | 599 MiB |
+| MX330 | 138.85 s | 110.35 s | 22.43 s | 2.09 s | 599 MiB |
+| MX330 | 138.22 s | 109.54 s | 22.51 s | 2.14 s | 599 MiB |
+| CPU | 146.46 s | 115.42 s | 30.70 s | 10.89 s | 599 MiB |
+
+Each run completed 20 joint-attention calls. The GPU runs shortened
+average full generation by 14.6 s. CPU joint-attention times varied
+by almost 10 s between the two runs, so the ranges are more informative
+than the average alone. All four runs used 550.3 MiB peak explicit
+device workspace.
+
+The PNGs within each mode matched byte for byte. Across modes, 334
+of 786,432 RGB channel values differed by one level out of 255. A
+direct comparison with OpenBLAS at 1,536 tokens and 24 heads gave a
+maximum absolute error of `1.5e-7`. A 32 MiB cap forced CPU fallback,
+as did disabling joint or all CUDA attention. All three FLUX.2
+regressions passed. Logs, images, and test scripts are in
+`~/iris-lite-laptop/flux2-joint.RL0PFA`.
