@@ -29,6 +29,7 @@ documents/
 /.test-venv/
 /.venv/
 /.envrc
+/.psenvrc
 
 # Build artifacts
 *.a
