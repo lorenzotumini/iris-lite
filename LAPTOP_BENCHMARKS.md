@@ -535,3 +535,78 @@ portrait subject's hand and grip. All three FLUX.2 regressions passed.
 With the earlier single-block sidecar, the new build reproduced the
 previous INT8 portrait byte for byte. Logs and `comparison.png` are in
 `~/iris-lite-laptop/flux2-int8-double.bfJG1U`.
+
+### Chained FP32 double-block MLPs on the MX330
+
+The prototype uploads each normalized input once, projects into the
+combined gate and up activations, computes SwiGLU on the GPU, then
+feeds that result directly into the down projection. It uses the
+original mapped BF16 weights and FP32 GEMMs. It streams the same
+weight bytes as the separate-projection path.
+
+At 512×512, chaining avoids about 3.52 GiB of intermediate transfers
+across the 40 image and text MLP calls in a four-step generation.
+We compared both paths using the same instrumented build, four
+OpenBLAS threads, and INT8 disabled. The apple pair ran separate
+then chained. The portrait pair ran chained then separate.
+
+| Prompt and seed | Separate wall | Chained wall | MLP time, separate / chained | Sampled GPU memory peak |
+|---|---:|---:|---:|---:|
+| Apple, 123 | 131.53 s | 130.36 s | 13.05 / 14.17 s | 599 MiB |
+| Violin maker, 914 | 133.81 s | 131.99 s | 15.53 / 11.04 s | 599 MiB |
+
+Median MLP call times fell by 9–12% across the two streams. Individual
+multi-second calls in both modes affected the cumulative timings.
+Full generation saved 1.17 s and 1.82 s in the two pairs. All four
+runs peaked at 550.3 MiB of explicit device workspace.
+
+The PNGs differed by one level out of 255 in 194 RGB channel values
+for apple and 1,153 for the portrait, out of 786,432 values per image.
+All three FLUX.2 regressions passed. Keep the separate-projection path
+on the MX330. The prototype patch, logs, and images are in
+`~/iris-lite-laptop/flux2-fp32-mlp.jfT18m`.
+
+### FP32 single-block activations on the MX330
+
+The hybrid prototype keeps the fused projection output on the GPU through
+Q/K normalization, rotary embeddings, tiled attention, SwiGLU, and the
+output projection. It streams both original BF16 weight matrices and
+widens them to FP32 for cuBLAS. AdaLN and the final gated residual use
+the existing CPU kernels. The two projections and attention share one
+workspace, reusing the input projection's weight storage after the GEMM.
+
+The isolated comparison captured the input of the first single block in
+step one of the 512×512 apple run, seed 123. Each call started from the
+same 1,536 × 3,072 hidden state and included the entire block, weight
+uploads, and readback. After one warm-up per mode, ten paired rounds
+alternated execution order. Four OpenBLAS threads were used with INT8
+disabled.
+
+| Complete block latency | Existing hybrid | GPU-resident intermediates |
+|---|---:|---:|
+| Median | 900.1 ms | 745.8 ms |
+| Min–max | 878.5–926.5 ms | 724.8–787.6 ms |
+
+Every pair favored GPU-resident intermediates. The median paired saving
+was 144.0 ms (range 115.4–181.9 ms). All 4,718,592 FP32 outputs were
+finite. Relative L2 error was 8.88e-8, RMS error was 5.70e-6, and the
+maximum absolute difference was 4.88e-4.
+
+The same build then generated the four-step apple image in two fresh
+processes, baseline first. The prototype ran all 80 single blocks.
+
+| 512×512 apple, seed 123 | Existing hybrid | GPU-resident intermediates |
+|---|---:|---:|
+| Wall time | 131.99 s | 120.37 s |
+| Denoising | 107.20 s | 90.16 s |
+| Single blocks | 82.62 s | 68.25 s |
+| Peak explicit device workspace | 550.3 MiB | 608.0 MiB |
+| Peak sampled GPU memory | 599 MiB | 655 MiB |
+
+Across the 80 blocks, time fell by 14.38 s. Whole-image wall time
+fell by 11.62 s (8.8%) in this pair. The baseline PNG matched the
+previous apple baseline byte for byte. Across modes, 286 of 786,432
+RGB values changed, each by one level out of 255. GPU memory was
+sampled every 200 ms. All three FLUX.2 regressions passed with the
+prototype enabled, including image-to-image. The WSL scratch build, patch, captured tensors,
+images, and logs are in `~/iris-lite-laptop/flux2-single-block.bskmnx`.

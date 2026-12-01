@@ -50,6 +50,15 @@ record the tested configurations and remaining validation gaps.
   and raised peak sampled GPU memory from 599 MiB to 1,429 MiB.
   Full generation still took 139–140 s with caching versus 137–138 s
   without it. Keep per-projection uploads on the MX330.
+- [Chained FP32 double-block MLPs](LAPTOP_BENCHMARKS.md#chained-fp32-double-block-mlps-on-the-mx330)
+  removed intermediate transfers but saved 1.2–1.8 s end to end at
+  512×512. The tested PNGs differed by at most one RGB level. Keep
+  the separate-projection path.
+- [Keeping FP32 single-block activations on the MX330](LAPTOP_BENCHMARKS.md#fp32-single-block-activations-on-the-mx330)
+  reduced median block latency from 900 to 746 ms. One full 512×512
+  apple run saved 11.62 s and peaked at 655 MiB. Before making it the
+  default, repeat with a second prompt in reverse order and check
+  fallback with a smaller workspace cap.
 - [INT8 single-block projections](LAPTOP_BENCHMARKS.md#int8-single-block-projections-on-the-mx330)
   reduced average 512×512 generation time from 141 s to 108 s across
   three paired prompts, with a 599 MiB sampled GPU peak in both modes.
