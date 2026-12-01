@@ -44,7 +44,7 @@ static void cleanup(void) {
     if (iris_verbose && vae_convolutions)
         fprintf(stderr, "CUDA offload: %zu tiled FP32 VAE convolutions\n", vae_convolutions);
     if (iris_verbose && int8_projections)
-        fprintf(stderr, "CUDA offload: %zu INT8 single-block projections\n", int8_projections);
+        fprintf(stderr, "CUDA offload: %zu INT8 projections\n", int8_projections);
     free_workspace();
     if (staging) cudaFreeHost(staging);
     if (blas) cublasDestroy(blas);

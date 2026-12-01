@@ -2106,6 +2106,12 @@ cleanup:
  * SwiGLU FFN
  * ======================================================================== */
 
+#ifdef USE_CUDA_OFFLOAD
+static int int8_projection(const iris_transformer_flux_t *tf, const char *name, float *out,
+                            const float *x, int seq, int in_dim, int out_dim,
+                            int first_row, int weight_rows);
+#endif
+
 /* SwiGLU FFN with optional bf16 weights - uses pre-allocated buffers from tf */
 static void swiglu_ffn_bf16(float *out, const float *x,
                             const float *gate_weight, const float *up_weight,
@@ -2114,22 +2120,38 @@ static void swiglu_ffn_bf16(float *out, const float *x,
                             const uint16_t *up_weight_bf16,
                             const uint16_t *down_weight_bf16,
                             int seq, int hidden, int mlp_hidden,
-                            iris_transformer_flux_t *tf) {
+                            iris_transformer_flux_t *tf,
+                            ptrdiff_t block_index, const char *stream_name) {
     /* Use pre-allocated FFN work buffers */
     float *gate = tf->ffn_gate;
     float *up = tf->ffn_up;
 
     /* Gate and up projections - these are independent, batch them */
     iris_gpu_begin_batch();
-    LINEAR_BF16_OR_F32(gate, x, gate_weight, gate_weight_bf16, seq, hidden, mlp_hidden);
-    LINEAR_BF16_OR_F32(up, x, up_weight, up_weight_bf16, seq, hidden, mlp_hidden);
+#ifdef USE_CUDA_OFFLOAD
+    char name[256];
+    snprintf(name, sizeof(name), "transformer_blocks.%td.%s.linear_in.weight", block_index, stream_name);
+    if (!int8_projection(tf, name, gate, x, seq, hidden, mlp_hidden, 0, 2 * mlp_hidden))
+#else
+    (void)block_index;
+    (void)stream_name;
+#endif
+        LINEAR_BF16_OR_F32(gate, x, gate_weight, gate_weight_bf16, seq, hidden, mlp_hidden);
+#ifdef USE_CUDA_OFFLOAD
+    if (!int8_projection(tf, name, up, x, seq, hidden, mlp_hidden, mlp_hidden, 2 * mlp_hidden))
+#endif
+        LINEAR_BF16_OR_F32(up, x, up_weight, up_weight_bf16, seq, hidden, mlp_hidden);
     iris_gpu_end_batch();
 
     /* SiLU(gate) * up - fused for better performance */
     iris_silu_mul(gate, up, seq * mlp_hidden);
 
     /* Down projection */
-    LINEAR_BF16_OR_F32(out, gate, down_weight, down_weight_bf16, seq, mlp_hidden, hidden);
+#ifdef USE_CUDA_OFFLOAD
+    snprintf(name, sizeof(name), "transformer_blocks.%td.%s.linear_out.weight", block_index, stream_name);
+    if (!int8_projection(tf, name, out, gate, seq, mlp_hidden, hidden, 0, hidden))
+#endif
+        LINEAR_BF16_OR_F32(out, gate, down_weight, down_weight_bf16, seq, mlp_hidden, hidden);
 
     /* No free - using pre-allocated buffers */
 }
@@ -2321,7 +2343,7 @@ static void double_block_forward(float *img_hidden, float *txt_hidden,
                     block->img_mlp_down_weight,
                     block->img_mlp_gate_weight_bf16, block->img_mlp_up_weight_bf16,
                     block->img_mlp_down_weight_bf16,
-                    img_seq, hidden, mlp_hidden, tf);
+                    img_seq, hidden, mlp_hidden, tf, block - tf->double_blocks, "ff");
 
 #ifdef DEBUG_DOUBLE_BLOCK
     if (block_idx == 0) {
@@ -2349,7 +2371,7 @@ static void double_block_forward(float *img_hidden, float *txt_hidden,
                     block->txt_mlp_down_weight,
                     block->txt_mlp_gate_weight_bf16, block->txt_mlp_up_weight_bf16,
                     block->txt_mlp_down_weight_bf16,
-                    txt_seq, hidden, mlp_hidden, tf);
+                    txt_seq, hidden, mlp_hidden, tf, block - tf->double_blocks, "ff_context");
     gated_add(txt_hidden, txt_gate2, txt_proj, txt_seq, hidden);
 
     /* No free - using pre-allocated buffers */
@@ -3378,23 +3400,31 @@ static safetensors_file_t *open_int8_weights(const iris_transformer_flux_t *tf,
 static int single_block_int8(iris_transformer_flux_t *tf, const single_block_t *block,
                               const char *projection, float *out, const float *x,
                               int seq, int in_dim, int out_dim) {
-    safetensors_file_t *weights = tf->int8_weights;
-    if (!weights) return 0;
+    if (!tf->int8_weights) return 0;
     char name[256];
     snprintf(name, sizeof(name), "single_transformer_blocks.%td.attn.%s.weight",
              block - tf->single_blocks, projection);
+    return int8_projection(tf, name, out, x, seq, in_dim, out_dim, 0, out_dim);
+}
+
+static int int8_projection(const iris_transformer_flux_t *tf, const char *name, float *out,
+                            const float *x, int seq, int in_dim, int out_dim,
+                            int first_row, int weight_rows) {
+    const safetensors_file_t *weights = tf->int8_weights;
+    if (!weights) return 0;
     const safetensor_t *q = safetensors_find(weights, name);
-    if (!q || q->dtype != DTYPE_I8 || q->ndim != 2 || q->shape[0] != out_dim ||
-        q->shape[1] != in_dim || q->data_size != (size_t)in_dim * out_dim) return 0;
-    size_t n = strlen(name);
-    snprintf(name + n, sizeof(name) - n, ".scale");
-    const safetensor_t *s = safetensors_find(weights, name);
-    if (!s || s->dtype != DTYPE_F32 || s->ndim != 1 || s->shape[0] != out_dim ||
-        s->data_size != (size_t)out_dim * sizeof(float)) return 0;
+    if (!q || q->dtype != DTYPE_I8 || q->ndim != 2 || q->shape[0] != weight_rows ||
+        q->shape[1] != in_dim || q->data_size != (size_t)in_dim * weight_rows) return 0;
+    char scale_name[256];
+    snprintf(scale_name, sizeof(scale_name), "%s.scale", name);
+    const safetensor_t *s = safetensors_find(weights, scale_name);
+    if (!s || s->dtype != DTYPE_F32 || s->ndim != 1 || s->shape[0] != weight_rows ||
+        s->data_size != (size_t)weight_rows * sizeof(float)) return 0;
     const int8_t *packed = safetensors_data(weights, q);
     const float *scales = safetensors_data(weights, s);
     return packed && scales &&
-        iris_cuda_offload_linear_int8(out, x, packed, scales, seq, in_dim, out_dim);
+        iris_cuda_offload_linear_int8(out, x, packed + (size_t)first_row * in_dim,
+                                      scales + first_row, seq, in_dim, out_dim);
 }
 #endif
 

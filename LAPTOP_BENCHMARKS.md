@@ -505,3 +505,33 @@ Jarvis. Its sidecar carries the identity of the source files. The repo
 build used all 160 INT8 projections and reproduced the pilot's apple
 PNG byte for byte. It passed all three FLUX.2 regressions and selected
 the FP32 path when given the older pilot sidecar without source identity.
+
+### INT8 double-block MLP projections on the MX330
+
+`iris-quantize --double-mlp` packs the image and text feed-forward
+weights in the double blocks alongside the single-block matrices.
+The loader uses the relevant rows of the fused gate and up tensors
+and their FP32 scales. The attention projections use the same path
+in both modes.
+
+The expanded sidecar packed 60 matrices in 28 s on Jarvis and used
+3.11 GiB of disk space. The single-block sidecar uses 2.29 GiB.
+The 512×512 comparison used four steps and four OpenBLAS threads with
+one run per mode per prompt. Order was single, expanded for apple
+and expanded, single for the portrait.
+
+| Prompt and seed | Single-block INT8 | Expanded INT8 | Double-block time, single / expanded | Mean absolute RGB difference |
+|---|---:|---:|---:|---:|
+| Apple, 123 | 104.36 s | 92.97 s | 23.34 / 18.89 s | 6.99 / 255 |
+| Violin maker, 914 | 100.38 s | 92.13 s | 24.54 / 15.22 s | 12.07 / 255 |
+
+The expanded sidecar reduced average wall time by 9.6% and average
+double-block time by 28.8%. It offloaded 280 INT8 projections per image
+versus 160 with the single-block sidecar. All four runs used a 599 MiB
+sampled GPU memory peak. Peak process RSS was 8.22–8.23 GiB with the
+expanded sidecar, compared with 8.83–9.02 GiB with single-block INT8.
+Composition was similar in both pairs, with changes in texture and the
+portrait subject's hand and grip. All three FLUX.2 regressions passed.
+With the earlier single-block sidecar, the new build reproduced the
+previous INT8 portrait byte for byte. Logs and `comparison.png` are in
+`~/iris-lite-laptop/flux2-int8-double.bfJG1U`.

@@ -54,10 +54,12 @@ record the tested configurations and remaining validation gaps.
   reduced average 512×512 generation time from 141 s to 108 s across
   three paired prompts, with a 599 MiB sampled GPU peak in both modes.
   The opt-in sidecar is tied to the local BF16 transformer files and
-  changes some image details. Benchmark INT8 on the large double-block
-  projections next. Measure Qwen3 separately, especially with short
-  prompts. For a smaller checkpoint, test storing eligible transformer
-  weights in INT8 in place of their BF16 copies.
+  changes some image details. Extending INT8 to
+  [double-block MLPs](LAPTOP_BENCHMARKS.md#int8-double-block-mlp-projections-on-the-mx330)
+  reduced average wall time from 102 s to 93 s across two paired prompts.
+  Measure Qwen3 separately, especially with short prompts. For a smaller
+  checkpoint, test storing eligible transformer weights in INT8 in
+  place of their BF16 copies.
 - The older Intel iGPU produced mixed DirectML FP32 results. Explore other
   kernels or more capable integrated GPUs if they can improve end-to-end
   generation under memory pressure.

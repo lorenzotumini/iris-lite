@@ -1,4 +1,4 @@
-/* Write a local INT8 sidecar for FLUX.2 single-block projections. */
+/* Write a local INT8 sidecar for FLUX.2 projections. */
 #include "iris_safetensors.h"
 #include <limits.h>
 #include <math.h>
@@ -12,12 +12,21 @@ typedef struct {
     const unsigned char *data;
 } projection;
 
-static int single_block_projection(const char *name) {
+static int selected_projection(const char *name, int double_mlp) {
     int block, suffix = 0;
-    if (sscanf(name, "single_transformer_blocks.%d.attn.%n", &block, &suffix) != 1 ||
+    if (sscanf(name, "single_transformer_blocks.%d.attn.%n", &block, &suffix) == 1 &&
+        suffix && block >= 0)
+        return strcmp(name + suffix, "to_qkv_mlp_proj.weight") == 0 ||
+               strcmp(name + suffix, "to_out.weight") == 0;
+    suffix = 0;
+    if (!double_mlp ||
+        sscanf(name, "transformer_blocks.%d.%n", &block, &suffix) != 1 ||
         !suffix || block < 0) return 0;
-    return strcmp(name + suffix, "to_qkv_mlp_proj.weight") == 0 ||
-           strcmp(name + suffix, "to_out.weight") == 0;
+    const char *layer = name + suffix;
+    return strcmp(layer, "ff.linear_in.weight") == 0 ||
+           strcmp(layer, "ff.linear_out.weight") == 0 ||
+           strcmp(layer, "ff_context.linear_in.weight") == 0 ||
+           strcmp(layer, "ff_context.linear_out.weight") == 0;
 }
 
 static float read_bf16(const unsigned char *data) {
@@ -97,8 +106,12 @@ static int write_sidecar(FILE *out, safetensors_file_t **files, int file_count,
 }
 
 int main(int argc, char **argv) {
+    const char *command = argv[0];
+    int double_mlp = argc > 1 && strcmp(argv[1], "--double-mlp") == 0;
+    if (double_mlp) { argv++; argc--; }
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s OUTPUT.safetensors TRANSFORMER.safetensors [MORE_SHARDS...]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--double-mlp] OUTPUT.safetensors TRANSFORMER.safetensors [MORE_SHARDS...]\n",
+                command);
         return 2;
     }
     if (access(argv[1], F_OK) == 0) {
@@ -116,7 +129,7 @@ int main(int argc, char **argv) {
         if (!files[i]) { ok = 0; break; }
         for (int j = 0; j < files[i]->num_tensors; j++) {
             const safetensor_t *t = &files[i]->tensors[j];
-            if (!single_block_projection(t->name)) continue;
+            if (!selected_projection(t->name, double_mlp)) continue;
             const void *data = safetensors_data(files[i], t);
             if (!data || t->dtype != DTYPE_BF16 || t->ndim != 2 ||
                 t->shape[0] <= 0 || t->shape[0] > INT_MAX ||
@@ -131,7 +144,7 @@ int main(int argc, char **argv) {
         }
     }
     if (ok && !count) {
-        fprintf(stderr, "No FLUX.2 single-block projections found.\n");
+        fprintf(stderr, "No matching FLUX.2 projections found.\n");
         ok = 0;
     }
     if (ok) {

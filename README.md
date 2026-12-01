@@ -352,6 +352,17 @@ is copied or replaced. Keep the BF16 checkpoint for the rest
 of the model and for fallback. INT8 changes some image details. Leave
 `IRIS_CUDA_INT8_WEIGHTS` unset to use the usual BF16/FP32 path.
 
+To include the large image and text MLP projections in the double
+blocks, pass `--double-mlp` to the packer and select the new sidecar:
+
+```bash
+./iris-quantize --double-mlp "$model/transformer/iris-mlp-int8.safetensors" \
+    "$model"/transformer/diffusion_pytorch_model*.safetensors
+```
+
+Set `IRIS_CUDA_INT8_WEIGHTS` to that file. On FLUX.2 Klein 4B, the expanded
+sidecar takes about 3.11 GiB, compared with 2.29 GiB for single blocks.
+
 For `make blas` on Linux, install OpenBLAS first:
 ```bash
 # Ubuntu/Debian
