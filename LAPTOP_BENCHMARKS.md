@@ -414,3 +414,43 @@ maximum absolute error of `1.5e-7`. A 32 MiB cap forced CPU fallback,
 as did disabling joint or all CUDA attention. All three FLUX.2
 regressions passed. Logs, images, and test scripts are in
 `~/iris-lite-laptop/flux2-joint.RL0PFA`.
+
+### BF16 projection weight caching on the MX330
+
+The prototype retained mapped BF16 weights for the two large FLUX.2
+single-block projections. It admitted matrices in forward order until
+the configured cache budget or CUDA's reported free memory limited
+further allocations. It reserved room for workspace growth and CUDA
+overhead, widened cached weights to FP32 on each use, and freed the
+cache before VAE decode.
+
+The workload used the same 512×512 apple prompt, seed 123, four steps,
+and four OpenBLAS threads as the joint-attention benchmark. Five fresh
+processes ran with 0, 512, 1,024, 1,024, and 0 MiB cache budgets in that
+order. The first run used the pre-cache hybrid build and the remaining
+runs used the prototype.
+
+| Cache budget | Wall | Denoise | Cache used | Cache hits | Upload avoided | Sampled GPU memory peak |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 MiB | 136.67 s | 104.72 s | 0 MiB | 0 | 0 MiB | 599 MiB |
+| 512 MiB | 139.65 s | 108.26 s | 468 MiB | 12 | 1,404 MiB | 1,051 MiB |
+| 1,024 MiB | 140.04 s | 107.23 s | 846 MiB | 24 | 2,538 MiB | 1,429 MiB |
+| 1,024 MiB | 138.95 s | 108.60 s | 846 MiB | 24 | 2,538 MiB | 1,429 MiB |
+| 0 MiB | 138.03 s | 107.02 s | 0 MiB | 0 | 0 MiB | 599 MiB |
+
+All five PNGs matched byte for byte. All runs offloaded 579 projections
+and used 550.3 MiB peak explicit workspace apart from the cache. The GPU
+memory readings returned to 599 MiB during decode after the cache was
+freed. In isolated projections with 1,536 rows, cache hits reduced
+median latency from 558 to 466 ms for the fused input and from 236 to
+201 ms for the output. Each median used seven alternating streamed
+and cached calls. Applied to the nine input hits and 15 output hits
+in a 1,024 MiB run, those timings suggest about 1.35 s of savings
+before cache overhead and run-to-run variation. The FP32 SGEMM still
+ran on every call.
+
+The prototype passed all three FLUX.2 regressions and the cache owner
+and workspace fallback checks. Keep the existing per-projection
+uploads for this workload.
+Logs, images, and the prototype patch are in
+`~/iris-lite-laptop/flux2-cache.r4WIVa`.

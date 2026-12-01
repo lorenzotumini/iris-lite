@@ -44,10 +44,12 @@ record the tested configurations and remaining validation gaps.
   reduced the 512×512 joint-attention stage from 10.9–20.8 s to about
   2.1 s, with the same 599 MiB sampled GPU peak.
 - [Tiled VAE decoder convolutions](LAPTOP_BENCHMARKS.md#tiled-fp32-vae-decode-on-the-mx330)
-  reduced isolated 512×512 decode time from about 29 s to 9 s. The next
-  memory trade-off to measure is a bounded BF16 weight cache across
-  denoising steps. Track transfer savings, cache hits, and peak device
-  memory alongside full-image time.
+  reduced isolated 512×512 decode time from about 29 s to 9 s.
+- [BF16 projection caching](LAPTOP_BENCHMARKS.md#bf16-projection-weight-caching-on-the-mx330)
+  skipped up to 2.48 GiB of weight uploads in the four-step 512×512 run
+  and raised peak sampled GPU memory from 599 MiB to 1,429 MiB.
+  Full generation still took 139–140 s with caching versus 137–138 s
+  without it. Keep per-projection uploads on the MX330.
 - The older Intel iGPU produced mixed DirectML FP32 results. Explore other
   kernels or more capable integrated GPUs if they can improve end-to-end
   generation under memory pressure.
