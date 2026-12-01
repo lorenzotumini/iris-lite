@@ -20,6 +20,8 @@ static size_t workspace_size, staging_size, peak_workspace;
 static size_t projections;
 static size_t attention_calls;
 static int attention_enabled;
+static size_t vae_convolutions;
+static int vae_enabled;
 static int initialized, available;
 
 static void free_workspace(void) {
@@ -34,6 +36,8 @@ static void cleanup(void) {
                 projections, (double)peak_workspace / mib);
     if (iris_verbose && attention_calls)
         fprintf(stderr, "CUDA offload: %zu tiled FP32 attention calls\n", attention_calls);
+    if (iris_verbose && vae_convolutions)
+        fprintf(stderr, "CUDA offload: %zu tiled FP32 VAE convolutions\n", vae_convolutions);
     free_workspace();
     if (staging) cudaFreeHost(staging);
     if (blas) cublasDestroy(blas);
@@ -47,6 +51,8 @@ int iris_cuda_offload_available(void) {
     if (enabled && !strcmp(enabled, "0")) return 0;
     const char *attention = getenv("IRIS_CUDA_ATTENTION");
     attention_enabled = !attention || strcmp(attention, "0") != 0;
+    const char *vae = getenv("IRIS_CUDA_VAE");
+    vae_enabled = !vae || strcmp(vae, "0") != 0;
     const char *limit = getenv("IRIS_CUDA_OFFLOAD_MIB");
     if (limit) {
         char *end;
@@ -275,6 +281,91 @@ int iris_cuda_offload_attention(float *out, const float *q, const float *k,
 
 failed:
     // Complete pending transfers before the caller computes the CPU fallback.
+    cudaStreamSynchronize(stream);
+    cudaGetLastError();
+    return 0;
+}
+
+__global__ static void vae_im2col(float *columns, const float *in, int h, int w,
+                                  int start, int count, size_t elements) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= elements) return;
+    int channel_tap = index / count;
+    int pixel = start + index % count;
+    int y = pixel / w + (channel_tap % 9) / 3 - 1;
+    int x = pixel % w + channel_tap % 3 - 1;
+    columns[index] = y >= 0 && y < h && x >= 0 && x < w
+                   ? in[((size_t)(channel_tap / 9) * h + y) * w + x] : 0.0f;
+}
+
+__global__ static void vae_add_bias(float *out, const float *bias, int pixels,
+                                    size_t elements) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < elements) out[index] += bias[index / pixels];
+}
+
+int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,
+                               const float *bias, int in_ch, int out_ch, int h, int w) {
+    if (in_ch < 64 || out_ch < 64 || h <= 0 || w <= 0) return 0;
+    size_t pixels = (size_t)h * w;
+    if ((double)pixels * in_ch * out_ch * 9 < 1073741824.0 ||
+        !iris_cuda_offload_available() || !vae_enabled) return 0;
+    size_t capacity = workspace_limit / sizeof(float);
+    if (pixels > capacity / in_ch || pixels > capacity / out_ch ||
+        (size_t)in_ch * out_ch > capacity / 9) return 0;
+
+    int taps = in_ch * 9;
+    size_t input_elements = pixels * in_ch;
+    size_t output_elements = pixels * out_ch;
+    size_t weight_elements = (size_t)taps * out_ch;
+    size_t fixed_elements = input_elements + output_elements + weight_elements +
+                            (bias ? out_ch : 0);
+    if (fixed_elements >= capacity) return 0;
+    size_t column_capacity = capacity - fixed_elements;
+    if (column_capacity > 64 * mib / sizeof(float))
+        column_capacity = 64 * mib / sizeof(float);
+    int tile = (int)(column_capacity / taps);
+    if (tile > 4096) tile = 4096;
+    if ((size_t)tile > pixels) tile = (int)pixels;
+    if (!tile || !prepare((fixed_elements + (size_t)tile * taps) * sizeof(float), 0))
+        return 0;
+
+    float *di = (float *)workspace;
+    float *dout = di + input_elements;
+    float *dw = dout + output_elements;
+    float *columns = (float *)workspace + fixed_elements;
+    float *db = dw + weight_elements;
+    const float one = 1.0f, zero = 0.0f;
+    if (cudaMemcpyAsync(di, in, input_elements * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaMemcpyAsync(dw, weight, weight_elements * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        (bias && cudaMemcpyAsync(db, bias, out_ch * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess))
+        goto failed;
+
+    for (int start = 0; start < (int)pixels; start += tile) {
+        int count = (int)pixels - start < tile ? (int)pixels - start : tile;
+        size_t elements = (size_t)count * taps;
+        vae_im2col<<<(unsigned)((elements + 255) / 256), 256, 0, stream>>>(
+            columns, di, h, w, start, count, elements);
+        // [pixels, taps] x [taps, out_ch], with the full output plane as ldc.
+        if (cudaGetLastError() != cudaSuccess ||
+            cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, count, out_ch, taps, &one,
+                        columns, count, dw, taps, &zero, dout + start,
+                        (int)pixels) != CUBLAS_STATUS_SUCCESS)
+            goto failed;
+    }
+
+    if (bias)
+        vae_add_bias<<<(unsigned)((output_elements + 255) / 256), 256, 0, stream>>>(
+            dout, db, (int)pixels, output_elements);
+    if (cudaGetLastError() == cudaSuccess &&
+        cudaMemcpyAsync(out, dout, output_elements * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+        cudaStreamSynchronize(stream) == cudaSuccess) {
+        vae_convolutions++;
+        return 1;
+    }
+
+failed:
+    // The CPU fallback overwrites the result once any pending copies finish.
     cudaStreamSynchronize(stream);
     cudaGetLastError();
     return 0;

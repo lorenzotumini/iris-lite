@@ -61,7 +61,7 @@ iris_metal.m              - Metal GPU acceleration runtime
 iris_metal.h              - Metal/GPU API surface
 iris_dev.h                - Device (CUDA / ROCm / Metal) compute API
 iris_cuda.cu              - CUDA / ROCm (HIP) implementation of iris_dev.h
-iris_cuda_offload.cu      - Optional FP32 CUDA projections and FLUX.2 attention
+iris_cuda_offload.cu      - Optional FP32 CUDA projections, attention, and VAE convolutions
 iris_dev_metal.m          - Metal implementation of iris_dev.h
 iris_shaders.metal        - Metal compute kernels
 iris_safetensors.c        - Weight loading
@@ -86,7 +86,7 @@ The project provides these inference build targets:
 - BLAS: optimized CPU inference via BLAS/OpenBLAS.
 - CUDA offload: experimental OpenBLAS build with selective FP32 GPU
   projections from mapped BF16 weights and tiled FLUX.2 single-block
-  attention. Uses CUDA 12.x for Pascal.
+  attention and VAE decoder convolutions. Uses CUDA 12.x for Pascal.
 - generic: pure C fallback, very slow.
 
 # Development Rules

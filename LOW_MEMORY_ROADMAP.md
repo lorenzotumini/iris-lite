@@ -41,6 +41,11 @@ record the tested configurations and remaining validation gaps.
   [tiled FP32 attention path](LAPTOP_BENCHMARKS.md#tiled-fp32-attention-on-the-mx330)
   cut average denoising time by 20% at 384×384 with the same sampled
   GPU memory peak. Profile the remaining CPU work in the double blocks.
+- [Tiled VAE decoder convolutions](LAPTOP_BENCHMARKS.md#tiled-fp32-vae-decode-on-the-mx330)
+  reduced isolated 512×512 decode time from about 29 s to 9 s. The next
+  memory trade-off to measure is a bounded BF16 weight cache across
+  denoising steps. Track transfer savings, cache hits, and peak device
+  memory alongside full-image time.
 - The older Intel iGPU produced mixed DirectML FP32 results. Explore other
   kernels or more capable integrated GPUs if they can improve end-to-end
   generation under memory pressure.

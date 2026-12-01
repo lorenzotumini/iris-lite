@@ -14,6 +14,9 @@
 #include "iris.h"
 #include "iris_kernels.h"
 #include "iris_safetensors.h"
+#ifdef USE_CUDA_OFFLOAD
+#include "iris_cuda_offload.h"
+#endif
 #ifdef USE_METAL
 #include "iris_metal.h"
 #endif
@@ -158,6 +161,24 @@ static void vae_conv2d(float *out, const float *in,
                 H, W, kH, kW, stride, padding);
 }
 
+typedef void vae_conv_fn(float *out, const float *in, const float *weight,
+                         const float *bias, int batch, int in_ch, int out_ch,
+                         int h, int w, int kh, int kw, int stride, int padding);
+
+#ifdef USE_CUDA_OFFLOAD
+static void vae_decode_conv2d(float *out, const float *in,
+                              const float *weight, const float *bias,
+                              int batch, int in_ch, int out_ch, int h, int w,
+                              int kh, int kw, int stride, int padding) {
+    if (batch == 1 && kh == 3 && kw == 3 && stride == 1 && padding == 1 &&
+        iris_cuda_offload_vae_conv(out, in, weight, bias, in_ch, out_ch, h, w))
+        return;
+    vae_conv2d(out, in, weight, bias, batch, in_ch, out_ch, h, w, kh, kw, stride, padding);
+}
+#else
+#define vae_decode_conv2d vae_conv2d
+#endif
+
 /* FLUX.2 VAE uses asymmetric padding for stride-2 downsampling convolutions:
  * pad right and bottom by 1, then do a VALID 3x3/stride-2 conv.
  *
@@ -197,7 +218,7 @@ static void swish_inplace(float *x, int n) {
 static void resblock_forward(float *out, const float *x,
                              const vae_resblock_t *block,
                              float *work, int batch, int H, int W,
-                             int num_groups, float eps) {
+                             int num_groups, float eps, vae_conv_fn *conv) {
     int in_ch = block->in_channels;
     int out_ch = block->out_channels;
     int spatial = H * W;
@@ -205,8 +226,8 @@ static void resblock_forward(float *out, const float *x,
     /* Shortcut/skip connection */
     if (in_ch != out_ch) {
         /* 1x1 conv for channel adjustment */
-        vae_conv2d(out, x, block->skip_weight, block->skip_bias,
-                    batch, in_ch, out_ch, H, W, 1, 1, 1, 0);
+        conv(out, x, block->skip_weight, block->skip_bias,
+             batch, in_ch, out_ch, H, W, 1, 1, 1, 0);
     } else {
         iris_copy(out, x, batch * in_ch * spatial);
     }
@@ -220,8 +241,8 @@ static void resblock_forward(float *out, const float *x,
 
     /* Conv1: in_ch -> out_ch */
     float *conv1_out = work + batch * in_ch * spatial;
-    vae_conv2d(conv1_out, work, block->conv1_weight, block->conv1_bias,
-                batch, in_ch, out_ch, H, W, 3, 3, 1, 1);
+    conv(conv1_out, work, block->conv1_weight, block->conv1_bias,
+         batch, in_ch, out_ch, H, W, 3, 3, 1, 1);
 
     /* GroupNorm + Swish */
     iris_group_norm(work, conv1_out, block->norm2_weight, block->norm2_bias,
@@ -229,8 +250,8 @@ static void resblock_forward(float *out, const float *x,
     swish_inplace(work, batch * out_ch * spatial);
 
     /* Conv2: out_ch -> out_ch */
-    vae_conv2d(conv1_out, work, block->conv2_weight, block->conv2_bias,
-                batch, out_ch, out_ch, H, W, 3, 3, 1, 1);
+    conv(conv1_out, work, block->conv2_weight, block->conv2_bias,
+         batch, out_ch, out_ch, H, W, 3, 3, 1, 1);
 
     /* Add residual */
     iris_add_inplace(out, conv1_out, batch * out_ch * spatial);
@@ -429,7 +450,7 @@ float *iris_vae_encode(iris_vae_t *vae, const float *img,
         for (int r = 0; r < vae->num_res_blocks; r++) {
             vae_resblock_t *block = &vae->enc_down_blocks[block_idx++];
             resblock_forward(work, x, block, vae->work3,
-                             batch, cur_h, cur_w, vae->num_groups, vae->eps);
+                             batch, cur_h, cur_w, vae->num_groups, vae->eps, vae_conv2d);
             iris_copy(x, work, batch * ch_out * cur_h * cur_w);
             if (iris_vae_progress_callback)
                 iris_vae_progress_callback(progress++, total_blocks);
@@ -458,7 +479,7 @@ float *iris_vae_encode(iris_vae_t *vae, const float *img,
 
     /* Mid block: resblock -> attn -> resblock */
     resblock_forward(work, x, &vae->enc_mid_block1, vae->work3,
-                     batch, cur_h, cur_w, vae->num_groups, vae->eps);
+                     batch, cur_h, cur_w, vae->num_groups, vae->eps, vae_conv2d);
     if (iris_vae_progress_callback)
         iris_vae_progress_callback(progress++, total_blocks);
     if (attnblock_forward(x, work, &vae->enc_mid_attn, vae->work3,
@@ -468,7 +489,7 @@ float *iris_vae_encode(iris_vae_t *vae, const float *img,
     if (iris_vae_progress_callback)
         iris_vae_progress_callback(progress++, total_blocks);
     resblock_forward(work, x, &vae->enc_mid_block2, vae->work3,
-                     batch, cur_h, cur_w, vae->num_groups, vae->eps);
+                     batch, cur_h, cur_w, vae->num_groups, vae->eps, vae_conv2d);
     iris_copy(x, work, batch * mid_ch * cur_h * cur_w);
     if (iris_vae_progress_callback)
         iris_vae_progress_callback(progress++, total_blocks);
@@ -1392,7 +1413,7 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
     int total_blocks = 3 + 4 * (vae->num_res_blocks + 1);  /* mid + up resblocks */
 
     resblock_forward(work, x, &vae->dec_mid_block1, vae->work3,
-                     batch, cur_h, cur_w, vae->num_groups, vae->eps);
+                     batch, cur_h, cur_w, vae->num_groups, vae->eps, vae_decode_conv2d);
     if (iris_vae_progress_callback)
         iris_vae_progress_callback(progress++, total_blocks);
     if (attnblock_forward(x, work, &vae->dec_mid_attn, vae->work3,
@@ -1402,7 +1423,7 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
     if (iris_vae_progress_callback)
         iris_vae_progress_callback(progress++, total_blocks);
     resblock_forward(work, x, &vae->dec_mid_block2, vae->work3,
-                     batch, cur_h, cur_w, vae->num_groups, vae->eps);
+                     batch, cur_h, cur_w, vae->num_groups, vae->eps, vae_decode_conv2d);
     iris_copy(x, work, batch * mid_ch * cur_h * cur_w);
     if (iris_vae_progress_callback)
         iris_vae_progress_callback(progress++, total_blocks);
@@ -1418,7 +1439,7 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
         for (int r = 0; r < vae->num_res_blocks + 1; r++) {
             vae_resblock_t *block = &vae->dec_up_blocks[block_idx++];
             resblock_forward(work, x, block, vae->work3,
-                             batch, cur_h, cur_w, vae->num_groups, vae->eps);
+                             batch, cur_h, cur_w, vae->num_groups, vae->eps, vae_decode_conv2d);
             iris_copy(x, work, batch * ch_out * cur_h * cur_w);
             if (iris_vae_progress_callback)
                 iris_vae_progress_callback(progress++, total_blocks);
@@ -1434,8 +1455,8 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
             iris_upsample_nearest(work, x, batch, ch_out, cur_h, cur_w, 2, 2);
 
             /* Conv for refinement */
-            vae_conv2d(x, work, us->conv_weight, us->conv_bias,
-                        batch, ch_out, ch_out, new_h, new_w, 3, 3, 1, 1);
+            vae_decode_conv2d(x, work, us->conv_weight, us->conv_bias,
+                              batch, ch_out, ch_out, new_h, new_w, 3, 3, 1, 1);
 
             cur_h = new_h;
             cur_w = new_w;

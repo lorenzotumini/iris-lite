@@ -17,6 +17,11 @@ int iris_cuda_offload_attention(float *out, const float *q, const float *k,
                                 const float *v, int seq, int heads, int head_dim,
                                 float scale);
 
+/* Batch-one NCHW 3x3 convolution with stride and padding of one.
+ * Return 1 after writing the result, or 0 to use CPU convolution. */
+int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,
+                               const float *bias, int in_ch, int out_ch, int h, int w);
+
 #ifdef __cplusplus
 }
 #endif

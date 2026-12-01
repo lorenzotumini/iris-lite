@@ -336,3 +336,45 @@ and with attention offload disabled.
 
 Raw logs, memory samples, images, and scripts are on Jarvis in
 `~/iris-lite-laptop/flux2-attention.BzHeTL`.
+
+### Tiled FP32 VAE decode on the MX330
+
+Used FLUX.2 Klein 4B at 512×512, seed 123, four steps, the same apple
+prompt, and four OpenBLAS threads. The CPU profile spent 24.7 of 29.0 s
+in convolutions. The 31 large 3×3 layers eligible for offload accounted
+for 23.5 s. The largest single call, the 256-to-256-channel refinement
+at 512×512, took 2.73 s on CPU.
+
+The hybrid decoder uploads the input and weights for each eligible
+convolution. It builds im2col tiles on the GPU and uses FP32 cuBLAS.
+The convolution reuses the bounded workspace used by denoising.
+Smaller convolutions and the other decoder operations stay on CPU.
+Set `IRIS_CUDA_VAE=0` to compare with CPU decode in the same build.
+
+For the isolated comparison, all fresh processes decoded the same
+saved latent. A GPU warm-up preceded the CPU, GPU, GPU, CPU sequence.
+CPU and GPU runs each used four OpenBLAS threads.
+
+| Decode path | Decode | Peak process RSS | Sampled GPU memory peak |
+|---|---:|---:|---:|
+| CPU | 29.39 s | 2.39 GiB | 47 MiB |
+| MX330 | 9.67 s | 2.39 GiB | 599 MiB |
+| MX330 | 8.88 s | 2.39 GiB | 599 MiB |
+| CPU | 29.56 s | 2.39 GiB | 47 MiB |
+
+Average decode time fell by 69%. Both GPU runs offloaded 31 convolutions
+and used 550.3 MiB of shared device workspace. The two PNGs within each
+mode matched byte for byte. Across modes, 11 of 786,432 RGB channel
+values differed by one level out of 255.
+
+A full 512×512 generation with GPU decode took 146.92 s, including
+117.12 s for denoising and 10.5 s for decode. The two CPU-decode baseline
+generations took 161.75 s and 164.60 s, with decode times of 32.3 s and
+29.0 s respectively. The full GPU-decode run peaked at 599 MiB of
+sampled GPU memory, compared with 583 MiB on the earlier CPU-decode
+baseline. Each full-generation result came from a single fresh process.
+All three FLUX.2 regressions passed, including image-to-image. With a
+32 MiB workspace cap, 10 convolutions ran on GPU and two RGB channel
+values differed from the CPU baseline by one level.
+Raw logs, the saved latent, and PNGs are in
+`~/iris-lite-laptop/flux2-vae.tBnmhK`.
