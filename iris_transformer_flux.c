@@ -44,6 +44,7 @@ static double prof_single_attention = 0;
 static double prof_single_swiglu = 0;
 static double prof_single_proj_matmul = 0;
 static double prof_single_gated_add = 0;
+static double prof_single_cuda = 0;
 
 static double prof_get_time(void) {
     struct timeval tv;
@@ -54,9 +55,11 @@ static double prof_get_time(void) {
 void iris_print_blas_profile(void) {
     double total = prof_single_adaln + prof_single_fused_matmul + prof_single_split +
                    prof_single_qknorm_rope + prof_single_attention + prof_single_swiglu +
-                   prof_single_proj_matmul + prof_single_gated_add;
+                   prof_single_proj_matmul + prof_single_gated_add + prof_single_cuda;
     if (total < 1.0) return;
     fprintf(stderr, "\nSingle block breakdown (cumulative):\n");
+    if (prof_single_cuda > 0)
+        fprintf(stderr, "  CUDA block:   %7.1fms (%4.1f%%)\n", prof_single_cuda, 100*prof_single_cuda/total);
     fprintf(stderr, "  AdaLN+mod:     %7.1fms (%4.1f%%)\n", prof_single_adaln, 100*prof_single_adaln/total);
     fprintf(stderr, "  Fused QKV+MLP: %7.1fms (%4.1f%%)\n", prof_single_fused_matmul, 100*prof_single_fused_matmul/total);
     fprintf(stderr, "  Split:         %7.1fms (%4.1f%%)\n", prof_single_split, 100*prof_single_split/total);
@@ -71,7 +74,7 @@ void iris_print_blas_profile(void) {
 void iris_reset_blas_profile(void) {
     prof_single_adaln = prof_single_fused_matmul = prof_single_split = 0;
     prof_single_qknorm_rope = prof_single_attention = prof_single_swiglu = 0;
-    prof_single_proj_matmul = prof_single_gated_add = 0;
+    prof_single_proj_matmul = prof_single_gated_add = prof_single_cuda = 0;
 }
 
 /* Helper to get current time in ms (wall-clock) */
@@ -3479,6 +3482,22 @@ static void single_block_forward(float *hidden, const single_block_t *block,
     apply_adaln(norm, hidden, shift, scale, seq, h_size, eps);
     double _t1 = prof_get_time();
     prof_single_adaln += _t1 - _t0;
+
+#ifdef USE_CUDA_OFFLOAD
+    float *cuda_out = tf->single_attn_out;
+    if (!tf->int8_weights &&
+        iris_cuda_offload_single_block(cuda_out, norm, block->qkv_mlp_weight_bf16,
+                                      block->proj_mlp_weight_bf16, block->norm_q_weight,
+                                      block->norm_k_weight, txt_rope_cos, txt_rope_sin,
+                                      img_rope_cos, img_rope_sin, seq, img_offset, heads,
+                                      head_dim, mlp_hidden, eps)) {
+        double projection_end = prof_get_time();
+        prof_single_cuda += projection_end - _t1;
+        gated_add(hidden, gate, cuda_out, seq, h_size);
+        prof_single_gated_add += prof_get_time() - projection_end;
+        return;
+    }
+#endif
 
     /* Fused QKV + FFN input projection
      * Output: [seq, fused_dim] where fused_dim = [Q, K, V, gate, up]

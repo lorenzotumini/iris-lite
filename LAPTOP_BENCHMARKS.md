@@ -592,8 +592,10 @@ was 144.0 ms (range 115.4–181.9 ms). All 4,718,592 FP32 outputs were
 finite. Relative L2 error was 8.88e-8, RMS error was 5.70e-6, and the
 maximum absolute difference was 4.88e-4.
 
-The same build then generated the four-step apple image in two fresh
-processes, baseline first. The prototype ran all 80 single blocks.
+The same build then generated each four-step image in two fresh
+processes, baseline first for apple and GPU-resident intermediates
+first for the violin-maker portrait. The new path ran all 80 single
+blocks per image.
 
 | 512×512 apple, seed 123 | Existing hybrid | GPU-resident intermediates |
 |---|---:|---:|
@@ -606,7 +608,32 @@ processes, baseline first. The prototype ran all 80 single blocks.
 Across the 80 blocks, time fell by 14.38 s. Whole-image wall time
 fell by 11.62 s (8.8%) in this pair. The baseline PNG matched the
 previous apple baseline byte for byte. Across modes, 286 of 786,432
+RGB values changed, each by one level out of 255.
+
+| 512×512 violin maker, seed 914 | Existing hybrid | GPU-resident intermediates |
+|---|---:|---:|
+| Wall time | 147.53 s | 125.94 s |
+| Denoising | 119.94 s | 94.51 s |
+| Single blocks | 92.45 s | 69.57 s |
+| Peak explicit device workspace | 550.3 MiB | 608.0 MiB |
+| Peak sampled GPU memory | 599 MiB | 655 MiB |
+
+Wall time fell by 21.59 s (14.6%) in the portrait pair. The baseline
+was slower than the previous portrait baseline (133.81 s), so treat
+these wall times as paired observations. Across modes, 954 of 786,432
 RGB values changed, each by one level out of 255. GPU memory was
 sampled every 200 ms. All three FLUX.2 regressions passed with the
-prototype enabled, including image-to-image. The WSL scratch build, patch, captured tensors,
-images, and logs are in `~/iris-lite-laptop/flux2-single-block.bskmnx`.
+prototype enabled, including image-to-image.
+
+With the 512×512 apple prompt and a 580 MiB workspace cap, all single
+blocks used the separate operations. The run still offloaded 579
+projections and 80 single-block attention calls, peaked at 550.3 MiB
+of explicit workspace, and produced a PNG identical to the baseline.
+
+The repo build selected the path for all 80 single blocks by default
+and reproduced the prototype PNG byte for byte. It also reproduced
+the baseline at 580 MiB and passed all three FLUX.2 regressions.
+The INT8 sidecar and both CUDA attention controls passed smoke tests.
+
+The WSL scratch build, patch, captured tensors, images, and logs are in
+`~/iris-lite-laptop/flux2-single-block.bskmnx`.

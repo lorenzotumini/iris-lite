@@ -322,11 +322,14 @@ For an older NVIDIA GPU with limited VRAM, try `make cuda-offload`. This
 experimental Linux and WSL build uses CUDA for large projections from mapped
 BF16 weights in Qwen3 and FLUX.2. It widens the weights on the GPU and computes
 in FP32. It also uses tiled FP32 attention for eligible FLUX.2 transformer blocks
-and tiled FP32 convolution for large VAE decoder layers. Operations outside
-the offload policy or workspace budget run on CPU. The target defaults to
+and tiled FP32 convolution for large VAE decoder layers. Eligible FP32
+single blocks keep intermediate activations on the GPU between projections.
+When the workspace is too small, the build uses separate operations with
+their usual CUDA and CPU fallbacks. The target defaults to
 `GPU_ARCH=sm_61`, which requires a Pascal-compatible CUDA 12.x toolkit.
 Set `IRIS_CUDA_OFFLOAD_MIB` to change the 640 MiB device workspace budget,
 `IRIS_CUDA_ATTENTION=0` to keep all attention on CPU,
+`IRIS_CUDA_SINGLE_BLOCK=0` to use separate operations for single blocks,
 `IRIS_CUDA_JOINT_ATTENTION=0` to keep double-block attention on CPU,
 `IRIS_CUDA_VAE=0` to keep VAE decoding on CPU, or `IRIS_CUDA_OFFLOAD=0`
 to run entirely on CPU. See

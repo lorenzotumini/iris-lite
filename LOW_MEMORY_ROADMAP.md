@@ -55,10 +55,11 @@ record the tested configurations and remaining validation gaps.
   512×512. The tested PNGs differed by at most one RGB level. Keep
   the separate-projection path.
 - [Keeping FP32 single-block activations on the MX330](LAPTOP_BENCHMARKS.md#fp32-single-block-activations-on-the-mx330)
-  reduced median block latency from 900 to 746 ms. One full 512×512
-  apple run saved 11.62 s and peaked at 655 MiB. Before making it the
-  default, repeat with a second prompt in reverse order and check
-  fallback with a smaller workspace cap.
+  reduced median block latency from 900 to 746 ms. Two paired 512×512
+  runs saved 11.62 s and 21.59 s, with a 655 MiB peak in both.
+  The CUDA offload build enables this path by default when the block
+  fits its workspace. A 580 MiB cap selected separate operations and
+  reproduced the previous apple image byte for byte.
 - [INT8 single-block projections](LAPTOP_BENCHMARKS.md#int8-single-block-projections-on-the-mx330)
   reduced average 512×512 generation time from 141 s to 108 s across
   three paired prompts, with a 599 MiB sampled GPU peak in both modes.

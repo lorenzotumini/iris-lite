@@ -19,6 +19,15 @@ int iris_cuda_offload_attention(float *out, const float *q, const float *k,
                                 const float *v, int seq, int heads, int head_dim,
                                 float scale);
 
+/* Run the two FP32 single-block projections and their intervening operations.
+ * Return 0 to use the separate operations. Output and input must be distinct. */
+int iris_cuda_offload_single_block(float *out, const float *norm,
+                                   const uint16_t *input_weights, const uint16_t *output_weights,
+                                   const float *norm_q, const float *norm_k,
+                                   const float *text_cos, const float *text_sin,
+                                   const float *image_cos, const float *image_sin,
+                                   int seq, int text_seq, int heads, int dim, int mlp, float eps);
+
 /* Noncausal attention for two query streams. K and V are concatenated
  * in the same order as the queries. Return 0 to use CPU attention. */
 int iris_cuda_offload_joint_attention(float *first_out, float *second_out,
