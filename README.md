@@ -219,8 +219,23 @@ Done -> /tmp/iris-.../image-0003.png (ref $2)
     --no-mmap         Disable mmap, load all weights upfront
     --no-license-info Suppress non-commercial license warning (9B model)
 -e, --embeddings PATH Load pre-computed text embeddings (advanced)
+    --save-embeddings PATH Save exact FP32 prompt embeddings and exit
 -h, --help            Show help
 ```
+
+### Reusing exact prompt embeddings
+
+For distilled models and Z-Image, encode a prompt once and reuse the FP32
+embeddings for text-to-image runs. Use the same model and encoder settings
+for export and generation. A FLUX.2 Klein 4B embedding file uses 15 MiB.
+
+```bash
+./iris -d ./flux-klein-4b -p "A red apple on a wooden table" --save-embeddings apple.f32
+./iris -d ./flux-klein-4b -e apple.f32 --seed 123 --steps 4 -W 512 -H 512 -o apple.png
+```
+
+The export command creates a new file without generating an image. The
+file contains raw FP32 rows in the format expected by `-e`.
 
 ## Reproducibility
 

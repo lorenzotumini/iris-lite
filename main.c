@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <getopt.h>
+#include <limits.h>
 #include <time.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -252,6 +253,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "      --zoom N          Terminal image zoom factor (default: 2 for Retina)\n\n");
     fprintf(stderr, "Other options:\n");
     fprintf(stderr, "  -e, --embeddings PATH Load pre-computed text embeddings\n");
+    fprintf(stderr, "      --save-embeddings PATH Encode a prompt to a new FP32 file and exit\n");
     fprintf(stderr, "  -m, --mmap            Use memory-mapped weights (default, fastest on MPS)\n");
     fprintf(stderr, "      --no-mmap         Disable mmap, load all weights upfront\n");
     fprintf(stderr, "      --no-license-info Suppress non-commercial license warning\n");
@@ -287,6 +289,7 @@ int main(int argc, char *argv[]) {
         {"seed",       required_argument, 0, 'S'},
         {"input",      required_argument, 0, 'i'},
         {"embeddings", required_argument, 0, 'e'},
+        {"save-embeddings", required_argument, 0, 262},
         {"noise",      required_argument, 0, 'n'},
         {"quiet",      no_argument,       0, 'q'},
         {"verbose",    no_argument,       0, 'v'},
@@ -316,6 +319,7 @@ int main(int argc, char *argv[]) {
     char *input_paths[MAX_INPUT_IMAGES] = {NULL};
     int num_inputs = 0;
     char *embeddings_path = NULL;
+    char *save_embeddings_path = NULL;
     char *noise_path = NULL;
 
     iris_params params = {
@@ -357,6 +361,7 @@ int main(int argc, char *argv[]) {
                 }
                 break;
             case 'e': embeddings_path = optarg; break;
+            case 262: save_embeddings_path = optarg; break;
             case 'n': noise_path = optarg; break;
             case 'q': output_level = OUTPUT_QUIET; break;
             case 'v': output_level = OUTPUT_VERBOSE; iris_verbose = 1; break;
@@ -435,7 +440,13 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Interactive mode: -d provided but no -p, -e, -o, or --debug-py */
+    if (save_embeddings_path &&
+        (!prompt || embeddings_path || output_path || num_inputs || noise_path ||
+         debug_py || show_image || show_steps)) {
+        fprintf(stderr, "Error: --save-embeddings requires -p and runs in encode-only mode\n");
+        return 1;
+    }
+
     int interactive_mode = (!prompt && !embeddings_path && !output_path && !debug_py);
 
     if (!interactive_mode) {
@@ -444,7 +455,7 @@ int main(int argc, char *argv[]) {
             print_usage(argv[0]);
             return 1;
         }
-        if (!output_path) {
+        if (!output_path && !save_embeddings_path) {
             fprintf(stderr, "Error: Output path (-o) is required\n\n");
             print_usage(argv[0]);
             return 1;
@@ -480,7 +491,7 @@ int main(int argc, char *argv[]) {
     LOG_VERBOSE("================================\n");
     LOG_VERBOSE("Model: %s\n", model_dir);
     if (prompt) LOG_VERBOSE("Prompt: %s\n", prompt);
-    LOG_VERBOSE("Output: %s\n", output_path);
+    LOG_VERBOSE("Output: %s\n", save_embeddings_path ? save_embeddings_path : output_path);
     LOG_VERBOSE("Size: %dx%d\n", params.width, params.height);
     LOG_VERBOSE("Steps: %d\n", params.num_steps);
     if (num_inputs > 0) {
@@ -540,6 +551,16 @@ int main(int argc, char *argv[]) {
     /* Set up progress callbacks (for normal and verbose modes) */
     if (output_level >= OUTPUT_NORMAL) {
         cli_setup_progress();
+    }
+
+    if (save_embeddings_path) {
+        int rc = iris_save_text_embeddings(ctx, prompt, save_embeddings_path);
+        if (rc != 0)
+            fprintf(stderr, "Error: %s\n", iris_get_error());
+        else
+            LOG_NORMAL("Saved FP32 embeddings to %s\n", save_embeddings_path);
+        iris_free(ctx);
+        return rc != 0;
     }
 
     /* Set up step image callback if requested */
@@ -607,15 +628,20 @@ int main(int argc, char *argv[]) {
             return 1;
         }
 
-        fseek(emb_file, 0, SEEK_END);
-        long file_size = ftell(emb_file);
-        fseek(emb_file, 0, SEEK_SET);
-
         int text_dim = iris_text_dim(ctx);
-        int text_seq = file_size / (text_dim * sizeof(float));
+        size_t row_bytes = text_dim > 0 ? (size_t)text_dim * sizeof(float) : 0;
+        long file_size = fseek(emb_file, 0, SEEK_END) == 0 ? ftell(emb_file) : -1;
+        if (file_size <= 0 || !row_bytes || (size_t)file_size % row_bytes ||
+            (size_t)file_size / row_bytes > INT_MAX || fseek(emb_file, 0, SEEK_SET) != 0) {
+            fprintf(stderr, "\nError: Invalid FP32 embeddings file: %s\n", embeddings_path);
+            fclose(emb_file);
+            iris_free(ctx);
+            return 1;
+        }
+        int text_seq = (int)((size_t)file_size / row_bytes);
 
-        float *text_emb = (float *)malloc(file_size);
-        if (fread(text_emb, 1, file_size, emb_file) != (size_t)file_size) {
+        float *text_emb = malloc((size_t)file_size);
+        if (!text_emb || fread(text_emb, 1, (size_t)file_size, emb_file) != (size_t)file_size) {
             fprintf(stderr, "\nError: Failed to read embeddings file\n");
             free(text_emb);
             fclose(emb_file);

@@ -325,7 +325,7 @@ static int qwen3_output_layers(const qwen3_model_t *model, int *layers) {
  * (shared across groups of 4 Q heads). Position encoding creates
  * relative-position-dependent attention logit decay. */
 static void apply_rope(float *q, float *k, const float *cos_cache, const float *sin_cache,
-                       int seq_len, int num_q_heads, int num_kv_heads, int head_dim) {
+                       int seq_len, int key_len, int num_q_heads, int num_kv_heads, int head_dim) {
     int half_dim = head_dim / 2;
 
     /* Apply RoPE to Q */
@@ -349,7 +349,7 @@ static void apply_rope(float *q, float *k, const float *cos_cache, const float *
     }
 
     /* Apply RoPE to K */
-    for (int s = 0; s < seq_len; s++) {
+    for (int s = 0; s < key_len; s++) {
         const float *cos_row = cos_cache + s * half_dim;
         const float *sin_row = sin_cache + s * half_dim;
 
@@ -388,23 +388,33 @@ static void qwen3_attention_forward(qwen3_model_t *model, qwen3_layer_t *layer,
     int q_dim = num_heads * head_dim;
     float scale = 1.0f / sqrtf((float)head_dim);
 
+    int key_len = seq_len;
+#ifndef USE_METAL
+    /* Every query still needs an output. Skip trailing keys and values that
+     * the padding mask excludes. Keep the original all-masked-row behavior
+     * for masks whose first token is masked. */
+    if (key_len > 1 && attention_mask && attention_mask[0]) {
+        while (key_len > 1 && !attention_mask[key_len - 1]) key_len--;
+    }
+#endif
+
     /* Q, K, V projections */
     qwen3_project(model->q_buf, model->norm_buf, layer->attn.q_proj_weight,
                   layer->attn.q_proj_weight_bf16, seq_len, hidden, q_dim);
     qwen3_project(model->k_buf, model->norm_buf, layer->attn.k_proj_weight,
-                  layer->attn.k_proj_weight_bf16, seq_len, hidden, kv_dim);
+                  layer->attn.k_proj_weight_bf16, key_len, hidden, kv_dim);
     qwen3_project(model->v_buf, model->norm_buf, layer->attn.v_proj_weight,
-                  layer->attn.v_proj_weight_bf16, seq_len, hidden, kv_dim);
+                  layer->attn.v_proj_weight_bf16, key_len, hidden, kv_dim);
 
     /* Q/K RMS normalization (per-head) */
     qwen3_head_rms_norm(model->q_buf, model->q_buf, layer->attn.q_norm_weight,
                         seq_len, num_heads, head_dim, QWEN3_RMS_NORM_EPS);
     qwen3_head_rms_norm(model->k_buf, model->k_buf, layer->attn.k_norm_weight,
-                        seq_len, num_kv_heads, head_dim, QWEN3_RMS_NORM_EPS);
+                        key_len, num_kv_heads, head_dim, QWEN3_RMS_NORM_EPS);
 
     /* Apply RoPE */
     apply_rope(model->q_buf, model->k_buf, model->rope_cos, model->rope_sin,
-               seq_len, num_heads, num_kv_heads, head_dim);
+               seq_len, key_len, num_heads, num_kv_heads, head_dim);
 
 #ifdef USE_METAL
     /* Try GPU-accelerated causal attention for all heads in parallel.
@@ -429,7 +439,7 @@ static void qwen3_attention_forward(qwen3_model_t *model, qwen3_layer_t *layer,
 
         for (int h = 0; h < num_heads; h++) {
             int kv_h = h / heads_per_kv;  /* Which KV head to use */
-            float *scores = model->attn_scores + h * seq_len * seq_len;
+            float *scores = model->attn_scores + (size_t)h * seq_len * key_len;
 
             /* Q accessed directly with strided lda (avoids copy)
              * Q[s,d] = q_buf[s * q_dim + h * head_dim + d] */
@@ -442,33 +452,33 @@ static void qwen3_attention_forward(qwen3_model_t *model, qwen3_layer_t *layer,
             /* scores = scale * Q @ K^T using strided BLAS */
 #ifdef USE_BLAS
             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                        seq_len, seq_len, head_dim,
+                        seq_len, key_len, head_dim,
                         scale, q_strided, q_dim, k_strided, kv_dim,
-                        0.0f, scores, seq_len);
+                        0.0f, scores, key_len);
 #else
             /* Fallback: naive matmul */
             for (int i = 0; i < seq_len; i++) {
-                for (int j = 0; j < seq_len; j++) {
+                for (int j = 0; j < key_len; j++) {
                     float dot = 0.0f;
                     for (int d = 0; d < head_dim; d++) {
                         dot += q_strided[i * q_dim + d] * k_strided[j * kv_dim + d];
                     }
-                    scores[i * seq_len + j] = dot * scale;
+                    scores[i * key_len + j] = dot * scale;
                 }
             }
 #endif
 
             /* Apply causal mask and attention mask, then softmax */
             for (int i = 0; i < seq_len; i++) {
-                for (int j = 0; j < seq_len; j++) {
+                for (int j = 0; j < key_len; j++) {
                     if (j > i) {
-                        scores[i * seq_len + j] = -1e9f;
+                        scores[i * key_len + j] = -1e9f;
                     }
                     if (attention_mask && attention_mask[j] == 0) {
-                        scores[i * seq_len + j] = -1e9f;
+                        scores[i * key_len + j] = -1e9f;
                     }
                 }
-                qwen3_softmax(scores + i * seq_len, seq_len);
+                qwen3_softmax(scores + i * key_len, key_len);
             }
 
             /* V can be accessed directly with strided lda (avoids copy)
@@ -480,18 +490,18 @@ static void qwen3_attention_forward(qwen3_model_t *model, qwen3_layer_t *layer,
             float *out_strided = model->attn_out + h * head_dim;
 
             /* out = scores @ V using strided BLAS (avoids V copy and output copy)
-             * scores: [seq_len, seq_len], V: [seq_len, head_dim] with ldb=kv_dim */
+             * scores: [seq_len, key_len], V: [key_len, head_dim] with ldb=kv_dim */
 #ifdef USE_BLAS
             cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                        seq_len, head_dim, seq_len,
-                        1.0f, scores, seq_len, v_strided, kv_dim,
+                        seq_len, head_dim, key_len,
+                        1.0f, scores, key_len, v_strided, kv_dim,
                         0.0f, out_strided, q_dim);
 #else
             for (int i = 0; i < seq_len; i++) {
                 for (int d = 0; d < head_dim; d++) {
                     float sum = 0.0f;
-                    for (int j = 0; j < seq_len; j++) {
-                        sum += scores[i * seq_len + j] * v_strided[j * kv_dim + d];
+                    for (int j = 0; j < key_len; j++) {
+                        sum += scores[i * key_len + j] * v_strided[j * kv_dim + d];
                     }
                     out_strided[i * q_dim + d] = sum;
                 }
@@ -776,7 +786,7 @@ static void qwen3_attention_forward_bf16(qwen3_model_t *model, qwen3_layer_t *la
 
     /* Apply RoPE - CPU */
     apply_rope(model->q_buf, model->k_buf, model->rope_cos, model->rope_sin,
-               seq_len, num_heads, num_kv_heads, head_dim);
+               seq_len, seq_len, num_heads, num_kv_heads, head_dim);
 
     /* GPU causal attention (f32) */
     if (!iris_metal_causal_attention(model->attn_out,

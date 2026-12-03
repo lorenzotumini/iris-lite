@@ -18,6 +18,7 @@
 #include <math.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #ifdef USE_METAL
 #include "iris_metal.h"
@@ -705,7 +706,8 @@ void *iris_get_transformer(iris_ctx *ctx) {
  * For Z-Image, takes hidden_states[-2] and reports the real (unpadded) token
  * count via out_seq_len. The returned embedding buffer is still max-seq padded;
  * Z-Image consumes only the first out_seq_len tokens. */
-float *iris_encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len) {
+static float *encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len,
+                          int require_encoder) {
     if (!ctx || !prompt) {
         *out_seq_len = 0;
         return NULL;
@@ -722,7 +724,7 @@ float *iris_encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len) {
     }
 
     if (!ctx->qwen3_encoder) {
-        if (ctx->is_zimage || ctx->is_flux3) {
+        if (require_encoder || ctx->is_zimage || ctx->is_flux3) {
             /* The sequence length depends on the prompt's token count. */
             *out_seq_len = 0;
             set_error("Qwen3 text encoder unavailable");
@@ -750,6 +752,53 @@ float *iris_encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len) {
      * Flux (512) and Flux3 (multiple of 80) attend to the padding too. */
     *out_seq_len = ctx->is_zimage ? num_real_tokens : padded_len;
     return embeddings;
+}
+
+float *iris_encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len) {
+    return encode_text(ctx, prompt, out_seq_len, 0);
+}
+
+int iris_save_text_embeddings(iris_ctx *ctx, const char *prompt, const char *path) {
+    if (!ctx || !prompt || !path || !*path) {
+        set_error("Model, prompt, and embeddings output path are required");
+        return -1;
+    }
+    if (!ctx->is_distilled && !ctx->is_zimage) {
+        set_error("Embedding export requires a distilled model or Z-Image");
+        return -1;
+    }
+
+    int seq_len;
+    float *embeddings = encode_text(ctx, prompt, &seq_len, 1);
+    if (!embeddings || seq_len <= 0) {
+        free(embeddings);
+        set_error("Failed to encode prompt for export");
+        return -1;
+    }
+
+    char *temp = malloc(strlen(path) + sizeof(".tmp.XXXXXX"));
+    if (!temp) {
+        free(embeddings);
+        set_error("Out of memory");
+        return -1;
+    }
+    sprintf(temp, "%s.tmp.XXXXXX", path);
+    int fd = mkstemp(temp);
+    FILE *file = fd >= 0 ? fdopen(fd, "wb") : NULL;
+    size_t count = (size_t)seq_len * ctx->text_dim;
+    int ok = file && fwrite(embeddings, sizeof(float), count, file) == count;
+    if (file) {
+        if (fclose(file) != 0) ok = 0;
+    } else if (fd >= 0) {
+        close(fd);
+    }
+    free(embeddings);
+    /* Publish a complete file without replacing an existing destination. */
+    if (ok && link(temp, path) != 0) ok = 0;
+    if (fd >= 0) unlink(temp);
+    free(temp);
+    if (!ok) set_error("Could not save embeddings (choose a new writable path)");
+    return ok ? 0 : -1;
 }
 
 /* ========================================================================

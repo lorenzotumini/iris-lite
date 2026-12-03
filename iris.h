@@ -315,6 +315,12 @@ iris_image *iris_decode_latent(iris_ctx *ctx, const float *latent,
 float *iris_encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len);
 
 /*
+ * Save raw FP32 prompt embeddings for distilled models or Z-Image.
+ * The output path must be new. Returns 0 on success or -1 on error.
+ */
+int iris_save_text_embeddings(iris_ctx *ctx, const char *prompt, const char *path);
+
+/*
  * Run single denoising step.
  * z: current latent [1, 128, H, W]
  * t: timestep (0.0 to 1.0)
