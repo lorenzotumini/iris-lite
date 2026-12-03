@@ -1,5 +1,5 @@
 // OpenBLAS, CUDA, Iris CUDA offload and DirectML use identical matrices.
-// See LAPTOP_BENCHMARKS.md for build commands.
+// See BENCHMARKS.md for build commands.
 #include <algorithm>
 #include <chrono>
 #include <cmath>

@@ -1,7 +1,7 @@
 # Historical upstream MPS optimization log
 
 These measurements describe upstream Iris on Apple Silicon in February 2026.
-See the [Iris Lite integration benchmarks](CUDA_UPSTREAM_COMPARISON.md#integration-on-2026-11-29)
+See the [Iris Lite integration benchmarks](BENCHMARKS.md#integration-on-2026-11-29)
 and the [low-memory roadmap](LOW_MEMORY_ROADMAP.md) for the fork's work.
 
 ## Guidelines

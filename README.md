@@ -8,6 +8,8 @@
 > blocks when memory is tight. On CPU, memory-mapped weights and optional BLAS
 > provide a path for machines without a supported GPU.
 
+Start with distilled **FLUX.2 Klein 4B** for low-memory testing. The base variants typically run more denoising steps, and larger checkpoints raise memory and storage demands. Z-Image Turbo BF16 has device CUDA measurements. Full-checkpoint FLUX.3 inference still awaits validation in the fork.
+
 Supported model families:
 
 - **[FLUX.2 Klein](https://bfl.ai/models/flux-2-klein)** (by [Black Forest Labs](https://bfl.ai/)):
@@ -26,55 +28,26 @@ Iris Lite provides Metal (Apple), CUDA (NVIDIA), ROCm (AMD), and CPU backends.
 
 ## Quick Start
 
+Choose a build for your hardware.
+
+| Hardware | Build | How it uses memory |
+| --- | --- | --- |
+| CPU-only system or no usable GPU backend | `make blas` | CPU inference with memory-mapped weights. Uses OpenBLAS on Linux and Accelerate on macOS. |
+| Older NVIDIA GPU with very little VRAM on Linux or WSL | `make cuda-offload` | Experimental OpenBLAS build that sends eligible FLUX.2 operations to CUDA within a bounded workspace. |
+| NVIDIA GPU that can run the device backend | `make cuda` | Runs inference stages on the GPU and streams weights when VRAM is tight. |
+
+On Linux, install a C toolchain and the OpenBLAS development package for the BLAS and hybrid builds (`libopenblas-dev` on Debian or Ubuntu, `openblas-devel` on Fedora). CUDA builds also require a compatible CUDA toolkit with `nvcc` and cuBLAS. See [Building](#building) for target-specific settings.
+
+After building, download the checkpoint and try a 256×256 image. Allow about 16 GB of disk space for the download.
+
 ```bash
-# Build (choose your backend)
-make mps       # Apple Silicon (fastest)
-# or: make cuda    # NVIDIA GPU
-# or: make rocm    # AMD GPU
-# or: make blas    # Intel Mac / Linux with OpenBLAS
-# or: make generic # Pure C, no dependencies
-
-# Download a model (~16GB) - pick one:
-./download_model.sh 4b                   # using curl
-# or: pip install huggingface_hub && python download_model.py 4b
-
-# Generate an image
-./iris -d flux-klein-4b -p "A woman wearing sunglasses" -o output.png
+./download_model.sh 4b
+./iris -d flux-klein-4b -p "A red apple on a wooden table" -W 256 -H 256 --seed 42 -o output.png
 ```
 
-If you want to try the base model, instead of the distilled one (much slower, higher quality), use the following instructions. Use 10 steps if your computer is quite slow, instead of the default of 50, it will still work well enough to test it (10 seconds to generate a 256x256 image on a MacBook M3 Max).
-```
-./download_model.sh 4b-base
-# or: pip install huggingface_hub && python download_model.py 4b-base
-./iris -d flux-klein-4b-base -p "A woman wearing sunglasses" -o output.png
-```
+The Python downloader is also available with `python -m pip install huggingface_hub` followed by `python download_model.py 4b`. Use `./iris --help` for CLI options. Start at a small resolution if memory is tight, then increase it as your system allows. Leave memory mapping enabled to reduce pressure on system RAM.
 
-If you want to try the 9B model (higher quality, non-commercial license, ~30GB download):
-```bash
-# 9B is a gated model - you need a HuggingFace token
-# 1. Accept the license at https://huggingface.co/black-forest-labs/FLUX.2-klein-9B
-# 2. Get your token from https://huggingface.co/settings/tokens
-./download_model.sh 9b --token YOUR_TOKEN
-# or: python download_model.py 9b --token YOUR_TOKEN
-# or: set HF_TOKEN env var
-./iris -d flux-klein-9b -p "A woman wearing sunglasses" -o output.png
-```
-
-For Z-Image-Turbo:
-```bash
-# Download Z-Image-Turbo (~12GB)
-pip install huggingface_hub && python download_model.py zimage-turbo
-./iris -d zimage-turbo -p "a fish" -o fish.png
-```
-
-For FLUX.3 Image Klein (gated, accept the license on HuggingFace first, ~20GB):
-```bash
-./download_model.sh flux3 --token YOUR_TOKEN
-# or: python download_model.py flux3 --token YOUR_TOKEN
-./iris -d flux-3-klein -p "a fish" -o fish.png
-```
-
-That's it. No Python runtime required at inference time.
+See [Model Download](#model-download) for the other checkpoints.
 
 ## Example Output
 
@@ -91,8 +64,8 @@ That's it. No Python runtime required at inference time.
 ## Features
 
 - **Zero dependencies**: Pure C implementation, works standalone. BLAS optional for ~30x speedup (Apple Accelerate on macOS, OpenBLAS on Linux)
-- **GPU acceleration**: Metal on Apple Silicon Macs (automatic), CUDA on NVIDIA and ROCm on AMD GPUs. On Apple Silicon it is faster than PyTorch's optimized MPS pipeline
-- **Runs where Python can't**: Memory-mapped weights (default) enable inference on 8GB RAM systems where the Python ML stack cannot run at all
+- **GPU acceleration**: CUDA on NVIDIA, Metal on Apple Silicon, and ROCm on AMD. The hybrid CUDA build accelerates selected FLUX.2 operations on older NVIDIA GPUs.
+- **Memory-mapped weights**: Enabled by default to reduce pressure on system RAM. Resident and streamed GPU weights let the device backend adapt to available VRAM.
 - **Text-to-image**: Generate images from text prompts
 - **Image-to-image**: Transform existing images guided by prompts (Flux models)
 - **Multi-reference**: Combine multiple reference images (e.g., `-i car.png -i beach.png` for "car on beach")
@@ -286,85 +259,45 @@ The following metadata fields are stored:
 
 ## Building
 
-Choose a backend when building:
+See [Quick Start](#quick-start) for the low-memory build options. The inherited Apple Silicon Metal (`make mps`) and AMD ROCm (`make rocm`) targets await runtime validation in the fork. The dependency-free `make generic` target provides a slower CPU fallback.
 
-```bash
-make            # Show available backends
-make generic    # Pure C, no dependencies (slow)
-make blas       # BLAS acceleration (~30x faster)
-make mps        # Apple Silicon Metal GPU (fastest, macOS only)
-make cuda       # NVIDIA GPU (needs the CUDA toolkit, with cuBLAS)
-make cuda-offload  # Experimental OpenBLAS and FP32 CUDA hybrid (Linux/WSL)
-make rocm       # AMD GPU (needs ROCm, with hipBLAS)
-```
+For ROCm builds, use `OPENBLAS=1` for OpenBLAS on the CPU, `GPU_ARCH` to override the GPU architecture, and `ROCM_HOME` for a non-standard toolkit path.
 
-**Recommended:**
-- macOS Apple Silicon: `make mps`
-- macOS Intel: `make blas`
-- Linux with an NVIDIA / AMD GPU: `make cuda` / `make rocm`
-- Linux with OpenBLAS: `make blas`
-- Linux without OpenBLAS: `make generic`
+### CUDA device backend
 
-The CUDA and ROCm backends run the whole pipeline of every model on the
-GPU (text encoder, transformer, VAE), in bf16 with f32 accumulation. Add
-`OPENBLAS=1` to use OpenBLAS for the CPU fallback (used when the GPU runs
-out of memory). The build targets the GPU of the machine it runs on; set
-`GPU_ARCH` (e.g. `GPU_ARCH=sm_121` or `GPU_ARCH=gfx1151`) to build for
-another one, and `CUDA_HOME` / `ROCM_HOME` for non-standard install paths.
+`make cuda` targets the build machine's GPU by default. Override the architecture with `GPU_ARCH` when needed. Use `make cuda OPENBLAS=1` to enable OpenBLAS for CPU-side work. If the toolkit is installed outside the default layout, set `NVCC` and `CUDA_HOME` to point to it.
 
-On discrete GPUs, Iris Lite uses available VRAM to choose whether to keep weights
-resident or stream them. Final VAE decoding can release the transformer and retry
-on the GPU when memory is tight. The next generation reloads the transformer
-if it was released. Use `-v` to see streaming and decode retry messages. See
-[the CUDA comparison](CUDA_UPSTREAM_COMPARISON.md) for the baseline measurements.
+The device backend keeps weights resident when there is room and streams them when memory is tight. Final VAE decoding can release the transformer and retry on the GPU under memory pressure. A subsequent generation reloads the transformer if needed. Run with `-v` to see streaming and decode retry messages.
 
-For an older NVIDIA GPU with limited VRAM, try `make cuda-offload`. This
-experimental Linux and WSL build uses CUDA for large projections from mapped
-BF16 weights in Qwen3 and FLUX.2. It widens the weights on the GPU and computes
-in FP32. It also uses tiled FP32 attention for eligible FLUX.2 transformer blocks
-and tiled FP32 convolution for large VAE decoder layers. Eligible FP32
-single blocks keep intermediate activations on the GPU between projections.
-When the workspace is too small, the build uses separate operations with
-their usual CUDA and CPU fallbacks. The target defaults to
-`GPU_ARCH=sm_61`, which requires a Pascal-compatible CUDA 12.x toolkit.
-Set `IRIS_CUDA_OFFLOAD_MIB` to change the 640 MiB device workspace budget,
-`IRIS_CUDA_ATTENTION=0` to keep all attention on CPU,
-`IRIS_CUDA_SINGLE_BLOCK=0` to use separate operations for single blocks,
-`IRIS_CUDA_JOINT_ATTENTION=0` to keep double-block attention on CPU,
-`IRIS_CUDA_VAE=0` to keep VAE decoding on CPU, or `IRIS_CUDA_OFFLOAD=0`
-to run entirely on CPU. See
-the [laptop benchmarks](LAPTOP_BENCHMARKS.md) for setup and results.
+### CUDA hybrid offload
 
-The hybrid build also offers opt-in **INT8 FLUX.2 single-block projections**.
-Build the sidecar once from the BF16 transformer files, then select it
-when generating an image:
+`make cuda-offload` defaults to `GPU_ARCH=sm_61` for Pascal and needs a Pascal-compatible toolkit such as CUDA 12.4 for that target. It uses CUDA for large projections in the FLUX.2 pipeline, eligible transformer attention, and large VAE decoder convolutions. Eligible FP32 single blocks keep intermediates on the GPU. Operations fall back to separate CUDA or CPU execution when needed.
+
+These runtime controls apply to the hybrid build. The defaults are suitable for a first run.
+
+| Setting | Effect |
+| --- | --- |
+| `IRIS_CUDA_OFFLOAD_MIB` | Sets the GPU workspace budget in MiB. Default is 640. |
+| `IRIS_CUDA_OFFLOAD=0` | Runs on OpenBLAS alone. Useful for comparing CPU and hybrid runs with the same binary. |
+| `IRIS_CUDA_ATTENTION=0` | Keeps transformer attention on CPU. |
+| `IRIS_CUDA_JOINT_ATTENTION=0` | Keeps double-block attention on CPU. |
+| `IRIS_CUDA_SINGLE_BLOCK=0` | Uses separate operations for single blocks. |
+| `IRIS_CUDA_VAE=0` | Keeps VAE decoding on CPU. |
+| `IRIS_CUDA_INT8_WEIGHTS` | Selects an optional INT8 sidecar. See [Quantization](#quantization). |
+
+### Quantization
+
+The hybrid build supports opt-in INT8 weights for FLUX.2 single-block projections. INT8 can improve speed and change image details. Keep the original BF16 checkpoint for the rest of the model and for fallback, and leave the memory-mapped loader enabled.
 
 ```bash
 make iris-quantize
 model=./flux-klein-4b
 sidecar="$model/transformer/iris-single-int8.safetensors"
-./iris-quantize "$sidecar" \
-    "$model"/transformer/diffusion_pytorch_model*.safetensors
-IRIS_CUDA_INT8_WEIGHTS="$sidecar" \
-    ./iris -d "$model" -p "a red apple on a wooden table" -o apple.png
+./iris-quantize "$sidecar" "$model"/transformer/diffusion_pytorch_model*.safetensors
+IRIS_CUDA_INT8_WEIGHTS="$sidecar" ./iris -d "$model" -p "A red apple on a wooden table" -W 256 -H 256 --seed 42 -o output.png
 ```
 
-The INT8 path requires the default memory-mapped loader. The sidecar is
-tied to those local transformer files. Regenerate it if the checkpoint
-is copied or replaced. Keep the BF16 checkpoint for the rest
-of the model and for fallback. INT8 changes some image details. Leave
-`IRIS_CUDA_INT8_WEIGHTS` unset to use the usual BF16/FP32 path.
-
-To include the large image and text MLP projections in the double
-blocks, pass `--double-mlp` to the packer and select the new sidecar:
-
-```bash
-./iris-quantize --double-mlp "$model/transformer/iris-mlp-int8.safetensors" \
-    "$model"/transformer/diffusion_pytorch_model*.safetensors
-```
-
-Set `IRIS_CUDA_INT8_WEIGHTS` to that file. On FLUX.2 Klein 4B, the expanded
-sidecar takes about 3.11 GiB, compared with 2.29 GiB for single blocks.
+Pass `--double-mlp` to the packer and choose a new output file to also quantize the large image and text MLP projections in the double blocks. On FLUX.2 Klein 4B, the expanded sidecar takes about 3.11 GiB of disk space, versus 2.29 GiB for single blocks. The sidecar is tied to the local source files. Regenerate it if the checkpoint is copied or replaced.
 
 For `make blas` on Linux, install OpenBLAS first:
 ```bash
@@ -460,9 +393,12 @@ pip install huggingface_hub && python download_model.py zimage-turbo
 
 ## How Fast Is It?
 
-See the [Iris Lite benchmarks](CUDA_UPSTREAM_COMPARISON.md#integration-on-2026-11-29)
-for measured 8 GiB and 16 GiB configurations. The timings below are from
-upstream Iris and community reports.
+- **Hybrid offload on a 2 GiB laptop GPU.** Four-step 512×512 FLUX.2 Klein 4B runs with GPU-resident single-block intermediates took about 120–126 seconds wall time across two measured prompts. [Laptop benchmarks](BENCHMARKS.md#mx330-laptop-benchmarks)
+- **Device CUDA on an 8 GiB GPU.** A four-step 1024×1024 FLUX.2 Klein 4B run completed in 10.7 seconds reported total time with 6.48 GiB peak sampled VRAM. The same integration study also measured Z-Image Turbo BF16 and a 16 GiB configuration. [CUDA integration benchmarks](BENCHMARKS.md#integration-on-2026-11-29)
+
+These measurements use different systems and workloads. See the benchmark logs for the full setup and CPU comparisons, and the [low-memory roadmap](LOW_MEMORY_ROADMAP.md) for current priorities.
+
+### Historical upstream Apple Silicon benchmarks
 
 Benchmarks on **Apple M3 Max** (128GB RAM), Flux distilled model (4 steps).
 

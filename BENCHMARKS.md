@@ -1,6 +1,49 @@
-# Jarvis laptop baseline
+# Iris Lite benchmarks
 
-Measured 2026-11-29. Jarvis runs Windows 11 with an Intel Core i7-1065G7
+- [Device CUDA integration on 8 GiB and 16 GiB GPUs](#integration-on-2026-11-29)
+- [Hybrid CUDA and CPU benchmarks on an MX330 laptop](#mx330-laptop-benchmarks)
+- [Historical upstream CUDA comparison](#historical-upstream-cuda-comparison)
+
+## Integration on 2026-11-29
+
+Iris Lite uses the upstream FLUX.3 and device backends. Qwen3,
+FLUX.2, FLUX.3 and Z-Image check free device memory before loading large weight
+sets. When residency would leave less than 2 GiB free, they stream layers or
+blocks and keep the activations on the device. Metal retains its residency
+policy. The reserve is a heuristic and the required workspace grows with
+resolution and reference count.
+
+Z-Image uploads large BF16 matrices directly from the mapped checkpoint.
+Its CPU fallback expands one block at a time if device inference has to fall
+back. Final image decoding can release the transformer and retry on the GPU
+after an allocation failure. If the transformer was released, the next image
+reloads it. Convolution and attention scratch can use smaller tiles when an
+allocation fails.
+
+See the [low-memory roadmap](LOW_MEMORY_ROADMAP.md) for planned experiments.
+
+Validation on the integration build used the same prompt, seed, checkpoints and
+step counts as the earlier comparison. These are individual fresh-process runs
+with variable filesystem caching. VRAM is sampled per process.
+
+| 1024×1024 workload | GPU | Denoising | Total reported | Peak VRAM |
+|---|---|---:|---:|---:|
+| FLUX.2 Klein 4B | RTX 5060 Ti 16 GiB | 3.14 s | 6.1 s | 13.35 GiB |
+| Z-Image Turbo BF16 | RTX 5060 Ti 16 GiB | 11.04 s | 49.1 s | 12.38 GiB |
+| FLUX.2 Klein 4B | Ampere, 8 GiB | 7.47 s | 10.7 s | 6.48 GiB |
+| Z-Image Turbo BF16 | Ampere, 8 GiB | 44.23 s | 59.8 s | 6.28 GiB |
+
+All four completed on the GPU. The 5060 Ti ran the Z-Image transformer
+resident and retried GPU VAE decoding after releasing it. The 8 GiB GPU streamed
+Qwen3 and transformer weights on both models. Both CUDA builds and the CPU OpenBLAS build passed all
+three FLUX.2 regression tests. A small synthetic FLUX.3 transformer with
+reference conditioning produced identical GPU output with resident and
+streamed weights. Full checkpoint FLUX.3 inference and ROCm and Metal runtime
+testing remain open.
+
+## MX330 laptop benchmarks
+
+Measured 2026-11-29. The laptop runs Windows 11 with an Intel Core i7-1065G7
 (4 cores, 8 threads), 24 GiB of RAM, Intel Iris Plus graphics, and a 2 GiB
 GeForce MX330 (Pascal, compute capability 6.1, PCIe 3.0 ×4 maximum reported).
 The native NVIDIA driver was 582.66 and the CUDA toolkit was 12.4. Ubuntu WSL2
@@ -8,7 +51,7 @@ exposed about 11 GiB of RAM and OpenBLAS 0.3.26. Windows Vulkan enumerated the
 Intel Iris Plus as a Vulkan 1.2 device. The integrated GPU timing below used
 DirectML on D3D12 and explicitly selected the Intel unified-memory adapter.
 
-## FP32 matrix operations
+### FP32 matrix operations
 
 The three shapes are representative of a 256×256 FLUX.2 Klein 4B generation.
 For each shape, the benchmark runs one warmup and reports the median of nine
@@ -41,7 +84,7 @@ checkpoint I/O, thermal behavior over a whole image, and interactions between
 layers can change the end-to-end outcome. Windows GPU runs and WSL CPU runs were
 measured separately. Each timing is from one warmup-and-repeat series.
 
-## Reproduce
+### Reproduce
 
 Use [debug/bench_laptop_gemm.cpp](debug/bench_laptop_gemm.cpp). All times are
 printed as CSV. Build the CPU probe in Ubuntu WSL with OpenBLAS development
@@ -63,28 +106,27 @@ cl /nologo /O2 /std:c++17 /EHsc /DIRIS_BENCH_DIRECTML debug\bench_laptop_gemm.cp
 iris-gemm-intel.exe 9
 ```
 
-Jarvis had Visual Studio 2026, newer than the CUDA 12.4 host compiler support
+The laptop had Visual Studio 2026, newer than the CUDA 12.4 host compiler support
 range. The NVCC command above needed
 `-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`
 for the probe. Use a host compiler supported by your CUDA toolkit for a
 regular build.
 
-## Full-image setup
+### Full-image setup
 
-Jarvis uses the workstation's FLUX.2 Klein 4B checkpoint, copied by USB HDD
-and placed at `~/models/flux-klein-4b` on WSL's ext4 filesystem. Build
+The tests used the FLUX.2 Klein 4B checkpoint on WSL's ext4 filesystem. Build
 `cuda-offload` as described below, then run:
 
 ```sh
 IRIS_CUDA_OFFLOAD=1 ./iris -d "$HOME/models/flux-klein-4b" \
     -p "A red apple on a wooden table" --seed 123 --steps 4 \
-    --blas-threads 8 -W 256 -H 256 -o jarvis-flux2.png -v
+    --blas-threads 8 -W 256 -H 256 -o mx330-flux2.png -v
 ```
 
 Set `IRIS_CUDA_OFFLOAD=0` and use a different output filename for the
-CPU-only comparison. See the [full-image results](#full-image-results-on-jarvis).
+CPU-only comparison. See the [full-image results](#mx330-full-image-results).
 
-## Native Windows versus WSL on the MX330
+### Native Windows versus WSL on the MX330
 
 The same `sm_61` cubin, assembled with the Windows CUDA 12.4 toolkit, ran and
 returned the expected value through the CUDA driver API on both Windows and
@@ -122,7 +164,7 @@ linking, and image regression tests. The syntax check covered generic C
 compilation, so it provides no native link or CUDA compatibility result for
 the full application.
 
-## First WSL offload implementation
+### First WSL offload implementation
 
 `make cuda-offload` builds the OpenBLAS pipeline with a selective FP32 CUDA
 path for mapped BF16 projections in Qwen3 and FLUX.2. It keeps attention,
@@ -132,7 +174,7 @@ and about 2.15 billion multiply-accumulate operations are eligible if the
 workspace fits. This cutoff is provisional. The default workspace limit is
 640 MiB. CUDA runtime and cuBLAS allocations use additional device memory.
 
-Jarvis's Ubuntu WSL build used CUDA 12.4 and cuBLAS from NVIDIA's WSL packages,
+The laptop's Ubuntu WSL build used CUDA 12.4 and cuBLAS from NVIDIA's WSL packages,
 extracted under the user's home directory. The Windows driver supplied the
 WSL driver interface. In the build below, adjust `cuda_root` to the CUDA 12
 toolkit location. Keep the runtime libraries and the WSL driver interface on
@@ -174,10 +216,10 @@ took the OpenBLAS fallback and no projection workspace was allocated.
 On the workstation, the hybrid build passed the three FLUX.2 image
 regressions and the Z-Image smoke test. A separate 256×256 FLUX.2 CLI run on
 the RTX 5060 Ti reported 579 CUDA projections and 446 MiB of peak explicit
-device workspace. That run verifies end-to-end dispatch; the Jarvis
+device workspace. That run verifies end-to-end dispatch; the laptop
 measurements above cover standalone projections.
 
-## Full-image results on Jarvis
+### MX330 full-image results
 
 Measured 2026-11-29 with commit `ba4a548` under Ubuntu WSL2. Each run used
 FLUX.2 Klein 4B distilled, 256×256, four steps, seed 123, the prompt
@@ -199,15 +241,14 @@ encoding, which is sensitive to model loading and the OS cache.
 
 The two GPU images matched pixel for pixel. CPU and GPU differed by at most one
 RGB channel level on the 0–255 scale, with a mean absolute channel difference
-of 0.0030. All outputs and raw logs are in
-`~/iris-lite-laptop/flux2-256.sSrJXi` on Jarvis.
+of 0.0030.
 
 The repeat spent 65.18 s in single transformer blocks, including 38.66 s
 in the two large projections and 20.47 s in CPU attention.
 
-## MX330 denoising profile at 256 and 384 pixels
+### MX330 denoising profile at 256 and 384 pixels
 
-Measured 2026-11-30 on Jarvis under Ubuntu WSL2 with the same checkpoint,
+Measured 2026-11-30 on the laptop under Ubuntu WSL2 with the same checkpoint,
 prompt, seed, mmap settings and four steps as the full-image baseline.
 The WSL checkout was at `7d979ff`, which has the same inference code as
 the previous build at `ba4a548`. Each row is one fresh process, listed
@@ -239,7 +280,7 @@ Four BLAS threads reduced denoising by 16% at 256×256 and 20% at
 384×384 in this run. The largest measured change in the single blocks
 was CPU attention. Full wall time also includes model-loading variability.
 
-### CUDA projection timings
+#### CUDA projection timings
 
 A separate scratch build timed the two FLUX.2 Klein 4B single-block
 projection shapes with four BLAS threads. Each projection ran 80 times
@@ -266,10 +307,9 @@ need faster matrix multiplication. CPU attention still took 20.5 s in
 single blocks at 384×384 with four threads.
 
 The instrumented PNGs matched their uninstrumented counterparts byte
-for byte. Logs, GPU memory samples, PNGs and the instrumentation scripts
-are on Jarvis in `~/iris-lite-laptop/flux2-profile.4Bx8mG`.
+for byte.
 
-### Double-buffered weight upload on the MX330
+#### Double-buffered weight upload on the MX330
 
 Both builds used the same sources at `e09f97b`, CUDA 12.4, and the
 384×384, four-thread, four-step workload above. The prototype allocated a
@@ -295,10 +335,9 @@ device workspace. GPU memory was sampled at roughly 500 ms intervals.
 
 Keep the single-buffer path. The extra pinned buffer and scheduling
 complexity yielded a small projection gain and no demonstrated full-image
-gain on this workload. The prototype patch, scripts, logs, and PNGs are
-on Jarvis in `~/iris-lite-laptop/flux2-staging.j6DJTe`.
+gain on this workload.
 
-### Tiled FP32 attention on the MX330
+#### Tiled FP32 attention on the MX330
 
 The hybrid build can run FLUX.2 single-block attention on GPU using
 batched FP32 matrix multiplies and a softmax over the full key sequence.
@@ -334,10 +373,7 @@ All three FLUX.2 regressions passed. A direct attention comparison at
 against OpenBLAS. The CPU fallback worked with a 32 MiB workspace cap
 and with attention offload disabled.
 
-Raw logs, memory samples, images, and scripts are on Jarvis in
-`~/iris-lite-laptop/flux2-attention.BzHeTL`.
-
-### Tiled FP32 VAE decode on the MX330
+#### Tiled FP32 VAE decode on the MX330
 
 Used FLUX.2 Klein 4B at 512×512, seed 123, four steps, the same apple
 prompt, and four OpenBLAS threads. The CPU profile spent 24.7 of 29.0 s
@@ -376,10 +412,8 @@ baseline. Each full-generation result came from a single fresh process.
 All three FLUX.2 regressions passed, including image-to-image. With a
 32 MiB workspace cap, 10 convolutions ran on GPU and two RGB channel
 values differed from the CPU baseline by one level.
-Raw logs, the saved latent, and PNGs are in
-`~/iris-lite-laptop/flux2-vae.tBnmhK`.
 
-### Tiled FP32 joint attention on the MX330
+#### Tiled FP32 joint attention on the MX330
 
 The hybrid path uses the same FP32 attention kernel for double-stream
 blocks. The text and image queries occupy consecutive ranges in the
@@ -412,10 +446,9 @@ of 786,432 RGB channel values differed by one level out of 255. A
 direct comparison with OpenBLAS at 1,536 tokens and 24 heads gave a
 maximum absolute error of `1.5e-7`. A 32 MiB cap forced CPU fallback,
 as did disabling joint or all CUDA attention. All three FLUX.2
-regressions passed. Logs, images, and test scripts are in
-`~/iris-lite-laptop/flux2-joint.RL0PFA`.
+regressions passed.
 
-### BF16 projection weight caching on the MX330
+#### BF16 projection weight caching on the MX330
 
 The prototype retained mapped BF16 weights for the two large FLUX.2
 single-block projections. It admitted matrices in forward order until
@@ -452,10 +485,8 @@ ran on every call.
 The prototype passed all three FLUX.2 regressions and the cache owner
 and workspace fallback checks. Keep the existing per-projection
 uploads for this workload.
-Logs, images, and the prototype patch are in
-`~/iris-lite-laptop/flux2-cache.r4WIVa`.
 
-### INT8 single-block projections on the MX330
+#### INT8 single-block projections on the MX330
 
 The standalone benchmark used the first single block's real weights and
 1,536 rows of activations captured during a 512×512 apple generation.
@@ -495,18 +526,13 @@ composition. Fine textures and reflections differ, with both city
 images rendering the requested OPEN sign. All three FLUX.2
 regressions passed, including image-to-image.
 
-The runnable scratch build, sidecar, raw logs, source patch, and
-`comparison.png` are in `~/iris-lite-laptop/flux2-int8.5zef4T`. From that
-directory, `run-int8.sh` accepts the normal Iris arguments and selects
-the sidecar built for Jarvis's FLUX.2 Klein 4B checkpoint.
-
 The repo's `iris-quantize` tool packed the same 40 matrices in 24 s on
-Jarvis. Its sidecar carries the identity of the source files. The repo
+the laptop. Its sidecar carries the identity of the source files. The repo
 build used all 160 INT8 projections and reproduced the pilot's apple
 PNG byte for byte. It passed all three FLUX.2 regressions and selected
 the FP32 path when given the older pilot sidecar without source identity.
 
-### INT8 double-block MLP projections on the MX330
+#### INT8 double-block MLP projections on the MX330
 
 `iris-quantize --double-mlp` packs the image and text feed-forward
 weights in the double blocks alongside the single-block matrices.
@@ -514,7 +540,7 @@ The loader uses the relevant rows of the fused gate and up tensors
 and their FP32 scales. The attention projections use the same path
 in both modes.
 
-The expanded sidecar packed 60 matrices in 28 s on Jarvis and used
+The expanded sidecar packed 60 matrices in 28 s on the laptop and used
 3.11 GiB of disk space. The single-block sidecar uses 2.29 GiB.
 The 512×512 comparison used four steps and four OpenBLAS threads with
 one run per mode per prompt. Order was single, expanded for apple
@@ -533,10 +559,9 @@ expanded sidecar, compared with 8.83–9.02 GiB with single-block INT8.
 Composition was similar in both pairs, with changes in texture and the
 portrait subject's hand and grip. All three FLUX.2 regressions passed.
 With the earlier single-block sidecar, the new build reproduced the
-previous INT8 portrait byte for byte. Logs and `comparison.png` are in
-`~/iris-lite-laptop/flux2-int8-double.bfJG1U`.
+previous INT8 portrait byte for byte.
 
-### Chained FP32 double-block MLPs on the MX330
+#### Chained FP32 double-block MLPs on the MX330
 
 The prototype uploads each normalized input once, projects into the
 combined gate and up activations, computes SwiGLU on the GPU, then
@@ -563,10 +588,9 @@ runs peaked at 550.3 MiB of explicit device workspace.
 The PNGs differed by one level out of 255 in 194 RGB channel values
 for apple and 1,153 for the portrait, out of 786,432 values per image.
 All three FLUX.2 regressions passed. Keep the separate-projection path
-on the MX330. The prototype patch, logs, and images are in
-`~/iris-lite-laptop/flux2-fp32-mlp.jfT18m`.
+on the MX330.
 
-### FP32 single-block activations on the MX330
+#### FP32 single-block activations on the MX330
 
 The hybrid prototype keeps the fused projection output on the GPU through
 Q/K normalization, rotary embeddings, tiled attention, SwiGLU, and the
@@ -635,5 +659,139 @@ and reproduced the prototype PNG byte for byte. It also reproduced
 the baseline at 580 MiB and passed all three FLUX.2 regressions.
 The INT8 sidecar and both CUDA attention controls passed smoke tests.
 
-The WSL scratch build, patch, captured tensors, images, and logs are in
-`~/iris-lite-laptop/flux2-single-block.bskmnx`.
+## Historical upstream CUDA comparison
+
+Recorded 2026-10-31. Compared this fork at `c08d239` against
+[antirez/iris.c at `ff97831`](https://github.com/antirez/iris.c/commit/ff97831)
+(upstream commit dated 2026-10-23). These are historical measurements, not a
+claim about later upstream versions.
+
+### What the October comparison showed
+
+Use upstream as the long-term integration base, preserving this fork's direct
+BF16 loading, bounded weight streaming, and VAE memory handling. Upstream is
+faster when the pipeline fits, but the fork remains useful even on the 16 GB
+RTX 5060 Ti: upstream selected CPU VAE decoding for Z-Image at 1024 square.
+No backend integration was implemented during this comparison.
+
+### Method
+
+Unmodified source snapshots exported with git archive to /tmp, leaving the repository and its existing binary unchanged. CUDA toolkit /opt/cuda, GCC, -O3, native GPU targets sm_86 (8 GiB Ampere) and sm_120 (5060 Ti). Both builds enable OpenBLAS. Fork retains its normal --use_fast_math CUDA flag; upstream retains its normal flags. Each implementation runs sequentially, each image in a fresh process, one preliminary run and one repeat. Same local model weights, prompt "A red apple on a wooden table", seed 123, 4 FLUX.2 steps or 8 Z-Image steps, at 512 and 1024 square. Default mmap behavior. No model downloads.
+
+GPU 0 was an Ampere GPU with 8192 MiB that also drove the desktop. About 794 MiB was occupied initially.
+Primary test GPU: RTX 5060 Ti, 16311 MiB, essentially idle initially. Observed PCIe link under load: Gen 4 x8.
+
+Elapsed wall time includes process startup through output saving. Memory is sampled process VRAM via nvidia-smi approximately every 0.15-0.25 seconds, so short-lived peaks can be missed. Logs also record internal stage times. Repeat means fresh-process repeat, not persistent interactive inference; filesystem caching is not guaranteed, particularly for Z-Image. Runs selecting CPU fallback are terminated at the diagnostic; this does not imply upstream cannot complete on CPU, and their partial elapsed time is not a performance result.
+
+The local Z-Image BF16 variant uses diffusion_pytorch_model.safetensors.index.bf16.json. Upstream expects the standard index filename. A temporary directory links to the same weights and exposes the index under that name; no weights or source code are changed. GPU-specific launch wrappers select the native binary and the temporary layout where needed.
+
+### Source findings
+
+- Fork: block-by-block mmap weight streaming; FLUX cache budget one fifth of VRAM capped at 1.5 GiB; Z-Image invalidates block weights after use. Useful when a transformer exceeds VRAM, but repeatedly transfers weights over PCIe and does not automatically use all available VRAM for residency.
+- Upstream: explicit iris_dev.h abstraction with CUDA/HIP and Metal implementations. Models own their device weight buffers, avoiding the fork's host-pointer-keyed weight-cache lifetime constraints and reuse of iris_metal names for CUDA operations.
+- Upstream FLUX.2, FLUX.3, and Z-Image transformer device loaders attempt to upload all transformer weights. Allocation failure selects CPU inference. Qwen3 can also select CPU after device allocation failure.
+- Upstream has a CUDA tensor-core FlashAttention-2 style forward kernel for head dimension 128, equal query/KV head counts and noncausal attention; other cases use cuBLAS tiled attention. The fork normally uses cuBLAS attention, bounding scores/probabilities to 384 MiB, with separate custom fallback kernels. Both remain quadratic in attention compute; FlashAttention reduces score-matrix traffic and workspace, not the mathematical complexity of attention.
+- Upstream fuses per-head normalization with RoPE and uses pinned host staging buffers for uploads. The staging buffers overlap CPU packing and DMA; this is distinct from asynchronously prefetching next-block weights while computing the current block, which neither implementation provides as a general low-VRAM inference strategy.
+- Fork uses cudaMallocAsync/cudaFreeAsync where available, with a fallback. Upstream uses ordinary device allocations and synchronizes on free, but keeps reusable model workspaces and weights, limiting allocations during steady-state inference.
+- Fork VAE uses TF32 convolution, bounded 128 MiB im2col tiles, fused upsample-convolution, and pressure-triggered residual spilling. Upstream uses channels-last f32 activations and BF16 convolution matrices with f32 accumulation, bounded 256 MiB im2col scratch, and explicit upsampling. These numerical and layout differences require image validation; timing alone does not establish image quality.
+- Upstream includes FLUX.3, ROCm, new tokenizer corrections and other model fixes absent from this fork. FLUX.3 is not a common-model performance comparison because the fork does not implement it.
+
+### Interpretation limits
+
+This is a small practical comparison on two specific cards, with one repeat per case, not a statistical benchmark suite. Different commits include tokenizer/model changes, and different kernels use different numerical precision. Images need not match pixel-for-pixel. A single prompt cannot rank image quality. Denoising includes weight transfers in the fork, so a speedup for upstream cannot be attributed solely to FlashAttention without profiling or controlled kernel swaps.
+
+### RTX 5060 Ti results (native sm_120)
+
+Process wall time includes startup, model loading, encoding, denoising, decode, saving and process teardown; denoising comes from the program timer. Process VRAM is sampled peak, not whole-board usage. Second-run values are shown where completed.
+
+| Model | Size | Implementation | Wall time (s) | Denoising (s) | Peak process VRAM (GiB) | Outcome |
+|---|---:|---|---:|---:|---:|---|
+| flux2 | 512 | fork | 5.402 | 3.582 | 2.63 | completed |
+| flux2 | 512 | upstream | 4.033 | 0.923 | 9.08 | completed |
+| flux2 | 1024 | fork | 10.543 | 7.956 | 3.50 | completed |
+| flux2 | 1024 | upstream | 6.620 | 3.171 | 13.35 | completed |
+| zimage | 512 | fork | 30.847 | 15.406 | 1.38 | completed |
+| zimage | 512 | upstream | 49.939 | 2.485 | 13.41 | completed |
+| zimage | 1024 | fork | 34.487 | 31.818 | 3.10 | completed |
+| zimage | 1024 | upstream | — | 11.136 | 12.27 | CPU fallback: Decoding image...VAE: GPU decode failed, using the CPU |
+
+### Output comparison
+
+- flux2 512: mean absolute RGB difference 5.479 on the 0–255 scale. This measures similarity, not perceptual quality.
+- flux2 1024: mean absolute RGB difference 2.241 on the 0–255 scale. This measures similarity, not perceptual quality.
+- zimage 512: mean absolute RGB difference 0.829 on the 0–255 scale. This measures similarity, not perceptual quality.
+
+### Source references
+
+Inspect these at the measured commits before porting changes:
+
+| Responsibility | Fork | Upstream |
+|---|---|---|
+| Backend API and ownership | `iris_cuda.h`, `iris_cuda.cu` (Metal-compatible names and pointer cache) | [`iris_dev.h`](https://github.com/antirez/iris.c/blob/ff97831/iris_dev.h), [`iris_cuda.cu`](https://github.com/antirez/iris.c/blob/ff97831/iris_cuda.cu) |
+| FLUX weight residency | `iris_cuda_release_streaming_weight`, `iris_cuda_clear_streaming_weights` | `dev_load_flux` in [`iris_transformer_flux.c`](https://github.com/antirez/iris.c/blob/ff97831/iris_transformer_flux.c) |
+| Z-Image BF16 loading and streaming | `iris_transformer_zimage.c` | `zi_transformer_load_safetensors`, `zi_dev_load` in [`iris_transformer_zimage.c`](https://github.com/antirez/iris.c/blob/ff97831/iris_transformer_zimage.c) |
+| Text encoder GPU memory | `qwen3_forward_gpu` in `iris_qwen3.c` | `qwen3_dev_prepare`, `qwen3_forward_dev` in [`iris_qwen3.c`](https://github.com/antirez/iris.c/blob/ff97831/iris_qwen3.c) |
+| VAE peak memory and convolution | `iris_vae.c`, `iris_cuda.cu`, `iris_cuda_kernels.cu` | `vae_decode_dev`, `vdev_resblock` in [`iris_vae.c`](https://github.com/antirez/iris.c/blob/ff97831/iris_vae.c) |
+
+### Reproduction details
+
+Native 5060 Ti build commands, each run in its own source snapshot:
+
+```sh
+# Fork c08d239
+make cuda NVCC=/opt/cuda/bin/nvcc CUDA_PATH=/opt/cuda CUDA_ARCH=sm_120
+
+# Upstream ff97831
+make cuda NVCC=/opt/cuda/bin/nvcc CUDA_HOME=/opt/cuda GPU_ARCH=sm_120 OPENBLAS=1
+```
+
+Example local model directories:
+
+- `./models/flux-klein-4b`
+- `./models/zimage-turbo-bf16`
+
+The upstream Z-Image directory was a temporary symlink view exposing the BF16
+index under `transformer/diffusion_pytorch_model.safetensors.index.json`.
+The index contents and referenced shard files were identical. Do not rename
+or modify the original weights to repeat this test.
+
+For each build, run twice sequentially, selecting the 5060 Ti explicitly:
+
+```sh
+# List the available GPUs and select the index for the card under test.
+nvidia-smi --query-gpu=index,name --format=csv
+read -r -p 'GPU index: ' GPU_INDEX
+CUDA_VISIBLE_DEVICES="$GPU_INDEX" OPENBLAS_NUM_THREADS=8 ./iris \
+  -d ./models/flux-klein-4b \
+  -p "A red apple on a wooden table" --seed 123 --steps 4 \
+  -W 512 -H 512 -o /tmp/iris-comparison.png -v
+```
+
+Repeat at 1024 square. For Z-Image, select the BF16 model directory (the
+standard-layout view for upstream) and use `--steps 8`. The binaries reported
+OpenBLAS configured for 16 threads despite the environment setting above.
+Measure process wall time separately from the program's stage timers. Sample
+`nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits`
+and filter by the inference PID for process VRAM.
+
+### Validation
+
+Both native sm_120 builds passed their existing `make test` FLUX suites on the RTX 5060 Ti: 3 passed, 0 failed each (64x64 txt2img, 512x512 txt2img, 256x256 img2img). Optional Z-Image and FLUX.3 suites were not auto-detected in the temporary build directories. Z-Image was exercised by the separate benchmark runs above. No FLUX.3 inference was tested. The comparison used isolated snapshots and did not modify the implementation in this repository.
+
+### Assessment
+
+Upstream is the stronger foundation for model coverage and GPU execution when weights and workspaces fit: FLUX.3, ROCm, explicit device APIs, resident weights, fused normalization/RoPE and FlashAttention. The fork remains valuable for direct BF16 loading, bounded weight streaming and VAE memory management. On the 16 GB 5060 Ti, upstream won FLUX.2 wall time and common-model denoising, but lost Z-Image one-shot wall time at 512 due to loading and selected CPU VAE decoding at 1024. The 1024 upstream fallback run was stopped immediately, so no complete end-to-end latency is reported for it.
+
+A practical consolidation would use upstream as the base and port the fork's low-memory loading, streaming and VAE improvements. A resident path when the complete pipeline fits, with a budgeted offload path otherwise, would combine the advantages. Persistent-process latency was not measured here; the expectation that it amortizes upstream's loading cost is an inference from retained model state.
+
+### Earlier fork measurements
+
+Before integration, Z-Image Turbo BF16 at 1024×1024 and eight Euler steps
+used 3.45 GiB of peak board memory and took 37.05 seconds to denoise on an
+8 GiB Ampere GPU. The table below reports sampled process VRAM, a different
+memory metric.
+
+A separate ComfyUI comparison measured 26.20 seconds for the first complete
+workflow and 12.29 seconds for a repeat in the same process with the same prompt.
+That repeat reused model objects and the prompt embedding, which differs from
+the fresh-process timings below.
