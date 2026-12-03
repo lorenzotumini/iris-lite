@@ -659,6 +659,73 @@ and reproduced the prototype PNG byte for byte. It also reproduced
 the baseline at 580 MiB and passed all three FLUX.2 regressions.
 The INT8 sidecar and both CUDA attention controls passed smoke tests.
 
+#### Qwen3 padding and exact embedding reuse on the MX330
+
+The hybrid baseline used FLUX.2 Klein 4B, 512×512, four steps,
+and four OpenBLAS threads at revision `5fe9e3d`. The two encoder
+inputs were the apple prompt and a detailed violin-workshop prompt.
+Including the chat template, they contained 19 and 211 tokens. Both
+ran through 27 Qwen3 layers and produced 512 × 7,680 FP32 embeddings.
+
+The encoder profile used fresh processes sharing the OS page cache.
+Projection time includes CPU and GPU matrix multiplies, weight
+conversion or upload, and activation transfers. Attention time covers
+the CPU score multiplication, masking, softmax, and value multiplication.
+Layer lookup time excludes faults or reads that occur later during a
+projection. The first run of the session spent 720 ms in layer lookup
+and 13.81 s in projections. Later runs were faster and still varied.
+
+| Prompt | Baseline attention, median | Omit padded attention keys, median |
+|---|---:|---:|
+| Apple, 19 tokens | 2.15 s | 0.16 s |
+| Violin workshop, 211 tokens | 1.68 s | 0.94 s |
+
+The prototype still computes every query row, including the padding
+rows consumed by the FLUX.2 denoiser. The embeddings matched byte for
+byte in all three pairs per prompt. Matrix projections remained the
+largest part of the encoder. On the fresh apple image run they took
+10.00 s of the 12.81 s encoder forward pass, while the attention core
+took 1.85 s.
+
+A second prototype also skips the key and value projections, key
+normalization, and key rotary embedding for masked trailing rows.
+Three pairs per prompt alternated execution order. All six pairs
+produced byte-identical embeddings.
+
+| Prompt | Baseline forward, median | Trimmed forward, median | Median paired saving |
+|---|---:|---:|---:|
+| Apple, 19 tokens | 14.30 s | 10.66 s | 2.82 s |
+| Violin workshop, 211 tokens | 13.77 s | 12.22 s | 2.03 s |
+
+Paired savings ranged from 2.18 to 4.91 s for apple and from 1.51 to
+2.84 s for the workshop. The medians use the difference within each
+pair. The first apple baseline had higher weight lookup time than
+the other five baselines.
+All three FLUX.2 regressions passed with the second prototype, including
+image-to-image.
+
+The fresh FP32 apple run saved its complete embedding tensor as a
+15 MiB raw float file. A second fresh process used that file via
+`-e` with the same seed and schedule. It produced a byte-identical
+PNG. Qwen3 load and encoding took 1.1 s and 12.8 s respectively in
+the fresh run. The file loaded in under 0.1 s. Total wall time was
+126.94 s with encoding and 104.94 s with reuse. Denoising varied by
+8.98 s between the two runs, so the text stage is the direct measure
+of the savings from reuse.
+
+| Apple, seed 123 | Wall | Denoising | Decode | Peak RSS | Sampled GPU peak |
+|---|---:|---:|---:|---:|---:|
+| FP32, fresh prompt | 126.94 s | 99.80 s | 11.1 s | 10.60 GiB | 655 MiB |
+| FP32, embedding file | 104.94 s | 90.82 s | 12.2 s | 10.83 GiB | 655 MiB |
+| Expanded INT8, fresh prompt | 105.07 s | 72.08 s | 12.0 s | 7.68 GiB | 599 MiB |
+
+The expanded INT8 run is a same-build baseline. It used the existing
+sidecar for 280 transformer projections and changed the generated
+pixels. Neither padding prototype was used for these three image runs.
+
+The scratch builds, scripts, raw timings, embeddings, and images are in
+`~/iris-lite-laptop/flux2-qwen3.eTWVhC`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against

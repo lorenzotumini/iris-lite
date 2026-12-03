@@ -52,7 +52,11 @@ These techniques aim to preserve the computation. Changes in floating-point oper
 | **Generate smaller and upscale** | Generate at 384×384 and upscale to 512×512. This reduces both transformer and decoder work. Compare fine text, textures and edges with native 512×512 output. [Resolution benchmarks](BENCHMARKS.md#mx330-denoising-profile-at-256-and-384-pixels) |
 | **Try TAEF2 for previews** | Decode an existing latent with the community tiny autoencoder and compare with the standard VAE. This is most useful for previews or CPU-only runs. The decoder changes the final pixels and leaves denoising time alone. [TAEF2 model card](https://huggingface.co/madebyollin/taef2) |
 
-**First experiments.** Profile Qwen3 with short and long prompts, run the external GGUF comparison, and compare two and three steps with the current four-step FP32 and expanded INT8 paths. Record stage times, peak RAM and VRAM, and image differences. Measure fresh and repeated prompts separately when testing reuse.
+The [first Qwen3 experiments](BENCHMARKS.md#qwen3-padding-and-exact-embedding-reuse-on-the-mx330) measured 2.0–2.8 s median paired encoder savings from skipping masked keys and values, with identical embeddings on both prompts. Reusing the 15 MiB FP32 embedding file skipped about 14 s of Qwen3 loading and encoding in the apple run and reproduced the PNG byte for byte. The padding changes live in scratch prototypes.
+
+**Remaining experiments with the same model and schedule.** Break down Qwen3 projection time into compute and transfers, then measure the case for keeping intermediates on the GPU. Benchmark a chained VAE residual block and projection prefetch with the same four-step baseline.
+
+**Faster-mode experiments.** Run the external GGUF comparison and compare two and three steps with the four-step FP32 and expanded INT8 paths. Record stage times, peak RAM and VRAM, and image differences.
 
 ## Validation
 
