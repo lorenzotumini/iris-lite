@@ -36,7 +36,6 @@ These techniques aim to preserve the computation. Changes in floating-point oper
 | Technique | Likely benefit and what to test |
 |---|---|
 | **Chain VAE operations** | Keep the intermediate feature maps of one expensive residual block in VRAM through normalization, activation, both convolutions and the residual add. Large convolutions already run on the GPU. Measure both isolated decoder time and end-to-end impact. [VAE benchmark](BENCHMARKS.md#tiled-fp32-vae-decode-on-the-mx330) |
-| **Prefetch the next projection's weights** | Try overlapping the upload of the next matrix with the current matrix multiply. Measure actual overlap and additional VRAM. Double-buffering chunks within one projection and retaining BF16 weights across steps both failed to improve full generation on the MX330 laptop. Double-block FP32 MLP chaining saved only 1–2 s, so give further small offloads low priority unless a new profile shows a hotspot. [MX330 benchmark notes](BENCHMARKS.md#mx330-laptop-benchmarks) |
 
 ### Faster modes that can change the image
 
@@ -53,7 +52,9 @@ The [first Qwen3 experiments](BENCHMARKS.md#qwen3-padding-and-exact-embedding-re
 
 The [Qwen3 projection profile](BENCHMARKS.md#qwen3-projection-profile-on-the-mx330) measured 3.66 s of GPU GEMMs and 1.71 s of weight uploads per encode. Chaining the MLP would remove about 0.64 s of activation transfers, so keep separate projections on the MX330.
 
-**Remaining experiments with the same model and schedule.** Benchmark a chained VAE residual block and test whether the next projection's weight upload can overlap the current matrix multiply. Use the same four-step baseline.
+[Prefetching the next single-block projection](BENCHMARKS.md#prefetching-the-next-single-block-projection-on-the-mx330) overlapped a 72 MiB weight copy with the input GEMM but saved only 1.57 s in one paired 512×512 run. Keep the existing chunked upload for this path.
+
+**Remaining experiment with the same model and schedule.** Benchmark a chained VAE residual block with the same four-step baseline.
 
 **Faster-mode experiments.** Run the external GGUF comparison and compare two and three steps with the four-step FP32 and expanded INT8 paths. Record stage times, peak RAM and VRAM, and image differences.
 

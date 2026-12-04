@@ -774,6 +774,55 @@ double-buffered trial overlapped chunks within one matrix.
 The scratch build, instrumentation, logs, embeddings, and summary
 script are in `~/iris-lite-laptop/flux2-qwen3-projections.GN3l3w`.
 
+#### Prefetching the next single-block projection on the MX330
+
+The scratch build kept the existing FP32 single-block computation and
+streamed the original BF16 weight matrices. The prefetch variant used a
+second CUDA stream to copy the entire 72 MiB output-projection matrix
+while the fused input GEMM was in flight. It widened the prefetched
+matrix in the existing FP32 workspace after attention. The benchmark
+also tested a single full-size copy on the compute stream to measure
+the effect of using a larger transfer.
+
+The isolated comparison used the first single block's real inputs from
+step one of a 512×512 apple run. Each mode used the same weights and
+activations. After one warm-up per mode, nine paired rounds rotated
+execution order. All 30 output tensors matched byte for byte.
+
+| Output-weight upload | Median block time | Min–max |
+|---|---:|---:|
+| Existing chunked upload | 733.57 ms | 707.35–793.02 ms |
+| Full matrix on the compute stream | 747.72 ms | 697.64–2,975.00 ms |
+| Full matrix on a separate stream | 735.51 ms | 680.16–763.69 ms |
+
+Prefetch saved a median 16.21 ms within paired rounds against the
+existing path. Paired changes ranged from 42.08 ms slower to 38.36 ms
+faster. CUDA event intervals placed a median 24.85 ms copy inside the
+393.70 ms input GEMM interval. The corresponding full copy on the
+compute stream started after that GEMM.
+
+Two fresh processes generated the same 512×512 apple image with seed
+123, four steps, four OpenBLAS threads, and identical precomputed FP32
+prompt embeddings. The baseline ran first. Both used a 768 MiB
+workspace cap. The prefetch run used the second stream for all 80
+single blocks.
+
+| Metric | Existing chunked upload | Prefetch |
+|---|---:|---:|
+| Wall time | 105.50 s | 103.93 s |
+| Denoising | 91.97 s | 90.34 s |
+| Single blocks | 70.34 s | 68.39 s |
+| Peak explicit device workspace | 608.0 MiB | 680.0 MiB |
+| Peak sampled GPU memory | 655 MiB | 727 MiB |
+| Additional pinned host staging | 0 MiB | 72 MiB |
+
+Both PNGs matched byte for byte. The measured wall saving was 1.57 s
+(1.5%) in this pair. Keep the existing chunked upload on the MX330
+for this workload.
+
+The scratch build, scripts, source changes, and logs are in
+`~/iris-lite-laptop/flux2-prefetch.QLYp5W`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against
