@@ -823,6 +823,37 @@ for this workload.
 The scratch build, scripts, source changes, and logs are in
 `~/iris-lite-laptop/flux2-prefetch.QLYp5W`.
 
+#### Chained FP32 VAE residual blocks on the MX330
+
+The scratch build kept the inputs and intermediates of the two
+128-channel, same-channel residual blocks at 512×512 on the GPU
+through both GroupNorm and SiLU stages, both tiled convolutions,
+and the residual add. It used the original FP32 VAE weights and
+avoided 512 MiB of intermediate host–device transfers across the
+two blocks. The channel-changing block used its existing path.
+
+Four pairs of fresh processes decoded the same saved apple latent used
+in the tiled VAE experiment, with four OpenBLAS threads and an 896 MiB
+workspace cap. The two modes each had a warm-up, and timed pairs
+alternated execution order.
+
+| Metric | Separate convolutions | Chained residual blocks |
+|---|---:|---:|
+| Median time in the two measured blocks | 1.342 s | 0.915 s |
+| Median full decode | 11.024 s | 10.391 s |
+| Peak sampled GPU memory | 599 MiB | 599 MiB |
+
+The median paired saving was 0.426 s across the two blocks and
+0.633 s for the full decode. Full-decode differences ranged from
+0.453 s slower to 1.769 s faster. Both modes offloaded 31 convolutions
+and peaked at 550.3 MiB explicit workspace. Their PNGs differed in
+nine of 786,432 RGB channel values, each by one level out of 255.
+At 380 MiB the prototype fell back to the separate blocks and
+matched the baseline with the same cap byte for byte.
+
+Keep the current convolution offload. The scratch build, source,
+scripts, and images are in `~/iris-lite-laptop/flux2-vae-residual.cKRk75`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against

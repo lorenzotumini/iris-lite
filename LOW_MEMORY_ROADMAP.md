@@ -31,11 +31,15 @@ Use distilled FLUX.2 Klein 4B at four steps and 512×512 as the laptop baseline.
 
 ### Same model and sampling schedule
 
-These techniques aim to preserve the computation. Changes in floating-point operation order can still affect rounding.
+The results below cover the completed experiments. Changes in floating-point operation order can affect rounding.
 
-| Technique | Likely benefit and what to test |
-|---|---|
-| **Chain VAE operations** | Keep the intermediate feature maps of one expensive residual block in VRAM through normalization, activation, both convolutions and the residual add. Large convolutions already run on the GPU. Measure both isolated decoder time and end-to-end impact. [VAE benchmark](BENCHMARKS.md#tiled-fp32-vae-decode-on-the-mx330) |
+The [first Qwen3 experiments](BENCHMARKS.md#qwen3-padding-and-exact-embedding-reuse-on-the-mx330) measured 2.0–2.8 s median paired encoder savings from skipping masked keys and values, with identical embeddings on both prompts. The CPU attention path used by the hybrid build now skips those rows. [Exact FP32 embedding export and reuse](README.md#reusing-exact-prompt-embeddings) skipped about 14 s of Qwen3 loading and encoding in the apple run and reproduced the PNG byte for byte.
+
+The [Qwen3 projection profile](BENCHMARKS.md#qwen3-projection-profile-on-the-mx330) measured 3.66 s of GPU GEMMs and 1.71 s of weight uploads per encode. Chaining the MLP would remove about 0.64 s of activation transfers, so keep separate projections on the MX330.
+
+[Prefetching the next single-block projection](BENCHMARKS.md#prefetching-the-next-single-block-projection-on-the-mx330) overlapped a 72 MiB weight copy with the input GEMM but saved only 1.57 s in one paired 512×512 run. Keep the existing chunked upload for this path.
+
+[Chaining the two same-channel VAE blocks at 512×512](BENCHMARKS.md#chained-fp32-vae-residual-blocks-on-the-mx330) saved 0.43 s across the blocks and 0.63 s for the full decoder in the median paired test. Keep separate convolution offload for this workload.
 
 ### Faster modes that can change the image
 
@@ -47,14 +51,6 @@ These techniques aim to preserve the computation. Changes in floating-point oper
 | **Reuse denoiser results across steps** | Cache-DiT approximates some repeated block work while retaining the sampling schedule. The published community Klein 4B example uses 20 steps with four warm-up steps. Treat four-step Klein as a separate experiment and compare against simply using fewer steps. DS4's LLM prefix cache does not directly apply because the image latent changes at each step. [Cache-DiT benchmark](https://github.com/Jasonzzt/ComfyUI-CacheDiT) |
 | **Generate smaller and upscale** | Generate at 384×384 and upscale to 512×512. This reduces both transformer and decoder work. Compare fine text, textures and edges with native 512×512 output. [Resolution benchmarks](BENCHMARKS.md#mx330-denoising-profile-at-256-and-384-pixels) |
 | **Try TAEF2 for previews** | Decode an existing latent with the community tiny autoencoder and compare with the standard VAE. This is most useful for previews or CPU-only runs. The decoder changes the final pixels and leaves denoising time alone. [TAEF2 model card](https://huggingface.co/madebyollin/taef2) |
-
-The [first Qwen3 experiments](BENCHMARKS.md#qwen3-padding-and-exact-embedding-reuse-on-the-mx330) measured 2.0–2.8 s median paired encoder savings from skipping masked keys and values, with identical embeddings on both prompts. The CPU attention path used by the hybrid build now skips those rows. [Exact FP32 embedding export and reuse](README.md#reusing-exact-prompt-embeddings) skipped about 14 s of Qwen3 loading and encoding in the apple run and reproduced the PNG byte for byte.
-
-The [Qwen3 projection profile](BENCHMARKS.md#qwen3-projection-profile-on-the-mx330) measured 3.66 s of GPU GEMMs and 1.71 s of weight uploads per encode. Chaining the MLP would remove about 0.64 s of activation transfers, so keep separate projections on the MX330.
-
-[Prefetching the next single-block projection](BENCHMARKS.md#prefetching-the-next-single-block-projection-on-the-mx330) overlapped a 72 MiB weight copy with the input GEMM but saved only 1.57 s in one paired 512×512 run. Keep the existing chunked upload for this path.
-
-**Remaining experiment with the same model and schedule.** Benchmark a chained VAE residual block with the same four-step baseline.
 
 **Faster-mode experiments.** Run the external GGUF comparison and compare two and three steps with the four-step FP32 and expanded INT8 paths. Record stage times, peak RAM and VRAM, and image differences.
 
