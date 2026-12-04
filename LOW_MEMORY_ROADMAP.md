@@ -35,7 +35,6 @@ These techniques aim to preserve the computation. Changes in floating-point oper
 
 | Technique | Likely benefit and what to test |
 |---|---|
-| **Keep Qwen3 intermediates on the GPU** | Profile weight loading, projections and causal attention first. If handoffs are costly, stream weights while retaining the hidden state across operations, an approach that helped upstream Metal. Smaller projections can still use the CPU when a GPU call would cost more. [Historical speed log](SPEED.md) |
 | **Chain VAE operations** | Keep the intermediate feature maps of one expensive residual block in VRAM through normalization, activation, both convolutions and the residual add. Large convolutions already run on the GPU. Measure both isolated decoder time and end-to-end impact. [VAE benchmark](BENCHMARKS.md#tiled-fp32-vae-decode-on-the-mx330) |
 | **Prefetch the next projection's weights** | Try overlapping the upload of the next matrix with the current matrix multiply. Measure actual overlap and additional VRAM. Double-buffering chunks within one projection and retaining BF16 weights across steps both failed to improve full generation on the MX330 laptop. Double-block FP32 MLP chaining saved only 1–2 s, so give further small offloads low priority unless a new profile shows a hotspot. [MX330 benchmark notes](BENCHMARKS.md#mx330-laptop-benchmarks) |
 
@@ -52,7 +51,9 @@ These techniques aim to preserve the computation. Changes in floating-point oper
 
 The [first Qwen3 experiments](BENCHMARKS.md#qwen3-padding-and-exact-embedding-reuse-on-the-mx330) measured 2.0–2.8 s median paired encoder savings from skipping masked keys and values, with identical embeddings on both prompts. The CPU attention path used by the hybrid build now skips those rows. [Exact FP32 embedding export and reuse](README.md#reusing-exact-prompt-embeddings) skipped about 14 s of Qwen3 loading and encoding in the apple run and reproduced the PNG byte for byte.
 
-**Remaining experiments with the same model and schedule.** Break down Qwen3 projection time into compute and transfers, then measure the case for keeping intermediates on the GPU. Benchmark a chained VAE residual block and projection prefetch with the same four-step baseline.
+The [Qwen3 projection profile](BENCHMARKS.md#qwen3-projection-profile-on-the-mx330) measured 3.66 s of GPU GEMMs and 1.71 s of weight uploads per encode. Chaining the MLP would remove about 0.64 s of activation transfers, so keep separate projections on the MX330.
+
+**Remaining experiments with the same model and schedule.** Benchmark a chained VAE residual block and test whether the next projection's weight upload can overlap the current matrix multiply. Use the same four-step baseline.
 
 **Faster-mode experiments.** Run the external GGUF comparison and compare two and three steps with the four-step FP32 and expanded INT8 paths. Record stage times, peak RAM and VRAM, and image differences.
 

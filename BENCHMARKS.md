@@ -726,6 +726,54 @@ pixels. Neither padding prototype was used for these three image runs.
 The scratch builds, scripts, raw timings, embeddings, and images are in
 `~/iris-lite-laptop/flux2-qwen3.eTWVhC`.
 
+#### Qwen3 projection profile on the MX330
+
+The scratch build at revision `660215c` profiled the integrated padding
+path with the same 19-token apple and 211-token workshop prompts, four
+OpenBLAS threads, and the original BF16 checkpoint. Each process stopped
+after exporting the FP32 embeddings. After one uninstrumented control
+per prompt, four instrumented runs used long, short, short, long order.
+The controls ran without CUDA events and had encoder times of 13.9 s and
+12.6 s. Instrumented runs took 8.8–10.7 s to encode, so the two early
+controls cannot isolate the cost of the instrumentation.
+
+Each encode ran 135 CUDA projections and 54 CPU projections across
+27 layers. The CPU projections were the key and value matrices. All six
+exports matched the corresponding pre-optimization embedding file byte
+for byte. The profiled processes reached 199 MiB sampled GPU memory and
+151.0 MiB of explicit device workspace.
+
+| Component across one encode | Median across four runs |
+|---|---:|
+| CUDA projection wall time | 7.18 s |
+| Device FP32 GEMMs | 3.66 s |
+| Copy mapped BF16 weights into pinned host staging | 0.73 s |
+| Upload BF16 weights | 1.71 s |
+| Widen weights on the GPU | 0.36 s |
+| Upload input activations | 0.42 s |
+| Read back output activations | 0.63 s |
+| CPU BF16-to-FP32 conversion | 0.55 s |
+| CPU GEMMs | 0.23 s |
+| CPU SwiGLU | 0.13 s |
+
+CUDA events measured elapsed time between queued operations. Host
+timers measured staging, CPU work, and synchronized projection wall
+time. Host submission and device work can overlap, so the component
+times are estimates and should not be summed to reconstruct wall time.
+
+Across the 27 MLPs, the transfers that chaining could remove were
+the second copy of the input, both gate and up outputs, and the upload
+of the SwiGLU result. That is about 1.63 GiB and an estimated
+0.62–0.70 s of transfer time per encode. CPU SwiGLU took another
+0.10–0.14 s and chaining would still need to compute it on the GPU.
+This estimate supports leaving the MLP on the separate-projection
+path. For a transfer experiment, measure whether uploading the next
+whole weight matrix can overlap the current GEMM. The earlier
+double-buffered trial overlapped chunks within one matrix.
+
+The scratch build, instrumentation, logs, embeddings, and summary
+script are in `~/iris-lite-laptop/flux2-qwen3-projections.GN3l3w`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against
