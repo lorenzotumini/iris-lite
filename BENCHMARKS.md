@@ -854,6 +854,51 @@ matched the baseline with the same cap byte for byte.
 Keep the current convolution offload. The scratch build, source,
 scripts, and images are in `~/iris-lite-laptop/flux2-vae-residual.cKRk75`.
 
+#### Two, three, and four denoising steps on the MX330
+
+The comparison used distilled FLUX.2 Klein 4B at 512×512 and four
+OpenBLAS threads with the default shifted schedule. Iris calculates
+a new timestep grid for each step count. The test held the prompt,
+seed, checkpoint, and precision fixed within each comparison.
+Each run started a fresh process and loaded the same precomputed FP32
+embeddings for its prompt, so the timings exclude Qwen3 encoding.
+
+The expanded INT8 sidecar was tested on a rainy bookshop with an
+`OPEN` sign (seed 56), a violin maker (914), and a still life with
+left–center–right placement and an exact lemon count (123). The
+bookshop prompt was also tested in FP32. Each condition ran once.
+The run order varied by prompt, and the FP32 bookshop ran in reverse
+order from its INT8 counterpart. Verbose logs confirmed the expected
+projection counts for every completed run.
+
+| Prompt and precision | 4 steps wall / denoise | 3 steps wall / denoise | 2 steps wall / denoise |
+|---|---:|---:|---:|
+| Bookshop, FP32 | 103.94 / 92.47 s | 80.02 / 68.42 s | 64.77 / 50.92 s |
+| Bookshop, expanded INT8 | 76.05 / 65.94 s | 59.72 / 46.00 s | 42.37 / 31.34 s |
+| Violin maker, expanded INT8 | 76.15 / 64.50 s | 63.20 / 52.37 s | 43.34 / 32.26 s |
+| Still life, expanded INT8 | 74.18 / 60.42 s | 57.26 / 46.38 s | 47.26 / 32.47 s |
+
+Across the three INT8 prompts, mean wall time fell from 75.46 s
+to 60.06 s (20.4%) at three steps and to 44.32 s (41.3%) at two.
+The FP32 bookshop run saved 23.92 s and 39.17 s. Peak sampled GPU
+memory was 599 MiB for every INT8 run and 655 MiB for every FP32 run.
+Peak RSS ranged from 7.88 to 8.24 GiB in INT8 and from 10.08 to
+10.94 GiB in FP32, with no consistent decrease at fewer steps.
+GPU memory was sampled every 200 ms.
+
+All six bookshop outputs rendered `OPEN` legibly. Doorway details,
+neon edges, and reflections changed with the step count. The portrait
+kept the subject and setting, with changes to framing and hand
+placement and softer fine detail at two steps. The still life kept
+the requested object placements at all counts. All three still lifes
+showed one lemon when the prompt requested two. The shorter runs
+changed fabric folds, fruit texture, and shadows. Visual review is
+limited to one seed per prompt. Three steps is a candidate for faster
+generation on this sample, and two is a candidate for previews.
+
+The original PNGs, labeled comparison sheet, full prompts, run script,
+and timing and GPU logs are in `~/iris-lite-laptop/flux2-fewer-steps.oi2vJ5`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against
