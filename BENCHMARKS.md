@@ -899,6 +899,64 @@ generation on this sample, and two is a candidate for previews.
 The original PNGs, labeled comparison sheet, full prompts, run script,
 and timing and GPU logs are in `~/iris-lite-laptop/flux2-fewer-steps.oi2vJ5`.
 
+#### Four-step FLUX.2 GGUF on the MX330
+
+The comparison used Iris Lite `eeb6a7e` with its expanded INT8
+sidecar and a local CUDA 12.4 build of `stable-diffusion.cpp`
+`da1c031` for `sm_61`. The external build used the community
+FLUX.2 Klein 4B Q6_K and Q4_K_M transformer files with the original
+Qwen3 safetensor shards and VAE already used by Iris Lite.
+
+Each condition used a fresh process, four CPU threads, four Euler
+steps with the FLUX.2 scheduler, and a 512×512 output. The bookshop
+and violin-maker prompts and seeds match the fewer-steps benchmark.
+Each run encoded its own prompt. The external runtime used its CPU
+RNG, so a shared seed does not guarantee shared initial noise across
+engines. The two GGUF variants used the same settings within that
+runtime.
+
+`stable-diffusion.cpp` used CUDA for the encoder, denoiser and VAE,
+memory-mapped storage with parameters streamed from disk, and caps
+of 1.65 GiB of managed GPU memory and 8 GiB of managed host memory.
+A 512×512 trial rejected untiled VAE decode and automatically
+retried with tiles. The timed GGUF runs requested 256×256 decoder
+tiles from the start. GPU memory was sampled at 200 ms intervals.
+
+| Prompt and runtime | Wall | Encode | Denoise | Decode | Peak RSS | Sampled peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| Bookshop, Iris Lite expanded INT8 | 94.99 s | 16.0 s | 67.84 s | 9.1 s | 7.93 GiB | 599 MiB |
+| Bookshop, sd.cpp Q6_K | 77.24 s | 11.49 s | 43.88 s | 15.21 s | 6.32 GiB | 1,155 MiB |
+| Bookshop, sd.cpp Q4_K_M | 70.76 s | 10.71 s | 37.71 s | 15.05 s | 6.32 GiB | 1,161 MiB |
+| Violin maker, Iris Lite expanded INT8 | 94.26 s | 13.9 s | 63.75 s | 13.1 s | 7.73 GiB | 599 MiB |
+| Violin maker, sd.cpp Q6_K | 77.97 s | 11.59 s | 43.63 s | 15.12 s | 5.75 GiB | 1,153 MiB |
+| Violin maker, sd.cpp Q4_K_M | 72.01 s | 10.89 s | 38.29 s | 15.20 s | 6.31 GiB | 1,161 MiB |
+
+Across the two prompts, Q6_K shortened wall time by 18.0% and Q4_K_M
+by 24.6% compared with Iris Lite expanded INT8. Within sd.cpp, Q4_K_M
+shortened denoising by 13.2% compared with Q6_K. Both GGUF variants used
+less host RSS and about 1.9× the sampled GPU memory of Iris Lite.
+The GGUF graph split the denoiser into 27 segments and reported
+2,186 MiB (Q4_K_M) or 3,092 MiB (Q6_K) of weight uploads for its
+first graph evaluation.
+
+All three bookshop outputs rendered `OPEN` legibly. The GGUF
+variants kept similar compositions within sd.cpp, with changes in
+neon lettering, reflections, violin geometry, and hand positions.
+This is a visual comparison of two prompts with one seed each.
+The runtime comparison also includes differences in kernels,
+segmentation, encoding, and decoder tiling.
+
+A separate Q4_K_M bookshop test used a 0.60 GiB managed GPU budget.
+The all-CUDA configuration stopped during Qwen3 prompt encoding.
+Moving the encoder to the CPU let the run finish with CUDA denoising
+and tiled decode. Wall time was 118.25 s (49.68 s encode, 39.20 s
+denoise, 14.98 s decode). Peak RSS was 7.81 GiB and sampled GPU
+memory still reached 1,079 MiB. The managed budget and sampled device
+memory measure different quantities.
+
+The PNGs, comparison sheet, commands, and raw logs are in
+`~/iris-lite-laptop/flux2-gguf.SINNux`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against

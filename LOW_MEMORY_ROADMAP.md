@@ -53,7 +53,9 @@ The [Qwen3 projection profile](BENCHMARKS.md#qwen3-projection-profile-on-the-mx3
 
 [Fewer denoising steps](BENCHMARKS.md#two-three-and-four-denoising-steps-on-the-mx330) saved 20% at three steps and 41% at two across three expanded INT8 prompts, with the same sampled GPU peak. Three steps is a candidate for faster generation and two for previews. Broader quality testing would use more seeds and include image editing. Test alternate timestep grids as a separate variable.
 
-**Next faster-mode experiment.** Run the external four-step GGUF comparison against Iris Lite’s expanded INT8 path. Record stage times, peak RAM and VRAM, and image differences.
+[The four-step GGUF comparison](BENCHMARKS.md#four-step-flux2-gguf-on-the-mx330) measured 18% lower wall time with Q6_K and 25% with Q4_K_M over two prompts, with about 1.9× Iris Lite’s sampled VRAM. A tighter managed budget forced CPU prompt encoding to complete and made the tested configuration slower than Iris Lite.
+
+**Next faster-mode experiment.** Benchmark a streamed full-size 4-bit MLP projection against the Iris Lite INT8 kernel on Pascal. Record transfer time, compute time, activation error, and workspace before widening the experiment to other matrices.
 
 ## Validation
 
