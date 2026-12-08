@@ -61,6 +61,8 @@ Direct Q4_K reduced wall time by 10.4% and sampled peak VRAM by 22 MiB for one f
 
 Chaining the INT8 single-block input projection and SwiGLU saved 4.05 s of denoising on average across three paired 512×512 runs. Peak whole-run VRAM was 599 MiB in both modes. The CUDA INT8 path enables chaining by default. GPU rounding can change same-seed image details, and `IRIS_CUDA_SINGLE_BLOCK=0` selects the separate path. [Chained INT8 single-block SwiGLU](BENCHMARKS.md#chained-int8-single-block-swiglu-on-the-mx330)
 
+Keeping the full single block's activations on CUDA saved 12.00 s of denoising across two repeated INT8 bookshop pairs. A control with INT8 input and BF16-weight output projections saved 11.68 s in one pair. Both controls stayed at 599 MiB peak whole-run VRAM. Use the same resident block schedule and attention kernels for mixed precision. Compare whole-projection precision choices first to preserve the fused QKV and MLP GEMM, and measure image quality and whole-generation speed when adding a lower-bit kernel. [GPU-resident quantized single blocks](BENCHMARKS.md#gpu-resident-quantized-single-blocks-on-the-mx330)
+
 ## Validation
 
 Full-checkpoint FLUX.3 inference and runtime testing of Metal and ROCm remain open. Record the model, memory budget and fallback behavior when those configurations can be tested.

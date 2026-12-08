@@ -1152,6 +1152,61 @@ with one seed each.
 Scripts, logs, GPU samples, and paired images are in
 `~/iris-lite-laptop/flux2-int8-swiglu.mYGTdZ`.
 
+#### GPU-resident quantized single blocks on the MX330
+
+The scratch build at `496ff0b` kept the intermediate activations of each single
+block on CUDA through the output projection. It used the existing INT8
+activation quantizer, streamed weight uploads, and integer GEMMs,
+along with the Q/K normalization, rotary embeddings and tiled attention
+kernels from the resident FP32 block. The INT8 projection result was
+rescaled and the SwiGLU result was packed on the GPU. The CPU still
+applied the input AdaLN and final gated residual. Weight formats were
+selected at the projection boundaries.
+
+The comparison used saved embeddings, four Euler steps, four OpenBLAS
+threads, and 512×512 images. The baseline already chained INT8 SwiGLU
+on the GPU. The bookshop ran baseline, resident, resident, baseline.
+The violin maker ran resident then baseline. Each run started in a
+fresh process and physical VRAM was sampled every 200 ms.
+
+| Weight configuration and prompt | Baseline denoise | Resident denoise | Baseline wall | Resident wall |
+|---|---:|---:|---:|---:|
+| INT8, bookshop, first pair | 62.97 s | 49.82 s | 75.11 s | 61.43 s |
+| INT8, bookshop, second pair | 61.01 s | 50.16 s | 74.82 s | 61.72 s |
+| INT8, violin maker | 71.58 s | 52.23 s | 85.80 s | 67.24 s |
+| INT8 input and BF16-weight output, bookshop | 71.86 s | 60.17 s | 86.55 s | 76.81 s |
+
+The two bookshop pairs averaged a 12.00 s denoising gain (19.4%).
+The violin-maker baseline was slower than its baseline in the earlier
+SwiGLU experiment (63.22 s). All runs used 280 INT8 projections, and
+the resident runs kept activations on CUDA in all 80 single blocks.
+The prototype used 373.61 MiB of block workspace. Sampled denoising
+VRAM rose from 319 MiB to 421 MiB. Whole-run peak stayed at 599 MiB.
+
+The repeated bookshop runs reproduced each mode's PNG byte for byte.
+Cross-mode mean absolute RGB differences were 5.05/255 for the
+bookshop and 9.06/255 for the violin maker. The bookshop sign remained
+legible. The portrait kept its composition with different fingers and
+workbench detail.
+
+The mixed-format control used the same INT8 fused input projection in
+each single block and the existing BF16 upload and FP32 GEMM for its
+output projection. Both runs used 200 INT8 projections and 244 other
+CUDA projections. Switching only the block schedule reduced denoising
+by 11.68 s (16.3%) in this one pair. The mixed resident block used
+374.00 MiB of workspace. Its sampled VRAM peaks matched the all-INT8
+resident run. Mean absolute RGB difference in the mixed comparison was
+3.05/255 and the bookshop sign remained legible.
+
+The resident block can share its attention and workspace schedule
+across weight formats. A lower-bit projection needs a GPU kernel that
+can read and write device activations within that schedule. Per-layer
+precision choices, image quality, and 4-bit performance on complete
+generations are still open.
+
+The build scripts, paired PNGs, timings, and GPU samples are in
+`~/iris-lite-laptop/flux2-resident-int8.crHMsI`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against
