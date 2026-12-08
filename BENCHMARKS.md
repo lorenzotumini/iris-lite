@@ -1107,6 +1107,51 @@ timing, including the cost of splitting or fusing the QKV and MLP work.
 The standalone harness, tensor slices, timings, and GPU samples are in
 `~/iris-lite-laptop/flux2-4bit-mlp.4qNpnN`.
 
+#### Chained INT8 single-block SwiGLU on the MX330
+
+The scratch build at `6fd663a` kept the existing expanded INT8 sidecar,
+activation quantization, and fused QKV and MLP GEMM. A CUDA epilogue
+dequantized Q, K, and V and applied the CPU's SwiGLU approximation to
+the gate and up outputs. It packed Q, K, V, and the gated MLP result
+into the GEMM input workspace after those buffers were idle. The
+remainder of the block used the existing path. At 512×512 this reduces
+the fused projection download from 162 MiB to 108 MiB. The compact
+output moves the accumulator offset by 4.5 MiB for this shape.
+
+The tests used four Euler steps, saved prompt embeddings, and four
+OpenBLAS threads at 512×512. Each run started a new process. The
+bookshop prompt ran baseline, chained, chained, baseline. The
+violin-maker prompt ran chained then baseline. Physical GPU memory
+was sampled at 200 ms intervals. Wall times start from saved embeddings.
+
+| Prompt | Baseline denoising | Chained denoising | Baseline wall | Chained wall |
+|---|---:|---:|---:|---:|
+| Bookshop, seed 56, first pair | 65.84 s | 59.71 s | 78.62 s | 71.31 s |
+| Bookshop, seed 56, second pair | 62.37 s | 59.99 s | 75.16 s | 72.33 s |
+| Violin maker, seed 914 | 63.22 s | 59.57 s | 75.62 s | 72.60 s |
+
+Each chained run applied the CUDA epilogue to all 80 single-block
+input projections and avoided downloading 4,320 MiB of activations.
+All runs used 280 INT8 projections. Sampled denoising VRAM peaked at
+313 MiB in the baseline and 319 MiB with chaining. Peak whole-run
+VRAM was 599 MiB in both modes. The explicit shared workspace peaked
+at 550.3 MiB. The two bookshop baseline runs produced identical PNGs,
+and the two chained runs also matched each other.
+
+Average denoising time fell by 4.05 s (6.3%). On the captured first
+single-block projection, Q, K, and V matched exactly. The gated MLP
+output differed by `5.98e-8` relative L2 from the CPU path, with a
+maximum absolute difference of `3.81e-6`. The small local differences
+propagated through denoising. Mean absolute RGB differences in the
+final images were 5.57/255 for the bookshop and 13.56/255 for the
+violin maker. The bookshop retained its legible OPEN sign and the
+portrait retained its composition, with changes to hands, violin
+geometry, and workshop details. These comparisons cover two prompts
+with one seed each.
+
+Scripts, logs, GPU samples, and paired images are in
+`~/iris-lite-laptop/flux2-int8-swiglu.mYGTdZ`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against

@@ -59,6 +59,8 @@ Raising the sd.cpp GPU budget with disk-backed Q4_K_M weights moved denoising fr
 
 Direct Q4_K reduced wall time by 10.4% and sampled peak VRAM by 22 MiB for one full-size MLP projection on Pascal. SwiGLU output error against FP32 rose from 5.71% with the existing INT8 path to 10.27%. Unpacking 4-bit groups to INT8 gave a smaller gain and higher error. If testing mixed precision in whole generations, start with a small subset of MLP layers and measure the complete fused block and image quality before widening coverage. [Full-size 4-bit MLP projection](BENCHMARKS.md#full-size-4-bit-mlp-projection-on-the-mx330)
 
+Chaining the INT8 single-block input projection and SwiGLU saved 4.05 s of denoising on average across three paired 512×512 runs. Peak whole-run VRAM was 599 MiB in both modes. GPU rounding changed same-seed images despite near-identical results on an isolated projection. Consider this path for an opt-in mode and include image editing and more seeds in its validation. [Chained INT8 single-block SwiGLU](BENCHMARKS.md#chained-int8-single-block-swiglu-on-the-mx330)
+
 ## Validation
 
 Full-checkpoint FLUX.3 inference and runtime testing of Metal and ROCm remain open. Record the model, memory budget and fallback behavior when those configurations can be tested.
