@@ -957,6 +957,99 @@ memory measure different quantities.
 The PNGs, comparison sheet, commands, and raw logs are in
 `~/iris-lite-laptop/flux2-gguf.SINNux`.
 
+#### Fixed-precision VRAM controls on the MX330
+
+The follow-up used Iris Lite `f80b94e`, sd.cpp `da1c031`, and the same
+512×512 bookshop prompt, seed 56, and four Euler steps. Each run started
+a new process. Physical GPU memory was sampled every 200 ms and matched
+to the runtime's phase logs. The managed caps in sd.cpp and the cache
+budgets in Iris Lite describe different allocations.
+
+**sd.cpp Q4_K_M.** The Qwen3 encoder, denoiser and tiled VAE computed
+on CUDA in every run. The same model files, seed, host budget of 8 GiB,
+and mmap settings were used throughout. With disk-backed parameters,
+the managed GPU cap was tested in the order 0.85, 1.65, 1.65, and
+0.85 GiB. Every run used 27 denoiser segments and uploaded 2,186 MiB
+for the first graph evaluation. A separate control requested CUDA
+residency for denoiser parameters and kept the encoder and VAE
+parameters disk-backed. The denoiser still executed in segments.
+
+| Parameter placement and managed GPU cap | Denoise, individual runs | Wall, individual runs | Peak VRAM, denoise / full run |
+|---|---:|---:|---:|
+| Disk, 0.85 GiB | 38.90 / 41.47 s | 68.77 / 69.37 s | 1,009 / 1,079 MiB |
+| Disk, 1.65 GiB | 41.16 / 41.19 s | 68.42 / 68.84 s | 1,161 / 1,161 MiB |
+| CUDA denoiser parameters, 0.85 GiB | 38.42 s | 77.55 s | 1,021 / 1,117 MiB |
+| CUDA denoiser parameters, 1.65 GiB | 37.01 / 38.75 s | 64.53 / 74.11 s | 1,161 / 1,405 MiB |
+
+Increasing the cap with disk-backed weights raised peak denoising
+VRAM by 152 MiB, with mean denoising times of 40.19 s and 41.18 s for
+the lower and higher caps. At 1.65 GiB, the CUDA placement request
+saved 3.30 s of denoising on average. Peak denoising VRAM stayed at
+1,161 MiB, and the higher overall peak occurred during VAE decode.
+Median sampled GPU utilization during denoising rose from 81–86%
+with disk-backed weights to about 95% with the CUDA placement request
+at the same cap.
+Prompt encoding varied across runs, so the repeat supports a
+denoising gain more clearly than a wall-time gain. All seven outputs
+had identical pixels.
+
+**Iris Lite expanded INT8.** A scratch build retained the packed INT8
+weights and per-row scales for eligible projections across steps. The
+cap applied to separate allocations and the 640 MiB shared CUDA
+workspace cap stayed fixed. Runs requested 0, 512, 1,024, 1,024, 512,
+and 0 MiB of cache in order. Each used the same saved FP32 prompt
+embedding and the same INT8 projections as the uncached build. The
+cache was freed before VAE decode. Iris Lite wall times here start
+from the saved embeddings. Use denoising times for the cross-engine
+comparison.
+
+| INT8 cache cap | Denoise, two runs | Wall, two runs | Peak VRAM, denoise / full run | Retained weights | Uploads skipped per image |
+|---|---:|---:|---:|---:|---:|
+| 0 MiB | 64.18 / 64.33 s | 77.06 / 77.00 s | 313 / 599 MiB | 0 MiB | 0 MiB |
+| 512 MiB | 63.79 / 63.62 s | 76.51 / 76.41 s | 817 / 817 MiB | 486.49 MiB | 1,459.48 MiB |
+| 1,024 MiB | 65.17 / 64.20 s | 77.88 / 77.18 s | 1,191 / 1,191 MiB | 846.83 MiB | 2,540.50 MiB |
+
+All six runs used 280 INT8 projections and reproduced the reference
+PNG byte for byte. The smaller cache saved an average of 0.55 s of
+denoising and 0.57 s of wall time for 504 MiB of additional denoising
+VRAM. The larger cache reached the physical-memory guard and avoided
+2.48 GiB of uploads. It took 0.43 s longer to denoise on average.
+Time inside the INT8 offload calls fell from 38.42 s without the cache
+to 37.22 s and 37.63 s with the two cache caps, respectively. Peak
+sampled VAE memory was 599 MiB in every mode.
+
+**Shared BF16 checkpoint.** The Diffusers safetensor initially triggered
+FLUX.1 detection in sd.cpp. A scratch conversion reversed the Diffusers
+tensor mapping to rename tensors, concatenate Q/K/V rows, and restore
+the final modulation row order. It copied all 7,751,089,152 payload
+bytes as BF16. [Diffusers FLUX.2 tensor mapping](https://github.com/huggingface/diffusers/blob/main/scripts/convert_flux2_to_diffusers.py)
+
+sd.cpp used the resulting file with the same disk-backed,
+1.65 GiB setup as its Q4_K_M control. Iris Lite used the original file,
+its BF16-storage/FP32-compute hybrid path, and the saved embedding.
+Each condition ran once. The stored weights match across engines, and
+the engines choose their own compute kernels and placement.
+
+sd.cpp used 27 segments with either checkpoint. The first graph
+evaluation uploaded 8,310 MiB with BF16 and 2,186 MiB with Q4_K_M.
+Denoising fell from 95.43 s with BF16 to 41.18 s on average with
+Q4_K_M, a 57% reduction at the same managed cap.
+
+| Engine using the original BF16 weights | Denoise | Wall | Peak VRAM, denoise | Peak RSS |
+|---|---:|---:|---:|---:|
+| Iris Lite, saved prompt embeddings | 98.36 s | 112.47 s | 655 MiB | 10.63 GiB |
+| sd.cpp, CUDA prompt encoding | 95.43 s | 126.34 s | 1,255 MiB | 8.25 GiB |
+
+The denoising gap was 2.93 s with the same BF16 weights and 23.07 s
+between Iris Lite expanded INT8 and disk-backed sd.cpp Q4_K_M at
+1.65 GiB. The larger gain in the tests came from the quantized
+checkpoint and its execution path. The measurements combine the effects
+of lower transfer volumes and different kernels. They cover one prompt
+and one seed, with one run per engine for the shared checkpoint.
+
+Images, commands, scripts, phase timings, and GPU samples are in
+`~/iris-lite-laptop/flux2-vram-control.0ceUr3`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against
