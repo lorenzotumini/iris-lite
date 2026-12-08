@@ -57,7 +57,7 @@ The [Qwen3 projection profile](BENCHMARKS.md#qwen3-projection-profile-on-the-mx3
 
 Raising the sd.cpp GPU budget with disk-backed Q4_K_M weights moved denoising from 40.19 s to 41.18 s. Requesting CUDA parameter residency saved 3.30 s of denoising at the same peak denoising VRAM. In Iris Lite, retaining the existing INT8 weights used up to 878 MiB more denoising VRAM and saved at most 0.55 s on average. With matching BF16 weights, denoising took 98.36 s in Iris Lite and 95.43 s in sd.cpp. These results favor testing lower-bit projection kernels before spending more VRAM on weight residency. [Fixed-precision VRAM controls](BENCHMARKS.md#fixed-precision-vram-controls-on-the-mx330)
 
-**Next faster-mode experiment.** Benchmark a streamed full-size 4-bit MLP projection against the Iris Lite INT8 kernel on Pascal. Time host staging and GPU upload separately from compute, and record activation error and workspace before widening the experiment to other matrices. Use the resulting measurements to decide whether to test mixed precision on whole generations.
+Direct Q4_K reduced wall time by 10.4% and sampled peak VRAM by 22 MiB for one full-size MLP projection on Pascal. SwiGLU output error against FP32 rose from 5.71% with the existing INT8 path to 10.27%. Unpacking 4-bit groups to INT8 gave a smaller gain and higher error. If testing mixed precision in whole generations, start with a small subset of MLP layers and measure the complete fused block and image quality before widening coverage. [Full-size 4-bit MLP projection](BENCHMARKS.md#full-size-4-bit-mlp-projection-on-the-mx330)
 
 ## Validation
 

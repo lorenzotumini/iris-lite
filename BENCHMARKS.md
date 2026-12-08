@@ -1050,6 +1050,63 @@ and one seed, with one run per engine for the shared checkpoint.
 Images, commands, scripts, phase timings, and GPU samples are in
 `~/iris-lite-laptop/flux2-vram-control.0ceUr3`.
 
+#### Full-size 4-bit MLP projection on the MX330
+
+This microbenchmark used the first single block's complete MLP gate
+and up projection, 3,072 → 18,432, with 1,536 captured activation rows
+from the 512×512 apple run. The weights matched the original BF16
+checkpoint byte for byte. The INT8 baseline used the existing expanded
+sidecar and cuBLAS path from Iris Lite `75f618e`. The timed split gave
+identical output to the production routine. The FP32 reference also
+matched the corresponding gate and up outputs from the original fused
+FP32 projection byte for byte.
+
+The scratch harness compared two streamed 4-bit paths. One used
+symmetric groups of 64 weights with FP16 scales, unpacked them to
+row-scaled INT8 on CUDA, and used the Iris Lite GEMM. The other used
+the Q4_K CUDA matrix multiply from the ggml build bundled with sd.cpp
+`da1c031`, compiled for `sm_61`. The harness packed all Q4_K weights
+from the same BF16 values. [ggml CUDA quantized matmul](https://github.com/ggml-org/ggml/blob/5db9ef67837ac4595b7d1470ef8070bf6c69b0f3/src/ggml-cuda/mmq.cu)
+
+Each mode ran in three fresh processes with two warm-ups and nine timed
+calls per process. Each timed call uploaded the weights and activations
+and downloaded the FP32 output. Allocation and offline packing were
+outside the timed interval. Native device phases used CUDA events.
+Q4_K compute used elapsed time for the synchronized CUDA graph call.
+The table gives pooled medians. Compute includes activation quantization,
+any weight unpack, matrix multiply, and output rescaling. Explicit
+memory for Q4_K covers the graph tensors. Sampled peaks also capture
+backend allocations and the CUDA context.
+
+| Weights and execution | Wall | Host weight staging | Weight upload | Compute | Output download | Weight payload | Explicit / sampled peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Iris Lite INT8 | 179.75 ms | 6.95 ms | 18.77 ms | 106.93 ms | 39.49 ms | 54.07 MiB | 184.58 / 233 MiB |
+| 4-bit groups of 64, unpack to INT8 | 168.25 ms | 3.38 ms | 9.98 ms | 110.06 ms | 39.28 ms | 28.76 MiB | 213.26 / 261 MiB |
+| Direct Q4_K | 161.02 ms | 3.61 ms | 10.51 ms | 100.05 ms | 39.91 ms | 30.38 MiB | 156.38 / 211 MiB |
+
+INT8 process medians were 179.46, 199.05, and 179.29 ms. The slower
+process saw several spikes in pageable activation transfers while GEMM
+and weight-upload times stayed similar. Q4_K process medians were
+161.10, 161.25, and 160.57 ms. In the pooled comparison, direct Q4_K
+saved 10.4% of wall time and cut the weight payload by 43.8%. The
+unpack path spent about 3.05 ms expanding weights and used 28 MiB more
+sampled VRAM than INT8.
+
+| Weights and execution | Gate relative L2 | Up relative L2 | SwiGLU output relative L2 |
+|---|---:|---:|---:|
+| Iris Lite INT8 | 1.98% | 2.18% | 5.71% |
+| 4-bit groups of 64, unpack to INT8 | 8.21% | 9.10% | 16.40% |
+| Direct Q4_K | 5.28% | 5.87% | 10.27% |
+
+Errors use the same Iris Lite FP32 projection as reference and include
+the effect of each kernel's activation quantization. These are local
+numerical errors from one projection and one activation capture. A
+mixed-precision experiment would also need whole-image quality and
+timing, including the cost of splitting or fusing the QKV and MLP work.
+
+The standalone harness, tensor slices, timings, and GPU samples are in
+`~/iris-lite-laptop/flux2-4bit-mlp.4qNpnN`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against
