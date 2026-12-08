@@ -296,13 +296,15 @@ These runtime controls apply to the hybrid build. The defaults are suitable for 
 | `IRIS_CUDA_OFFLOAD=0` | Runs on OpenBLAS alone. Useful for comparing CPU and hybrid runs with the same binary. |
 | `IRIS_CUDA_ATTENTION=0` | Keeps transformer attention on CPU. |
 | `IRIS_CUDA_JOINT_ATTENTION=0` | Keeps double-block attention on CPU. |
-| `IRIS_CUDA_SINGLE_BLOCK=0` | Uses separate operations for single blocks. |
+| `IRIS_CUDA_SINGLE_BLOCK=0` | Uses separate operations for single blocks, including CPU SwiGLU with an INT8 sidecar. |
 | `IRIS_CUDA_VAE=0` | Keeps VAE decoding on CPU. |
 | `IRIS_CUDA_INT8_WEIGHTS` | Selects an optional INT8 sidecar. See [Quantization](#quantization). |
 
 ### Quantization
 
 The hybrid build supports opt-in INT8 weights for FLUX.2 single-block projections. INT8 can improve speed and change image details. Keep the original BF16 checkpoint for the rest of the model and for fallback, and leave the memory-mapped loader enabled.
+
+With the INT8 sidecar selected, CUDA combines single-block dequantization and SwiGLU before downloading the results. GPU rounding can change same-seed image details. Set `IRIS_CUDA_SINGLE_BLOCK=0` to use the separate path.
 
 ```bash
 make iris-quantize

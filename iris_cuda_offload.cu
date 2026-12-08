@@ -606,11 +606,44 @@ __global__ static void dequantize_int8_result(int32_t *buffer, const float *row_
 }
 
 
+
+// Pack Q/K/V and the gated MLP rows into the now-idle GEMM input workspace.
+__global__ static void pack_int8_swiglu(float *packed, const int32_t *accum,
+                                       const float *row_scale, const float *weight_scale,
+                                       int out, int qkv_cols, int mlp, size_t count) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    int width = qkv_cols + mlp;
+    size_t row = i / width;
+    int col = i % width;
+    size_t pos = row * out + col;
+    float value = (float)accum[pos] * row_scale[row] * weight_scale[col];
+    if (col >= qkv_cols) {
+        float up = (float)accum[pos + mlp] * row_scale[row] * weight_scale[col + mlp];
+        // Match the CPU's range reduction and polynomial for the exponential.
+        float x = -value;
+        float e = 0.0f;
+        if (x > 88.7f) {
+            e = 1e38f;
+        } else if (x >= -87.3f) {
+            float n = floorf(x * 1.4426950408889634f + 0.5f);
+            float r = x - n * 0.6931471805599453f;
+            float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f +
+                      r * (0.04166667f + r * 0.00833333f))));
+            e = __uint_as_float(__float_as_uint(p) + ((unsigned)(int)n << 23));
+        }
+        value = (value / (1.0f + e)) * up;
+    }
+    packed[i] = value;
+}
+
 int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weights,
-                                  const float *scales, int rows, int in, int out) {
+                                  const float *scales, int rows, int in, int out, int qkv_cols) {
     if (rows < 256 || in <= 0 || out <= 0 || in % 4 || in > INT32_MAX / (127 * 127))
         return 0;
     if ((double)rows * in * out < 2147483648.0 || !iris_cuda_offload_available())
+        return 0;
+    if (qkv_cols && (!single_block_enabled || qkv_cols >= out || (out - qkv_cols) % 2))
         return 0;
     size_t x_count = (size_t)rows * in;
     size_t w_count = (size_t)out * in;
@@ -620,14 +653,21 @@ int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weight
     size_t w_bytes = align_bytes(w_count);
     size_t y_bytes = align_bytes(y_count * sizeof(int32_t));
     size_t row_scale_bytes = align_bytes(rows * sizeof(float));
-    size_t bytes = x_bytes + x8_bytes + w_bytes + y_bytes + row_scale_bytes + out * sizeof(float);
+    int mlp = qkv_cols ? (out - qkv_cols) / 2 : 0;
+    size_t download_count = (size_t)rows * (out - mlp);
+    size_t accum_offset = x_bytes + x8_bytes + w_bytes;
+    if (qkv_cols) {
+        size_t compact_bytes = align_bytes(download_count * sizeof(float));
+        if (compact_bytes > accum_offset) accum_offset = compact_bytes;
+    }
+    size_t bytes = accum_offset + y_bytes + row_scale_bytes + out * sizeof(float);
     size_t pin_bytes = w_count < staging_limit ? w_count : staging_limit;
     if (bytes > workspace_limit || !prepare(bytes, pin_bytes)) return 0;
     char *base = (char *)workspace;
     float *dx = (float *)base;
     int8_t *dx8 = (int8_t *)(base + x_bytes);
     int8_t *dw8 = dx8 + x8_bytes;
-    int32_t *accum = (int32_t *)(dw8 + w_bytes);
+    int32_t *accum = (int32_t *)(base + accum_offset);
     float *row_scale = (float *)((char *)accum + y_bytes);
     float *weight_scale = (float *)((char *)row_scale + row_scale_bytes);
     const int32_t one = 1, zero = 0;
@@ -648,10 +688,16 @@ int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weight
                      accum, CUDA_R_32I, out, CUBLAS_COMPUTE_32I,
                      CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
         goto failed;
-    dequantize_int8_result<<<(unsigned)((y_count + 255) / 256), 256, 0, stream>>>(
-        accum, row_scale, weight_scale, out, y_count);
+    if (qkv_cols) {
+        pack_int8_swiglu<<<(unsigned)((download_count + 255) / 256), 256, 0, stream>>>(
+            dx, accum, row_scale, weight_scale, out, qkv_cols, mlp, download_count);
+    } else {
+        dequantize_int8_result<<<(unsigned)((y_count + 255) / 256), 256, 0, stream>>>(
+            accum, row_scale, weight_scale, out, y_count);
+    }
     if (cudaGetLastError() == cudaSuccess &&
-        cudaMemcpyAsync(y, accum, y_count * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+        cudaMemcpyAsync(y, qkv_cols ? (void *)dx : (void *)accum,
+                        download_count * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
         cudaStreamSynchronize(stream) == cudaSuccess) {
         int8_projections++;
         return 1;

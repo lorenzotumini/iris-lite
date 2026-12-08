@@ -8,8 +8,10 @@ extern "C" {
 #endif
 
 int iris_cuda_offload_available(void);
+/* With qkv_cols > 0, return compact [Q, K, V, SwiGLU(gate, up)] rows.
+ * Return 0 if the requested path is unavailable. */
 int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weights,
-                                  const float *scales, int rows, int in, int out);
+                                  const float *scales, int rows, int in, int out, int qkv_cols);
 /* Return 1 after writing the result. Return 0 to use the CPU projection. */
 int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
                              int rows, int in, int out);
