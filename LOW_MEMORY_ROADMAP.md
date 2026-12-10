@@ -63,6 +63,8 @@ Chaining the INT8 single-block input projection and SwiGLU saved 4.05 s of denoi
 
 Keeping the full single block's activations on CUDA saved 12.00 s of denoising across two repeated INT8 bookshop pairs. A control with INT8 input and BF16-weight output projections saved 11.68 s in one pair. Both controls stayed at 599 MiB peak whole-run VRAM. Use the same resident block schedule and attention kernels for mixed precision. Compare whole-projection precision choices first to preserve the fused QKV and MLP GEMM, and measure image quality and whole-generation speed when adding a lower-bit kernel. [GPU-resident quantized single blocks](BENCHMARKS.md#gpu-resident-quantized-single-blocks-on-the-mx330)
 
+Input-only Q4_K reduced peak host RSS by about 1.57 GiB and shortened denoising by 2.23–2.94 s in two prompts using the resident single-block schedule. Wall times were about the same as resident INT8. Quantizing the output as well raised peak VRAM to 693 MiB with the scratch adapter and took longer to denoise in the bookshop run. Prioritize integrating the shared resident schedule. Evaluate a lower-bit projection with shared workspace and a wider prompt set before choosing a mixed-precision profile. [Q4_K placement in GPU-resident single blocks](BENCHMARKS.md#q4_k-placement-in-gpu-resident-single-blocks-on-the-mx330)
+
 ## Validation
 
 Full-checkpoint FLUX.3 inference and runtime testing of Metal and ROCm remain open. Record the model, memory budget and fallback behavior when those configurations can be tested.

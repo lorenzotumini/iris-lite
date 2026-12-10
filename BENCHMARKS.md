@@ -1207,6 +1207,62 @@ generations are still open.
 The build scripts, paired PNGs, timings, and GPU samples are in
 `~/iris-lite-laptop/flux2-resident-int8.crHMsI`.
 
+#### Q4_K placement in GPU-resident single blocks on the MX330
+
+This scratch experiment used the resident INT8 single-block schedule
+and packed whole input or output projections from the same BF16
+checkpoint with ggml Q4_K. The input option kept QKV and the two MLP
+inputs in one projection. The output option applied Q4_K to the
+projection after attention and SwiGLU. Each option covered all 20
+single blocks, or 80 calls at four steps. Other weights followed the
+resident INT8 baseline. The two Q4_K weight payloads were 45.56 MiB per
+input matrix and 20.25 MiB per output matrix, compared with about
+81 MiB and 36 MiB for INT8, respectively.
+
+The scratch adapter at Iris Lite `05ba58d` used the existing ggml
+Pascal CUDA build at `5db9ef6`. It
+streamed packed weights into a persistent graph buffer, supplied GPU
+activation pointers, and used the FP32 graph output directly on the
+device. It freed the graph buffers before VAE decode. The same binary
+ran each mode. Its INT8 control reproduced the previous resident PNG
+byte for byte.
+
+The 512×512 runs used saved embeddings, four Euler steps, and four
+OpenBLAS threads. Bookshop order was INT8, Q4_K output, Q4_K input,
+and INT8. Violin-maker order was Q4_K input, Q4_K output, and INT8.
+The combined bookshop run followed both sequences. Physical VRAM was
+sampled at 200 ms intervals.
+
+| Prompt and weight placement | Denoise | CUDA single blocks | Wall | Peak VRAM, denoise / full run | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Bookshop, INT8 first run | 53.91 s | 33.09 s | 67.28 s | 421 / 599 MiB | 7.91 GiB |
+| Bookshop, Q4_K output | 50.54 s | 30.45 s | 62.00 s | 555 / 599 MiB | 7.22 GiB |
+| Bookshop, Q4_K input | 49.48 s | 31.46 s | 65.76 s | 565 / 599 MiB | 6.34 GiB |
+| Bookshop, INT8 second run | 49.52 s | 31.59 s | 63.96 s | 421 / 599 MiB | 7.91 GiB |
+| Bookshop, Q4_K input and output | 51.23 s | 30.82 s | 63.68 s | 693 / 693 MiB | 5.63 GiB |
+| Violin maker, Q4_K input | 49.38 s | 29.24 s | 64.37 s | 565 / 599 MiB | 6.34 GiB |
+| Violin maker, Q4_K output | 51.84 s | 31.55 s | 64.21 s | 561 / 599 MiB | 7.22 GiB |
+| Violin maker, INT8 | 52.33 s | 31.54 s | 64.24 s | 421 / 599 MiB | 7.91 GiB |
+
+Input-only Q4_K had the shortest denoising time on both prompts. The
+savings were 2.23 s against the mean bookshop INT8 time and 2.94 s for
+the violin maker. The two bookshop INT8 runs differed by 4.39 s, and
+the input-only variant took about the same wall time as the INT8
+baseline on both prompts. The two-format adapter's graph buffers
+increased denoising VRAM even as packed weights reduced process RSS.
+Using Q4_K for both projections saved more host memory and ran slower
+than input-only Q4_K in the bookshop comparison.
+
+All bookshop variants rendered the OPEN sign legibly. The portrait
+preserved its composition with different hands and violin details.
+Mean absolute RGB differences against resident INT8 were 9.86/255 and
+13.62/255 with output-only Q4_K, and 15.77/255 and 17.69/255 with
+input-only Q4_K, for bookshop and portrait respectively. These
+same-seed differences describe pixel drift across two prompts.
+
+The scratch build, packed test weights, timing logs, and labeled
+comparison images are in `~/iris-lite-laptop/flux2-resident-q4k.c40mlb`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against
