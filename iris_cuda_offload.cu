@@ -24,6 +24,7 @@ static int attention_enabled;
 static int joint_attention_enabled;
 static int single_block_enabled;
 static size_t single_block_calls;
+static size_t int8_single_block_calls;
 static size_t vae_convolutions;
 static int vae_enabled;
 static int initialized, available;
@@ -46,6 +47,9 @@ static void cleanup(void) {
     if (iris_verbose && joint_attention_calls)
         fprintf(stderr, "CUDA offload: %zu tiled FP32 joint attention calls\n",
                 joint_attention_calls);
+    if (iris_verbose && int8_single_block_calls)
+        fprintf(stderr, "CUDA offload: %zu INT8 single blocks with GPU-resident intermediates\n",
+                int8_single_block_calls);
     if (iris_verbose && vae_convolutions)
         fprintf(stderr, "CUDA offload: %zu tiled FP32 VAE convolutions\n", vae_convolutions);
     if (iris_verbose && int8_projections)
@@ -370,6 +374,7 @@ __global__ static void unpack_qkv(float *q, float *k, float *v, const float *fus
     v[index] = src[2 * hidden + d];
 }
 
+template<bool compact>
 __global__ static void assemble_projection(float *combined, const float *fused,
                                             const float *attention, size_t count,
                                             int seq, int hidden, int mlp, int dim) {
@@ -381,10 +386,53 @@ __global__ static void assemble_projection(float *combined, const float *fused,
         size_t head_row = (size_t)(feature / dim) * seq + token;
         combined[index] = attention[head_row * dim + feature % dim];
     } else {
-        const float *gate = fused + (size_t)token * (3 * hidden + 2 * mlp) + 3 * hidden;
+        const float *gate = fused + (size_t)token * (3 * hidden + (compact ? mlp : 2 * mlp)) + 3 * hidden;
         int j = feature - hidden;
-        combined[index] = (gate[j] / (1.0f + expf(-gate[j]))) * gate[mlp + j];
+        combined[index] = compact ? gate[j] : (gate[j] / (1.0f + expf(-gate[j]))) * gate[mlp + j];
     }
+}
+
+// The FP32 projection emits gate and up separately. The INT8 epilogue emits
+// the gated MLP result. Both layouts begin with the same Q, K, and V columns.
+template<bool compact>
+static int single_block_middle(float *combined, const float *fused, float *scratch,
+                               const float *norm_q, const float *norm_k,
+                               const float *text_cos, const float *text_sin,
+                               const float *image_cos, const float *image_sin,
+                               int seq, int text_seq, int heads, int dim, int mlp,
+                               int tile, float eps) {
+    const int hidden = heads * dim;
+    const int fused_width = 3 * hidden + (compact ? mlp : 2 * mlp);
+    const size_t matrix_elements = (size_t)seq * hidden;
+    const size_t rope_elements = (size_t)seq * dim;
+    float *q = scratch;
+    float *k = q + matrix_elements;
+    float *v = k + matrix_elements;
+    float *result = v + matrix_elements;
+    float *scores = result + matrix_elements;
+    float *cosine = scores + (size_t)tile * heads * seq;
+    float *sine = cosine + rope_elements;
+    float *q_weight = sine + rope_elements;
+    float *k_weight = q_weight + dim;
+    const size_t text_bytes = (size_t)text_seq * dim * sizeof(float);
+    const size_t image_bytes = rope_elements * sizeof(float) - text_bytes;
+    const size_t norm_bytes = dim * sizeof(float);
+    if (!upload_f32(cosine, text_cos, text_bytes) ||
+        !upload_f32(sine, text_sin, text_bytes) ||
+        !upload_f32(cosine + (size_t)text_seq * dim, image_cos, image_bytes) ||
+        !upload_f32(sine + (size_t)text_seq * dim, image_sin, image_bytes) ||
+        !upload_f32(q_weight, norm_q, norm_bytes) || !upload_f32(k_weight, norm_k, norm_bytes))
+        return 0;
+    unpack_qkv<<<seq * heads, dim, 0, stream>>>(q, k, v, fused, q_weight, k_weight,
+                                               cosine, sine, heads, fused_width, eps);
+    if (cudaGetLastError() != cudaSuccess ||
+        !device_attention(result, q, k, v, scores, seq, heads, dim, tile,
+                          1.0f / sqrtf((float)dim)))
+        return 0;
+    const size_t combined_elements = (size_t)seq * (hidden + mlp);
+    assemble_projection<compact><<<(combined_elements + 255) / 256, 256, 0, stream>>>(
+        combined, fused, result, combined_elements, seq, hidden, mlp, dim);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 int iris_cuda_offload_single_block(float *out, const float *norm,
@@ -431,37 +479,12 @@ int iris_cuda_offload_single_block(float *out, const float *norm,
         float *scratch = (float *)((char *)fused + fused_bytes);
         float *weights = scratch + matrix_elements;
         uint16_t *packed = (uint16_t *)((char *)scratch + projection_bytes - packed_bytes);
-        float *q = scratch;
-        float *k = q + matrix_elements;
-        float *v = k + matrix_elements;
-        float *result = v + matrix_elements;
-        float *scores = result + matrix_elements;
-        float *cosine = scores + tile * score_row;
-        float *sine = cosine + rope_elements;
-        float *q_weight = sine + rope_elements;
-        float *k_weight = q_weight + dim;
-        const size_t text_bytes = (size_t)text_seq * dim * sizeof(float);
-        const size_t image_bytes = rope_elements * sizeof(float) - text_bytes;
-        const size_t norm_bytes = dim * sizeof(float);
         if (!upload_f32(scratch, norm, matrix_bytes) ||
             !upload_weights(weights, packed, input_weights, input_weight_count, packed_bytes) ||
             !project_f32(fused, scratch, weights, seq, hidden, fused_width) ||
-            !upload_f32(cosine, text_cos, text_bytes) ||
-            !upload_f32(sine, text_sin, text_bytes) ||
-            !upload_f32(cosine + (size_t)text_seq * dim, image_cos, image_bytes) ||
-            !upload_f32(sine + (size_t)text_seq * dim, image_sin, image_bytes) ||
-            !upload_f32(q_weight, norm_q, norm_bytes) ||
-            !upload_f32(k_weight, norm_k, norm_bytes)) goto failed;
-
-        unpack_qkv<<<seq * heads, dim, 0, stream>>>(q, k, v, fused, q_weight, k_weight,
-                                                     cosine, sine, heads, fused_width, eps);
-        if (cudaGetLastError() != cudaSuccess ||
-            !device_attention(result, q, k, v, scores, seq, heads, dim, tile,
-                              1.0f / sqrtf((float)dim))) goto failed;
-        assemble_projection<<<(combined_elements + 255) / 256, 256, 0, stream>>>(
-            combined, fused, result, combined_elements, seq, hidden, mlp, dim);
-
-        if (cudaGetLastError() != cudaSuccess ||
+            !single_block_middle<false>(combined, fused, scratch, norm_q, norm_k,
+                                        text_cos, text_sin, image_cos, image_sin,
+                                        seq, text_seq, heads, dim, mlp, tile, eps) ||
             !upload_weights(weights, packed, output_weights, output_weight_count, packed_bytes) ||
             !project_f32(scratch, combined, weights, seq, width, hidden) ||
             cudaMemcpyAsync(out, scratch, matrix_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
@@ -637,11 +660,65 @@ __global__ static void pack_int8_swiglu(float *packed, const int32_t *accum,
     packed[i] = value;
 }
 
+struct Int8ProjectionBuffers {
+    int8_t *input;
+    int8_t *weights;
+    int32_t *accum;
+    float *row_scale;
+    float *weight_scale;
+};
+
+static size_t int8_projection_bytes(int rows, int in, int out) {
+    return align_bytes((size_t)rows * in) + align_bytes((size_t)out * in) +
+           align_bytes((size_t)rows * out * sizeof(int32_t)) +
+           align_bytes(rows * sizeof(float)) + out * sizeof(float);
+}
+
+static Int8ProjectionBuffers int8_projection_buffers(char *base, int rows, int in, int out) {
+    int8_t *input = (int8_t *)base;
+    int8_t *weights = input + align_bytes((size_t)rows * in);
+    int32_t *accum = (int32_t *)(weights + align_bytes((size_t)out * in));
+    float *row_scale = (float *)((char *)accum + align_bytes((size_t)rows * out * sizeof(int32_t)));
+    float *weight_scale = (float *)((char *)row_scale + align_bytes(rows * sizeof(float)));
+    return { input, weights, accum, row_scale, weight_scale };
+}
+
+static int int8_project_eligible(int rows, int in, int out) {
+    return rows >= 256 && in > 0 && out > 0 && in % 4 == 0 &&
+           in <= INT32_MAX / (127 * 127) && (double)rows * in * out >= 2147483648.0;
+}
+
+static int project_int8_device(const float *dx, const int8_t *weights, const float *scales,
+                               int rows, int in, int out, const Int8ProjectionBuffers &buffers) {
+    auto *dx8 = buffers.input;
+    auto *dw8 = buffers.weights;
+    auto *accum = buffers.accum;
+    auto *row_scale = buffers.row_scale;
+    auto *weight_scale = buffers.weight_scale;
+    size_t w_count = (size_t)in * out;
+    size_t pin_bytes = w_count < staging_limit ? w_count : staging_limit;
+    const int32_t one = 1, zero = 0;
+    quantize_rows<<<rows, 256, 0, stream>>>(dx8, row_scale, dx, in);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(weight_scale, scales, out * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+        return 0;
+    for (size_t offset = 0; offset < w_count; offset += pin_bytes) {
+        size_t chunk = w_count - offset < pin_bytes ? w_count - offset : pin_bytes;
+        memcpy(staging, weights + offset, chunk);
+        if (cudaMemcpyAsync(dw8 + offset, staging, chunk, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) return 0;
+    }
+    if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in,
+                     &one, dw8, CUDA_R_8I, in, dx8, CUDA_R_8I, in, &zero,
+                     accum, CUDA_R_32I, out, CUBLAS_COMPUTE_32I,
+                     CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+        return 0;
+    return 1;
+}
+
 int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weights,
                                   const float *scales, int rows, int in, int out, int qkv_cols) {
-    if (rows < 256 || in <= 0 || out <= 0 || in % 4 || in > INT32_MAX / (127 * 127))
-        return 0;
-    if ((double)rows * in * out < 2147483648.0 || !iris_cuda_offload_available())
+    if (!int8_project_eligible(rows, in, out) || !iris_cuda_offload_available())
         return 0;
     if (qkv_cols && (!single_block_enabled || qkv_cols >= out || (out - qkv_cols) % 2))
         return 0;
@@ -670,23 +747,10 @@ int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weight
     int32_t *accum = (int32_t *)(base + accum_offset);
     float *row_scale = (float *)((char *)accum + y_bytes);
     float *weight_scale = (float *)((char *)row_scale + row_scale_bytes);
-    const int32_t one = 1, zero = 0;
     if (cudaMemcpyAsync(dx, x, x_count * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
         goto failed;
-    quantize_rows<<<rows, 256, 0, stream>>>(dx8, row_scale, dx, in);
-    if (cudaGetLastError() != cudaSuccess ||
-        cudaMemcpyAsync(weight_scale, scales, out * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
-        goto failed;
-    for (size_t offset = 0; offset < w_count; offset += pin_bytes) {
-        size_t chunk = w_count - offset < pin_bytes ? w_count - offset : pin_bytes;
-        memcpy(staging, weights + offset, chunk);
-        if (cudaMemcpyAsync(dw8 + offset, staging, chunk, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-            cudaStreamSynchronize(stream) != cudaSuccess) goto failed;
-    }
-    if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in,
-                     &one, dw8, CUDA_R_8I, in, dx8, CUDA_R_8I, in, &zero,
-                     accum, CUDA_R_32I, out, CUBLAS_COMPUTE_32I,
-                     CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+    if (!project_int8_device(dx, weights, scales, rows, in, out,
+                             { dx8, dw8, accum, row_scale, weight_scale }))
         goto failed;
     if (qkv_cols) {
         pack_int8_swiglu<<<(unsigned)((download_count + 255) / 256), 256, 0, stream>>>(
@@ -705,6 +769,94 @@ int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weight
 
 failed:
     cudaStreamSynchronize(stream);
+    cudaGetLastError();
+    return 0;
+}
+
+// Reuse projection scratch after the first GEMM and attention scratch after assembly.
+int iris_cuda_offload_single_block_int8(float *out, const float *norm,
+                                        const int8_t *input_weights, const float *input_scales,
+                                        const int8_t *output_weights, const float *output_scales,
+                                        const float *norm_q, const float *norm_k,
+                                        const float *text_cos, const float *text_sin,
+                                        const float *image_cos, const float *image_sin,
+                                        int seq, int text_seq, int heads, int dim, int mlp, float eps) {
+    if (!input_weights || !input_scales || !output_weights || !output_scales || !norm_q ||
+        !norm_k || seq < 512 || heads < 1 || mlp < 1 || dim != attention_head_dim ||
+        text_seq < 0 || text_seq > seq ||
+        !iris_cuda_offload_available() || !attention_enabled || !single_block_enabled)
+        return 0;
+
+    const int hidden = heads * dim;
+    const int fused_width = 3 * hidden + 2 * mlp;
+    const int compact_width = 3 * hidden + mlp;
+    const int combined_width = hidden + mlp;
+    if (!int8_project_eligible(seq, hidden, fused_width) ||
+        !int8_project_eligible(seq, combined_width, hidden))
+        return 0;
+    const size_t matrix_elements = (size_t)seq * hidden;
+    const size_t compact_elements = (size_t)seq * compact_width;
+    const size_t combined_elements = (size_t)seq * combined_width;
+    const size_t matrix_bytes = align_bytes(matrix_elements * sizeof(float));
+    const size_t compact_bytes = align_bytes(compact_elements * sizeof(float));
+    const size_t combined_bytes = align_bytes(combined_elements * sizeof(float));
+
+    const size_t score_row = (size_t)heads * seq;
+    const int tile = attention_tile(seq, score_row * sizeof(float), 32 * mib);
+    if (!tile) return 0;
+    const size_t rope_elements = (size_t)seq * dim;
+    const size_t attention_bytes =
+        align_bytes((4 * matrix_elements + tile * score_row + 2 * rope_elements + 2 * dim) * sizeof(float));
+    const size_t input_bytes = int8_projection_bytes(seq, hidden, fused_width);
+    const size_t output_bytes = int8_projection_bytes(seq, combined_width, hidden);
+    // The combined attention and MLP output lives through the final GEMM.
+    // Put it after both stages' scratch space so neither can overwrite it.
+    const size_t combined_offset = attention_bytes > output_bytes ? attention_bytes : output_bytes;
+    const size_t after_input = combined_offset + combined_bytes;
+    const size_t scratch_bytes = matrix_bytes + input_bytes > after_input ?
+                                 matrix_bytes + input_bytes : after_input;
+    const size_t bytes = compact_bytes + scratch_bytes;
+    const size_t weight_bytes = (size_t)hidden * fused_width;
+    const size_t pin_bytes = weight_bytes < staging_limit ? weight_bytes : staging_limit;
+    if (bytes > workspace_limit) return 0;
+    if (!prepare(bytes, pin_bytes)) {
+        free_workspace();
+        cudaGetLastError();
+        return 0;
+    }
+
+    float *compact = (float *)workspace;
+    char *scratch = (char *)workspace + compact_bytes;
+    float *combined = (float *)(scratch + combined_offset);
+    float *input = (float *)scratch;
+    const auto first = int8_projection_buffers(scratch + matrix_bytes, seq, hidden, fused_width);
+    const auto last = int8_projection_buffers(scratch, seq, combined_width, hidden);
+    if (!upload_f32(input, norm, matrix_elements * sizeof(float)) ||
+        !project_int8_device(input, input_weights, input_scales, seq, hidden, fused_width, first))
+        goto failed;
+    pack_int8_swiglu<<<(compact_elements + 255) / 256, 256, 0, stream>>>(
+        compact, first.accum, first.row_scale, first.weight_scale, fused_width, 3 * hidden, mlp, compact_elements);
+    if (cudaGetLastError() != cudaSuccess ||
+        !single_block_middle<true>(combined, compact, (float *)scratch, norm_q, norm_k,
+                                   text_cos, text_sin, image_cos, image_sin,
+                                   seq, text_seq, heads, dim, mlp, tile, eps) ||
+        !project_int8_device(combined, output_weights, output_scales, seq, combined_width, hidden, last))
+        goto failed;
+    dequantize_int8_result<<<(matrix_elements + 255) / 256, 256, 0, stream>>>(
+        last.accum, last.row_scale, last.weight_scale, hidden, matrix_elements);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(out, last.accum, matrix_elements * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess)
+        goto failed;
+
+    int8_projections += 2;
+    attention_calls++;
+    int8_single_block_calls++;
+    return 1;
+
+failed:
+    cudaStreamSynchronize(stream);
+    free_workspace();
     cudaGetLastError();
     return 0;
 }

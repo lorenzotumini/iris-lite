@@ -1207,6 +1207,13 @@ generations are still open.
 The build scripts, paired PNGs, timings, and GPU samples are in
 `~/iris-lite-laptop/flux2-resident-int8.crHMsI`.
 
+The integration check ran the same bookshop prompt against the previous
+default. Denoising fell from 63.52 s to 53.78 s, with 599 MiB sampled
+whole-run VRAM in both modes. The integrated path reproduced the
+prototype PNG byte for byte. With a 350 MiB workspace cap, the fallback
+completed all 280 INT8 projections. Integration logs are in
+`~/iris-lite-laptop/flux2-resident-merge.HGNIjx`.
+
 #### Q4_K placement in GPU-resident single blocks on the MX330
 
 This scratch experiment used the resident INT8 single-block schedule

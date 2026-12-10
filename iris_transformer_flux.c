@@ -3410,9 +3410,9 @@ static int single_block_int8(iris_transformer_flux_t *tf, const single_block_t *
     return int8_projection(tf, name, out, x, seq, in_dim, out_dim, 0, out_dim, qkv_cols);
 }
 
-static int int8_projection(const iris_transformer_flux_t *tf, const char *name, float *out,
-                            const float *x, int seq, int in_dim, int out_dim,
-                            int first_row, int weight_rows, int qkv_cols) {
+static int read_int8_projection(const iris_transformer_flux_t *tf, const char *name,
+                               int in_dim, int weight_rows,
+                               const int8_t **packed, const float **scales) {
     const safetensors_file_t *weights = tf->int8_weights;
     if (!weights) return 0;
     const safetensor_t *q = safetensors_find(weights, name);
@@ -3423,12 +3423,43 @@ static int int8_projection(const iris_transformer_flux_t *tf, const char *name, 
     const safetensor_t *s = safetensors_find(weights, scale_name);
     if (!s || s->dtype != DTYPE_F32 || s->ndim != 1 || s->shape[0] != weight_rows ||
         s->data_size != (size_t)weight_rows * sizeof(float)) return 0;
-    const int8_t *packed = safetensors_data(weights, q);
-    const float *scales = safetensors_data(weights, s);
-    return packed && scales &&
-        iris_cuda_offload_linear_int8(out, x, packed + (size_t)first_row * in_dim,
-                                      scales + first_row, seq, in_dim, out_dim, qkv_cols);
+    *packed = safetensors_data(weights, q);
+    *scales = safetensors_data(weights, s);
+    return *packed && *scales;
 }
+
+static int int8_projection(const iris_transformer_flux_t *tf, const char *name, float *out,
+                            const float *x, int seq, int in_dim, int out_dim,
+                            int first_row, int weight_rows, int qkv_cols) {
+    const int8_t *packed;
+    const float *scales;
+    return read_int8_projection(tf, name, in_dim, weight_rows, &packed, &scales) &&
+           iris_cuda_offload_linear_int8(out, x, packed + (size_t)first_row * in_dim,
+                                        scales + first_row, seq, in_dim, out_dim, qkv_cols);
+}
+
+static int single_block_int8_resident(iris_transformer_flux_t *tf, const single_block_t *block,
+                               float *out, const float *norm,
+                               const float *txt_cos, const float *txt_sin,
+                               const float *img_cos, const float *img_sin,
+                               int seq, int img_offset, int heads, int head_dim,
+                               int mlp, float eps) {
+    const int hidden = heads * head_dim;
+    char name[256];
+    const int8_t *input, *output;
+    const float *input_scales, *output_scales;
+    ptrdiff_t index = block - tf->single_blocks;
+    snprintf(name, sizeof(name), "single_transformer_blocks.%td.attn.to_qkv_mlp_proj.weight", index);
+    if (!read_int8_projection(tf, name, hidden, 3 * hidden + 2 * mlp, &input, &input_scales))
+        return 0;
+    snprintf(name, sizeof(name), "single_transformer_blocks.%td.attn.to_out.weight", index);
+    if (!read_int8_projection(tf, name, hidden + mlp, hidden, &output, &output_scales))
+        return 0;
+    return iris_cuda_offload_single_block_int8(out, norm, input, input_scales, output, output_scales,
+                                        block->norm_q_weight, block->norm_k_weight, txt_cos, txt_sin,
+                                        img_cos, img_sin, seq, img_offset, heads, head_dim, mlp, eps);
+}
+
 #endif
 
 /* Single-stream DiT block operating on concatenated [text, image] tokens.
@@ -3485,12 +3516,16 @@ static void single_block_forward(float *hidden, const single_block_t *block,
 
 #ifdef USE_CUDA_OFFLOAD
     float *cuda_out = tf->single_attn_out;
-    if (!tf->int8_weights &&
-        iris_cuda_offload_single_block(cuda_out, norm, block->qkv_mlp_weight_bf16,
-                                      block->proj_mlp_weight_bf16, block->norm_q_weight,
-                                      block->norm_k_weight, txt_rope_cos, txt_rope_sin,
-                                      img_rope_cos, img_rope_sin, seq, img_offset, heads,
-                                      head_dim, mlp_hidden, eps)) {
+    int resident = tf->int8_weights
+        ? single_block_int8_resident(tf, block, cuda_out, norm, txt_rope_cos, txt_rope_sin,
+                                     img_rope_cos, img_rope_sin, seq, img_offset, heads,
+                                     head_dim, mlp_hidden, eps)
+        : iris_cuda_offload_single_block(cuda_out, norm, block->qkv_mlp_weight_bf16,
+                                        block->proj_mlp_weight_bf16, block->norm_q_weight,
+                                        block->norm_k_weight, txt_rope_cos, txt_rope_sin,
+                                        img_rope_cos, img_rope_sin, seq, img_offset, heads,
+                                        head_dim, mlp_hidden, eps);
+    if (resident) {
         double projection_end = prof_get_time();
         prof_single_cuda += projection_end - _t1;
         gated_add(hidden, gate, cuda_out, seq, h_size);

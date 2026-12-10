@@ -304,7 +304,7 @@ These runtime controls apply to the hybrid build. The defaults are suitable for 
 
 The hybrid build supports opt-in INT8 weights for FLUX.2 single-block projections. INT8 can improve speed and change image details. Keep the original BF16 checkpoint for the rest of the model and for fallback, and leave the memory-mapped loader enabled.
 
-With the INT8 sidecar selected, CUDA combines single-block dequantization and SwiGLU before downloading the results. GPU rounding can change same-seed image details. Set `IRIS_CUDA_SINGLE_BLOCK=0` to use the separate path.
+With the INT8 sidecar selected, CUDA keeps single-block intermediates on the GPU through attention, SwiGLU, and the output projection when the workspace fits. If the resident block is unavailable, Iris Lite uses separate projections with GPU SwiGLU where possible. GPU rounding can change same-seed image details. Set `IRIS_CUDA_SINGLE_BLOCK=0` to use separate operations and CPU SwiGLU.
 
 ```bash
 make iris-quantize
