@@ -1270,6 +1270,48 @@ same-seed differences describe pixel drift across two prompts.
 The scratch build, packed test weights, timing logs, and labeled
 comparison images are in `~/iris-lite-laptop/flux2-resident-q4k.c40mlb`.
 
+#### GPU-resident double blocks on the MX330
+
+The scratch build at `36889b0` kept the text and image activations on
+CUDA from the first AdaLN through joint attention, both MLPs, and both
+gated residual updates. Each block uploaded its input states once,
+streamed the same BF16 attention weights and expanded INT8 MLP weights,
+and read back its final states once. It reused the tiled joint
+attention kernel and ran separate gate, up, and down INT8 GEMMs in
+each stream. The baseline already used resident INT8 single blocks.
+
+Runs used 512×512 images, saved embeddings, four Euler steps, and four
+OpenBLAS threads. Bookshop order was baseline, resident, resident,
+baseline. Violin-maker order was resident then baseline. Each run used
+a fresh process. Wall times start from saved embeddings.
+
+| Prompt | Double blocks, baseline / resident | Denoise, baseline / resident | Wall, baseline / resident |
+|---|---:|---:|---:|
+| Bookshop, seed 56, first pair | 17.55 / 11.05 s | 53.09 / 44.97 s | 66.27 / 58.17 s |
+| Bookshop, seed 56, second pair | 18.89 / 11.95 s | 56.63 / 49.13 s | 72.49 / 64.60 s |
+| Violin maker, seed 914 | 18.64 / 11.99 s | 57.10 / 50.28 s | 71.86 / 64.76 s |
+
+The resident schedule saved 6.70 s (36.5%) in double blocks and 7.48 s
+(13.5%) of denoising on average. All runs used 280 INT8 projections
+and 80 resident single blocks. The resident runs used the new
+schedule for all 20 double-block calls and needed 201.60 MiB of
+workspace for one double block. Sampled peaks were 421 MiB during
+denoising and 599 MiB for the whole run in both modes. Peak host RSS
+was 7.91 GiB in the baseline and 7.73 GiB with resident double blocks.
+
+The repeated bookshop runs reproduced each mode's PNG byte for byte.
+Starting from identical inputs to the first double block, the
+resident path differed from the baseline by 0.034% relative L2 in the
+image stream and 0.0052% in the text stream.
+Mean absolute cross-mode RGB differences were 6.73/255 for the
+bookshop and 12.69/255 for the violin maker. Both bookshop images kept
+the OPEN sign legible. The portrait kept its composition with changes
+in the hands, instrument, and wood shavings. All three FLUX.2
+regressions passed with the prototype enabled, including image-to-image.
+
+Scripts, timings, GPU samples, and comparison images are in
+`~/iris-lite-laptop/flux2-resident-double.kgFItn`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against

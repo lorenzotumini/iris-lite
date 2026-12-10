@@ -21,6 +21,9 @@ limited RAM or VRAM. The [benchmarks](BENCHMARKS.md) cover CPU OpenBLAS, hybrid 
 - Benchmark fresh processes and repeated images in a single process. Include
   repeated and changed prompts. Record model load, encoding, denoising, decode,
   peak host RAM and peak VRAM. Separate filesystem cache effects from GPU time.
+- When a 4 GiB GPU is available, compare streaming with full residence of
+  a quantized FLUX.2 Klein 4B transformer. Measure available VRAM during
+  denoising and VAE decode and check repeated images for weight reloads.
 
 ## Hybrid CUDA and CPU experiments
 
@@ -28,6 +31,10 @@ Use distilled FLUX.2 Klein 4B at four steps and 512×512 as the laptop baseline.
 
 - Profile smaller projection shapes to tune the GPU offload cutoff. Treat the mixed DirectML results as a starting point for evaluating different kernels or more capable integrated GPUs.
 - Measure whether eligible INT8 transformer weights can replace their BF16 copies on disk while preserving a usable fallback.
+- Expand quantization to double-block attention projections and Qwen3 in
+  separate experiments. Prioritize host RAM and disk footprint, especially
+  when the quantized weights can replace the original copies. Measure
+  embedding or image quality, peak process RSS, and phase timings.
 
 ### Same model and sampling schedule
 
@@ -62,6 +69,8 @@ Direct Q4_K reduced wall time by 10.4% and sampled peak VRAM by 22 MiB for one f
 Chaining the INT8 single-block input projection and SwiGLU saved 4.05 s of denoising on average across three paired 512×512 runs. Peak whole-run VRAM was 599 MiB in both modes. This remains the fallback when the full resident block is unavailable. GPU rounding can change same-seed image details, and `IRIS_CUDA_SINGLE_BLOCK=0` selects separate operations with CPU SwiGLU. [Chained INT8 single-block SwiGLU](BENCHMARKS.md#chained-int8-single-block-swiglu-on-the-mx330)
 
 Keeping the full single block's activations on CUDA saved 12.00 s of denoising across two repeated INT8 bookshop pairs. A control with INT8 input and BF16-weight output projections saved 11.68 s in one pair. Both controls stayed at 599 MiB peak whole-run VRAM. The resident schedule is the default when both INT8 projections are present and the workspace fits. The FP32 and INT8 blocks share their CUDA attention stage. [GPU-resident quantized single blocks](BENCHMARKS.md#gpu-resident-quantized-single-blocks-on-the-mx330)
+
+Keeping both streams of each double block on CUDA saved 7.48 s of denoising on average across three paired 512×512 runs with resident single blocks already enabled. The prototype used 201.60 MiB of block workspace and reached the same 599 MiB whole-run peak as the baseline. All three FLUX.2 regressions passed. [GPU-resident double blocks](BENCHMARKS.md#gpu-resident-double-blocks-on-the-mx330)
 
 Input-only Q4_K reduced peak host RSS by about 1.57 GiB and shortened denoising by 2.23–2.94 s in two prompts using the resident single-block schedule. Wall times were about the same as resident INT8. Quantizing the output as well raised peak VRAM to 693 MiB with the scratch adapter and took longer to denoise in the bookshop run. Evaluate a lower-bit projection with shared workspace and a wider prompt set before choosing a mixed-precision profile. [Q4_K placement in GPU-resident single blocks](BENCHMARKS.md#q4_k-placement-in-gpu-resident-single-blocks-on-the-mx330)
 
