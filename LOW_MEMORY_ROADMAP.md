@@ -77,6 +77,19 @@ Keeping both streams of each double block on CUDA saved 7.48 s of denoising on a
 
 Input-only Q4_K reduced peak host RSS by about 1.57 GiB and shortened denoising by 2.23–2.94 s in two prompts using the resident single-block schedule. Wall times were about the same as resident INT8. Quantizing the output as well raised peak VRAM to 693 MiB with the scratch adapter and took longer to denoise in the bookshop run. Evaluate a lower-bit projection with shared workspace and a wider prompt set before choosing a mixed-precision profile. [Q4_K placement in GPU-resident single blocks](BENCHMARKS.md#q4_k-placement-in-gpu-resident-single-blocks-on-the-mx330)
 
+### Current bottlenecks on the MX330 baseline
+
+With both single and double blocks keeping activations resident on CUDA, CPU–GPU activation ping-pong is largely eliminated. On the 512×512 four-step baseline, denoising takes about 45–50 s (roughly 30–32 s in single blocks and 11–12 s in double blocks), alongside 9–10.5 s for VAE decode and 10–16 s for Qwen3 encoding when embeddings are not reused.
+
+| Resource | Current status |
+|---|---|
+| **VRAM (2 GiB)** | Not the bottleneck (421 MiB during denoising, 599 MiB whole-run peak). |
+| **PCIe bandwidth (~3 GB/s)** | Mostly solved for activations; weight streaming is a minor share of runtime. |
+| **GPU compute** | Main speed limit for denoising and VAE decode; direct 4-bit kernels (`Q4_K`) can trim transformer compute further, though gains are incremental compared with resident blocks. |
+| **Host RAM / disk I/O** | Main usability limit on low-RAM laptops (7.73 GiB peak RSS with BF16 + INT8 sidecar; 6.34 GiB with input-only Q4_K). |
+
+The remaining quantization targets are the unquantized double-block attention projections, the Qwen3 text encoder, and replacing BF16 weights on disk instead of keeping a separate sidecar.
+
 ## Validation
 
 Full-checkpoint FLUX.3 inference and runtime testing of Metal and ROCm remain open. Record the model, memory budget and fallback behavior when those configurations can be tested.
