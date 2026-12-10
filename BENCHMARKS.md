@@ -1312,6 +1312,14 @@ regressions passed with the prototype enabled, including image-to-image.
 Scripts, timings, GPU samples, and comparison images are in
 `~/iris-lite-laptop/flux2-resident-double.kgFItn`.
 
+In the integration check, bookshop denoising fell from 54.14 s to
+45.75 s, with a 599 MiB whole-run peak in both modes. The integrated
+INT8 output matched the prototype PNG byte for byte, and the shared
+FP32 path matched its previous PNG. All three FLUX.2 regressions
+passed. The workspace probe at 190 MiB rejected the resident double
+block and completed the separate INT8 projection. Logs are in
+`~/iris-lite-laptop/flux2-double-merge.beIG1x`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against

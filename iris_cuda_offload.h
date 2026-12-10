@@ -53,6 +53,21 @@ int iris_cuda_offload_joint_attention(float *first_out, float *second_out,
 int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,
                                const float *bias, int in_ch, int out_ch, int h, int w);
 
+/* Keep both double-block streams on CUDA. Result holds text followed by image
+ * rows. Return 0 so the caller can retry with the separate operations. */
+typedef struct {
+    const float *state, *mod, *cosine, *sine;
+    const float *norm_q, *norm_k;
+    const uint16_t *q, *k, *v, *attention_out;
+    const int8_t *mlp_input, *mlp_output;
+    const float *mlp_input_scales, *mlp_output_scales;
+    int rows;
+} iris_cuda_double_stream_t;
+
+int iris_cuda_offload_double_block(float *result, const iris_cuda_double_stream_t *text,
+                                 const iris_cuda_double_stream_t *image,
+                                 int heads, int dim, int mlp, float eps);
+
 #ifdef __cplusplus
 }
 #endif

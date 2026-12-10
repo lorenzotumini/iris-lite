@@ -25,6 +25,7 @@ static int joint_attention_enabled;
 static int single_block_enabled;
 static size_t single_block_calls;
 static size_t int8_single_block_calls;
+static size_t resident_double_blocks;
 static size_t vae_convolutions;
 static int vae_enabled;
 static int initialized, available;
@@ -50,6 +51,9 @@ static void cleanup(void) {
     if (iris_verbose && int8_single_block_calls)
         fprintf(stderr, "CUDA offload: %zu INT8 single blocks with GPU-resident intermediates\n",
                 int8_single_block_calls);
+    if (iris_verbose && resident_double_blocks)
+        fprintf(stderr, "CUDA offload: %zu double blocks with GPU-resident intermediates\n",
+                resident_double_blocks);
     if (iris_verbose && vae_convolutions)
         fprintf(stderr, "CUDA offload: %zu tiled FP32 VAE convolutions\n", vae_convolutions);
     if (iris_verbose && int8_projections)
@@ -349,6 +353,19 @@ int iris_cuda_offload_attention(float *out, const float *q, const float *k,
 
 // The hybrid block keeps the fused, attention and MLP activations on device.
 // AdaLN and the final gated residual use the caller's existing CPU kernels.
+__device__ static void normalize_qk_rope(float &a, float &b, float *scratch,
+                                         float qw, float kw, float c, float s,
+                                         int d, float epsilon) {
+    float qinv = 1.0f / sqrtf(reduce_row(a * a, scratch, false) / attention_head_dim + epsilon);
+    float kinv = 1.0f / sqrtf(reduce_row(b * b, scratch, false) / attention_head_dim + epsilon);
+    a = (a * qinv) * qw;
+    b = (b * kinv) * kw;
+    float adjacent_a = __shfl_xor_sync(0xffffffff, a, 1);
+    float adjacent_b = __shfl_xor_sync(0xffffffff, b, 1);
+    a = a * c + ((d & 1) ? adjacent_a : -adjacent_a) * s;
+    b = b * c + ((d & 1) ? adjacent_b : -adjacent_b) * s;
+}
+
 __global__ static void unpack_qkv(float *q, float *k, float *v, const float *fused,
                                   const float *qw, const float *kw, const float *cosine,
                                   const float *sine, int heads, int fused_width, float epsilon) {
@@ -361,16 +378,10 @@ __global__ static void unpack_qkv(float *q, float *k, float *v, const float *fus
     const float *src = fused + (size_t)token * fused_width + head * attention_head_dim;
     size_t index = (size_t)position * attention_head_dim + d;
     float a = src[d], b = src[hidden + d];
-    float qinv = 1.0f / sqrtf(reduce_row(a * a, scratch, false) / attention_head_dim + epsilon);
-    float kinv = 1.0f / sqrtf(reduce_row(b * b, scratch, false) / attention_head_dim + epsilon);
-    a = (a * qinv) * qw[d];
-    b = (b * kinv) * kw[d];
-    float adjacent_a = __shfl_xor_sync(0xffffffff, a, 1);
-    float adjacent_b = __shfl_xor_sync(0xffffffff, b, 1);
     int angle = token * attention_head_dim + (d & ~1);
-    float c = cosine[angle], s = sine[angle];
-    q[index] = a * c + ((d & 1) ? adjacent_a : -adjacent_a) * s;
-    k[index] = b * c + ((d & 1) ? adjacent_b : -adjacent_b) * s;
+    normalize_qk_rope(a, b, scratch, qw[d], kw[d], cosine[angle], sine[angle], d, epsilon);
+    q[index] = a;
+    k[index] = b;
     v[index] = src[2 * hidden + d];
 }
 
@@ -630,6 +641,22 @@ __global__ static void dequantize_int8_result(int32_t *buffer, const float *row_
 
 
 
+__device__ static float swiglu_value(float value, float up) {
+    // Match the CPU's range reduction and polynomial for the exponential.
+    float x = -value;
+    float e = 0.0f;
+    if (x > 88.7f) {
+        e = 1e38f;
+    } else if (x >= -87.3f) {
+        float n = floorf(x * 1.4426950408889634f + 0.5f);
+        float r = x - n * 0.6931471805599453f;
+        float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f +
+                  r * (0.04166667f + r * 0.00833333f))));
+        e = __uint_as_float(__float_as_uint(p) + ((unsigned)(int)n << 23));
+    }
+    return (value / (1.0f + e)) * up;
+}
+
 // Pack Q/K/V and the gated MLP rows into the now-idle GEMM input workspace.
 __global__ static void pack_int8_swiglu(float *packed, const int32_t *accum,
                                        const float *row_scale, const float *weight_scale,
@@ -643,19 +670,7 @@ __global__ static void pack_int8_swiglu(float *packed, const int32_t *accum,
     float value = (float)accum[pos] * row_scale[row] * weight_scale[col];
     if (col >= qkv_cols) {
         float up = (float)accum[pos + mlp] * row_scale[row] * weight_scale[col + mlp];
-        // Match the CPU's range reduction and polynomial for the exponential.
-        float x = -value;
-        float e = 0.0f;
-        if (x > 88.7f) {
-            e = 1e38f;
-        } else if (x >= -87.3f) {
-            float n = floorf(x * 1.4426950408889634f + 0.5f);
-            float r = x - n * 0.6931471805599453f;
-            float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f +
-                      r * (0.04166667f + r * 0.00833333f))));
-            e = __uint_as_float(__float_as_uint(p) + ((unsigned)(int)n << 23));
-        }
-        value = (value / (1.0f + e)) * up;
+        value = swiglu_value(value, up);
     }
     packed[i] = value;
 }
@@ -852,6 +867,234 @@ int iris_cuda_offload_single_block_int8(float *out, const float *norm,
     int8_projections += 2;
     attention_calls++;
     int8_single_block_calls++;
+    return 1;
+
+failed:
+    cudaStreamSynchronize(stream);
+    free_workspace();
+    cudaGetLastError();
+    return 0;
+}
+
+__global__ static void double_adaln(float *out, const float *state, const float *mod,
+                                     int hidden, float eps) {
+    __shared__ float scratch[softmax_threads];
+    const float *input = state + (size_t)blockIdx.x * hidden;
+    float *output = out + (size_t)blockIdx.x * hidden;
+    float sum = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) sum += input[col];
+    const float mean = reduce_row(sum, scratch, false) / hidden;
+    float sq = 0.0f;
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x) {
+        const float delta = input[col] - mean;
+        sq += delta * delta;
+    }
+    const float inv = 1.0f / sqrtf(reduce_row(sq, scratch, false) / hidden + eps);
+    for (int col = threadIdx.x; col < hidden; col += blockDim.x)
+        output[col] = ((input[col] - mean) * inv) * (1.0f + mod[hidden + col]) + mod[col];
+}
+
+__global__ static void double_qk_rope(float *q, float *k, const float *qw, const float *kw,
+                                      const float *cosine, const float *sine, int heads, float eps) {
+    __shared__ float scratch[softmax_threads];
+    const int d = threadIdx.x;
+    const int token = blockIdx.x / heads;
+    size_t index = (size_t)blockIdx.x * attention_head_dim + d;
+    float a = q[index], b = k[index];
+    const size_t angle = (size_t)token * attention_head_dim + (d & ~1);
+    normalize_qk_rope(a, b, scratch, qw[d], kw[d], cosine[angle], sine[angle], d, eps);
+    q[index] = a;
+    k[index] = b;
+}
+
+__global__ static void double_gated_add(float *state, const float *projection,
+                                         const float *gate, int hidden, size_t count) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) state[i] += gate[i % hidden] * projection[i];
+}
+
+__global__ static void double_dequantize_gate(float *gate, const int32_t *accum,
+                                               const float *row_scale, const float *weight_scale,
+                                               int mlp, size_t count) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) gate[i] = (float)accum[i] * row_scale[i / mlp] * weight_scale[i % mlp];
+}
+
+__global__ static void double_swiglu(float *gate, const int32_t *up,
+                                      const float *row_scale, const float *weight_scale,
+                                      int mlp, size_t count) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const float u = (float)up[i] * row_scale[i / mlp] * weight_scale[i % mlp];
+        gate[i] = swiglu_value(gate[i], u);
+    }
+}
+
+static int double_attention_projection(float *out, const float *input, const uint16_t *host_weights,
+                                        int rows, int hidden, float *weights, uint16_t *packed,
+                                        size_t count, size_t packed_bytes) {
+    return upload_weights(weights, packed, host_weights, count, packed_bytes) &&
+           project_f32(out, input, weights, rows, hidden, hidden);
+}
+
+static int double_ffn(float *state, float *norm, float *gate, char *scratch,
+                       const iris_cuda_double_stream_t &data, const float *mod,
+                       int hidden, int mlp, float eps) {
+    const int rows = data.rows;
+    const size_t gate_count = (size_t)rows * mlp;
+    const size_t state_count = (size_t)rows * hidden;
+    const auto in = int8_projection_buffers(scratch, rows, hidden, mlp);
+    const auto out = int8_projection_buffers(scratch, rows, mlp, hidden);
+    double_adaln<<<rows, softmax_threads, 0, stream>>>(norm, state, mod, hidden, eps);
+    if (cudaGetLastError() != cudaSuccess ||
+        !project_int8_device(norm, data.mlp_input, data.mlp_input_scales, rows, hidden, mlp, in))
+        return 0;
+    double_dequantize_gate<<<(gate_count + 255) / 256, 256, 0, stream>>>(
+        gate, in.accum, in.row_scale, in.weight_scale, mlp, gate_count);
+    if (cudaGetLastError() != cudaSuccess ||
+        !project_int8_device(norm, data.mlp_input + (size_t)hidden * mlp,
+                              data.mlp_input_scales + mlp, rows, hidden, mlp, in))
+        return 0;
+    double_swiglu<<<(gate_count + 255) / 256, 256, 0, stream>>>(
+        gate, in.accum, in.row_scale, in.weight_scale, mlp, gate_count);
+    if (cudaGetLastError() != cudaSuccess ||
+        !project_int8_device(gate, data.mlp_output, data.mlp_output_scales, rows, mlp, hidden, out))
+        return 0;
+    dequantize_int8_result<<<(state_count + 255) / 256, 256, 0, stream>>>(
+        out.accum, out.row_scale, out.weight_scale, hidden, state_count);
+    if (cudaGetLastError() != cudaSuccess) return 0;
+    double_gated_add<<<(state_count + 255) / 256, 256, 0, stream>>>(
+        state, (const float *)out.accum, mod + 2 * hidden, hidden, state_count);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_stream_t *text,
+                                 const iris_cuda_double_stream_t *image,
+                                 int heads, int dim, int mlp, float eps) {
+    if (!iris_cuda_offload_available() || !attention_enabled || !joint_attention_enabled ||
+        heads < 1 || dim != attention_head_dim || mlp < 1) return 0;
+    const int hidden = heads * dim;
+    const int seq = text->rows + image->rows;
+    const int rows_max = text->rows > image->rows ? text->rows : image->rows;
+    const iris_cuda_double_stream_t *parts[] = {text, image};
+    for (const auto *part : parts) {
+        if (!int8_project_eligible(part->rows, hidden, mlp) ||
+            !int8_project_eligible(part->rows, mlp, hidden) ||
+            !part->state || !part->mod || !part->cosine || !part->sine ||
+            !part->q || !part->k || !part->v || !part->attention_out ||
+            !part->norm_q || !part->norm_k || !part->mlp_input || !part->mlp_output ||
+            !part->mlp_input_scales || !part->mlp_output_scales ||
+            (double)part->rows * hidden * hidden < 2147483648.0)
+            return 0;
+    }
+
+    const size_t matrix_elements = (size_t)seq * hidden;
+    const size_t matrix_bytes = align_bytes(matrix_elements * sizeof(float));
+    const size_t norm_bytes = align_bytes((size_t)rows_max * hidden * sizeof(float));
+    const size_t mod_bytes = align_bytes((size_t)12 * hidden * sizeof(float));
+    const size_t score_row = (size_t)heads * seq;
+    const int tile = attention_tile(seq, score_row * sizeof(float), 32 * mib);
+    if (!tile) return 0;
+    const size_t rope_elements = (size_t)seq * dim;
+    const size_t attention_bytes = align_bytes(
+        (4 * matrix_elements + tile * score_row + 2 * rope_elements + 4 * dim) * sizeof(float));
+    const size_t gate_bytes = align_bytes((size_t)rows_max * mlp * sizeof(float));
+    const size_t middle_bytes = gate_bytes > attention_bytes ? gate_bytes : attention_bytes;
+    const size_t weight_count = (size_t)hidden * hidden;
+    const size_t bf16_bytes = weight_count * sizeof(uint16_t);
+    const size_t packed_bytes = bf16_bytes < staging_limit ? bf16_bytes : staging_limit;
+    const size_t fp32_scratch = weight_count * sizeof(float) + packed_bytes;
+    const size_t int8_in_scratch = int8_projection_bytes(rows_max, hidden, mlp);
+    const size_t int8_out_scratch = int8_projection_bytes(rows_max, mlp, hidden);
+    size_t projection_bytes = int8_in_scratch > int8_out_scratch ? int8_in_scratch : int8_out_scratch;
+    if (fp32_scratch > projection_bytes) projection_bytes = fp32_scratch;
+    const size_t bytes = matrix_bytes + norm_bytes + mod_bytes + middle_bytes + projection_bytes;
+    const size_t int8_bytes = (size_t)mlp * hidden;
+    const size_t largest_upload = int8_bytes > bf16_bytes ? int8_bytes : bf16_bytes;
+    const size_t pin_bytes = largest_upload < staging_limit ? largest_upload : staging_limit;
+    if (bytes > workspace_limit) return 0;
+    if (!prepare(bytes, pin_bytes)) {
+        free_workspace();
+        cudaGetLastError();
+        return 0;
+    }
+
+    // Both streams share the normalization and projection buffers.
+    char *base = (char *)workspace;
+    float *state = (float *)base;
+    float *norm = (float *)(base + matrix_bytes);
+    float *mod = (float *)(base + matrix_bytes + norm_bytes);
+    float *q = (float *)(base + matrix_bytes + norm_bytes + mod_bytes);
+    float *k = q + matrix_elements;
+    float *v = k + matrix_elements;
+    float *result = v + matrix_elements;
+    float *scores = result + matrix_elements;
+    float *cosine = scores + tile * score_row;
+    float *sine = cosine + rope_elements;
+    float *norm_weights = sine + rope_elements;
+    char *scratch = (char *)q + middle_bytes;
+    float *weights = (float *)scratch;
+    uint16_t *packed = (uint16_t *)(weights + weight_count);
+
+    for (int part = 0; part < 2; part++) {
+        const auto &data = *parts[part];
+        const size_t first = part ? text->rows : 0;
+        const size_t offset = first * hidden;
+        const size_t rope_offset = first * dim;
+        const size_t rope_bytes = (size_t)data.rows * dim * sizeof(float);
+        float *part_mod = mod + (size_t)part * 6 * hidden;
+        float *qw = norm_weights + part * 2 * dim;
+        float *kw = qw + dim;
+        if (!upload_f32(state + offset, data.state, (size_t)data.rows * hidden * sizeof(float)) ||
+            !upload_f32(part_mod, data.mod, (size_t)6 * hidden * sizeof(float)) ||
+            !upload_f32(cosine + rope_offset, data.cosine, rope_bytes) ||
+            !upload_f32(sine + rope_offset, data.sine, rope_bytes) ||
+            !upload_f32(qw, data.norm_q, dim * sizeof(float)) ||
+            !upload_f32(kw, data.norm_k, dim * sizeof(float)))
+            goto failed;
+        double_adaln<<<data.rows, softmax_threads, 0, stream>>>(norm, state + offset, part_mod, hidden, eps);
+        if (cudaGetLastError() != cudaSuccess ||
+            !double_attention_projection(q + offset, norm, data.q, data.rows, hidden,
+                                        weights, packed, weight_count, packed_bytes) ||
+            !double_attention_projection(k + offset, norm, data.k, data.rows, hidden,
+                                        weights, packed, weight_count, packed_bytes) ||
+            !double_attention_projection(v + offset, norm, data.v, data.rows, hidden,
+                                        weights, packed, weight_count, packed_bytes))
+            goto failed;
+        double_qk_rope<<<data.rows * heads, dim, 0, stream>>>(
+            q + offset, k + offset, qw, kw, cosine + rope_offset, sine + rope_offset, heads, eps);
+        if (cudaGetLastError() != cudaSuccess) goto failed;
+    }
+
+    if (!device_attention(result, q, k, v, scores, seq, heads, dim, tile, 1.0f / sqrtf((float)dim)))
+        goto failed;
+    interleave_heads<<<(matrix_elements + 255) / 256, 256, 0, stream>>>(q, result, seq, heads, dim, matrix_elements);
+    if (cudaGetLastError() != cudaSuccess) goto failed;
+    for (int part = 0; part < 2; part++) {
+        const auto &data = *parts[part];
+        const size_t first = part ? text->rows : 0;
+        const size_t offset = first * hidden;
+        const size_t count = (size_t)data.rows * hidden;
+        if (!double_attention_projection(norm, q + offset, data.attention_out, data.rows, hidden,
+                                         weights, packed, weight_count, packed_bytes))
+            goto failed;
+        double_gated_add<<<(count + 255) / 256, 256, 0, stream>>>(
+            state + offset, norm, mod + (part * 6 + 2) * hidden, hidden, count);
+        if (cudaGetLastError() != cudaSuccess) goto failed;
+    }
+
+    // Joint attention and its output projections are finished. Reuse that arena for the MLP.
+    if (!double_ffn(state, norm, q, scratch, *text, mod + 3 * hidden, hidden, mlp, eps) ||
+        !double_ffn(state + (size_t)text->rows * hidden, norm, q, scratch, *image,
+                    mod + 9 * hidden, hidden, mlp, eps) ||
+        cudaMemcpyAsync(host_result, state, matrix_elements * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess)
+        goto failed;
+
+    projections += 8;
+    int8_projections += 6;
+    joint_attention_calls++;
+    resident_double_blocks++;
     return 1;
 
 failed:

@@ -2163,6 +2163,52 @@ static void swiglu_ffn_bf16(float *out, const float *x,
  * Double-Stream Block (MM-DiT)
  * ======================================================================== */
 
+#ifdef USE_CUDA_OFFLOAD
+static int read_int8_projection(const iris_transformer_flux_t *tf, const char *name,
+                               int in_dim, int weight_rows,
+                               const int8_t **packed, const float **scales);
+
+static int read_double_block_mlp(const iris_transformer_flux_t *tf, ptrdiff_t index,
+                                 const char *stream, iris_cuda_double_stream_t *p,
+                                 int hidden, int mlp) {
+    char name[256];
+    snprintf(name, sizeof(name), "transformer_blocks.%td.%s.linear_in.weight", index, stream);
+    if (!read_int8_projection(tf, name, hidden, 2 * mlp, &p->mlp_input, &p->mlp_input_scales))
+        return 0;
+    snprintf(name, sizeof(name), "transformer_blocks.%td.%s.linear_out.weight", index, stream);
+    return read_int8_projection(tf, name, mlp, hidden, &p->mlp_output, &p->mlp_output_scales);
+}
+
+static int double_block_resident(float *img_hidden, float *txt_hidden,
+                                const double_block_t *block,
+                                const float *img_mod, const float *txt_mod,
+                                const float *img_cos, const float *img_sin,
+                                const float *txt_cos, const float *txt_sin,
+                                int img_seq, int txt_seq, iris_transformer_flux_t *tf) {
+    iris_cuda_double_stream_t image = {
+        .state = img_hidden, .mod = img_mod, .cosine = img_cos, .sine = img_sin,
+        .norm_q = block->img_norm_q_weight, .norm_k = block->img_norm_k_weight,
+        .q = block->img_q_weight_bf16, .k = block->img_k_weight_bf16, .v = block->img_v_weight_bf16,
+        .attention_out = block->img_proj_weight_bf16, .rows = img_seq,
+    };
+    iris_cuda_double_stream_t text = {
+        .state = txt_hidden, .mod = txt_mod, .cosine = txt_cos, .sine = txt_sin,
+        .norm_q = block->txt_norm_q_weight, .norm_k = block->txt_norm_k_weight,
+        .q = block->txt_q_weight_bf16, .k = block->txt_k_weight_bf16, .v = block->txt_v_weight_bf16,
+        .attention_out = block->txt_proj_weight_bf16, .rows = txt_seq,
+    };
+    ptrdiff_t index = block - tf->double_blocks;
+    int hidden = tf->hidden_size, mlp = tf->mlp_hidden;
+    if (!read_double_block_mlp(tf, index, "ff", &image, hidden, mlp) ||
+        !read_double_block_mlp(tf, index, "ff_context", &text, hidden, mlp) ||
+        !iris_cuda_offload_double_block(tf->work1, &text, &image, tf->num_heads, tf->head_dim, mlp, 1e-6f))
+        return 0;
+    memcpy(txt_hidden, tf->work1, (size_t)txt_seq * hidden * sizeof(float));
+    memcpy(img_hidden, tf->work1 + (size_t)txt_seq * hidden, (size_t)img_seq * hidden * sizeof(float));
+    return 1;
+}
+#endif
+
 /* One MM-DiT (Multi-Modal DiT) double block. Processes image and text as
  * separate streams with their own Q/K/V projections, but performs joint
  * attention (K and V are concatenated from both streams so each modality
@@ -2177,6 +2223,13 @@ static void double_block_forward(float *img_hidden, float *txt_hidden,
                                  const float *txt_rope_cos, const float *txt_rope_sin,
                                  int img_seq, int txt_seq,
                                  iris_transformer_flux_t *tf) {
+#ifdef USE_CUDA_OFFLOAD
+    if (tf->int8_weights &&
+        double_block_resident(img_hidden, txt_hidden, block, img_mod, txt_mod,
+                              img_rope_cos, img_rope_sin, txt_rope_cos, txt_rope_sin,
+                              img_seq, txt_seq, tf))
+        return;
+#endif
     int hidden = tf->hidden_size;
     int heads = tf->num_heads;
     int head_dim = tf->head_dim;

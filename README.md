@@ -295,7 +295,7 @@ These runtime controls apply to the hybrid build. The defaults are suitable for 
 | `IRIS_CUDA_OFFLOAD_MIB` | Sets the GPU workspace budget in MiB. Default is 640. |
 | `IRIS_CUDA_OFFLOAD=0` | Runs on OpenBLAS alone. Useful for comparing CPU and hybrid runs with the same binary. |
 | `IRIS_CUDA_ATTENTION=0` | Keeps transformer attention on CPU. |
-| `IRIS_CUDA_JOINT_ATTENTION=0` | Keeps double-block attention on CPU. |
+| `IRIS_CUDA_JOINT_ATTENTION=0` | Uses separate double-block operations and keeps joint attention on CPU. |
 | `IRIS_CUDA_SINGLE_BLOCK=0` | Uses separate operations for single blocks, including CPU SwiGLU with an INT8 sidecar. |
 | `IRIS_CUDA_VAE=0` | Keeps VAE decoding on CPU. |
 | `IRIS_CUDA_INT8_WEIGHTS` | Selects an optional INT8 sidecar. See [Quantization](#quantization). |
@@ -304,7 +304,7 @@ These runtime controls apply to the hybrid build. The defaults are suitable for 
 
 The hybrid build supports opt-in INT8 weights for FLUX.2 single-block projections. INT8 can improve speed and change image details. Keep the original BF16 checkpoint for the rest of the model and for fallback, and leave the memory-mapped loader enabled.
 
-With the INT8 sidecar selected, CUDA keeps single-block intermediates on the GPU through attention, SwiGLU, and the output projection when the workspace fits. If the resident block is unavailable, Iris Lite uses separate projections with GPU SwiGLU where possible. GPU rounding can change same-seed image details. Set `IRIS_CUDA_SINGLE_BLOCK=0` to use separate operations and CPU SwiGLU.
+With the INT8 sidecar selected, CUDA keeps single-block intermediates on the GPU through attention, SwiGLU, and the output projection when the workspace fits. If the resident block is unavailable, Iris Lite uses separate projections with GPU SwiGLU where possible. An expanded sidecar made with `--double-mlp` also enables GPU-resident double blocks when the workspace fits. GPU rounding can change same-seed image details. Set `IRIS_CUDA_SINGLE_BLOCK=0` to use separate single-block operations and CPU SwiGLU.
 
 ```bash
 make iris-quantize
