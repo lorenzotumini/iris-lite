@@ -930,14 +930,44 @@ __global__ static void double_swiglu(float *gate, const int32_t *up,
     }
 }
 
-static int double_attention_projection(float *out, const float *input, const uint16_t *host_weights,
-                                        int rows, int hidden, float *weights, uint16_t *packed,
-                                        size_t count, size_t packed_bytes) {
+static int double_project_bf16(float *out, const float *input, const uint16_t *host_weights,
+                               int rows, int in, int channels, char *scratch) {
+    const size_t count = (size_t)in * channels;
+    const size_t bytes = count * sizeof(uint16_t);
+    const size_t packed_bytes = bytes < staging_limit ? bytes : staging_limit;
+    float *weights = (float *)scratch;
+    uint16_t *packed = (uint16_t *)(weights + count);
     return upload_weights(weights, packed, host_weights, count, packed_bytes) &&
-           project_f32(out, input, weights, rows, hidden, hidden);
+           project_f32(out, input, weights, rows, in, channels);
 }
 
-static int double_ffn(float *state, float *norm, float *gate, char *scratch,
+__global__ static void double_swiglu_f32(float *gate, const float *up, size_t count) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) gate[i] = swiglu_value(gate[i], up[i]);
+}
+
+static int double_ffn_bf16(float *state, float *norm, float *gate, char *scratch,
+                            const iris_cuda_double_stream_t &data, const float *mod,
+                            int hidden, int mlp, float eps) {
+    const int rows = data.rows;
+    const size_t gate_count = (size_t)rows * mlp;
+    const size_t state_count = (size_t)rows * hidden;
+    float *up = gate + gate_count;
+    double_adaln<<<rows, softmax_threads, 0, stream>>>(norm, state, mod, hidden, eps);
+    if (cudaGetLastError() != cudaSuccess ||
+        !double_project_bf16(gate, norm, data.mlp_gate_bf16, rows, hidden, mlp, scratch) ||
+        !double_project_bf16(up, norm, data.mlp_up_bf16, rows, hidden, mlp, scratch))
+        return 0;
+    double_swiglu_f32<<<(gate_count + 255) / 256, 256, 0, stream>>>(gate, up, gate_count);
+    if (cudaGetLastError() != cudaSuccess ||
+        !double_project_bf16(norm, gate, data.mlp_down_bf16, rows, mlp, hidden, scratch))
+        return 0;
+    double_gated_add<<<(state_count + 255) / 256, 256, 0, stream>>>(
+        state, norm, mod + 2 * hidden, hidden, state_count);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static int double_ffn_int8(float *state, float *norm, float *gate, char *scratch,
                        const iris_cuda_double_stream_t &data, const float *mod,
                        int hidden, int mlp, float eps) {
     const int rows = data.rows;
@@ -977,17 +1007,26 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
     const int seq = text->rows + image->rows;
     const int rows_max = text->rows > image->rows ? text->rows : image->rows;
     const iris_cuda_double_stream_t *parts[] = {text, image};
+    const bool int8_mlp = text->mlp_input != nullptr;
     for (const auto *part : parts) {
-        if (!int8_project_eligible(part->rows, hidden, mlp) ||
-            !int8_project_eligible(part->rows, mlp, hidden) ||
+        if (part->rows < 256 ||
             !part->state || !part->mod || !part->cosine || !part->sine ||
             !part->q || !part->k || !part->v || !part->attention_out ||
-            !part->norm_q || !part->norm_k || !part->mlp_input || !part->mlp_output ||
-            !part->mlp_input_scales || !part->mlp_output_scales ||
+            !part->norm_q || !part->norm_k ||
             (double)part->rows * hidden * hidden < 2147483648.0)
             return 0;
+        if (int8_mlp) {
+            if (!int8_project_eligible(part->rows, hidden, mlp) ||
+                !int8_project_eligible(part->rows, mlp, hidden) ||
+                !part->mlp_input || !part->mlp_output || !part->mlp_input_scales || !part->mlp_output_scales)
+                return 0;
+        } else if (!part->mlp_gate_bf16 || !part->mlp_up_bf16 || !part->mlp_down_bf16 ||
+                   (double)part->rows * hidden * mlp < 2147483648.0) {
+            return 0;
+        }
     }
 
+    const auto ffn = int8_mlp ? double_ffn_int8 : double_ffn_bf16;
     const size_t matrix_elements = (size_t)seq * hidden;
     const size_t matrix_bytes = align_bytes(matrix_elements * sizeof(float));
     const size_t norm_bytes = align_bytes((size_t)rows_max * hidden * sizeof(float));
@@ -998,19 +1037,22 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
     const size_t rope_elements = (size_t)seq * dim;
     const size_t attention_bytes = align_bytes(
         (4 * matrix_elements + tile * score_row + 2 * rope_elements + 4 * dim) * sizeof(float));
-    const size_t gate_bytes = align_bytes((size_t)rows_max * mlp * sizeof(float));
+    const size_t gate_bytes = align_bytes((size_t)rows_max * mlp * sizeof(float) * (int8_mlp ? 1 : 2));
     const size_t middle_bytes = gate_bytes > attention_bytes ? gate_bytes : attention_bytes;
-    const size_t weight_count = (size_t)hidden * hidden;
-    const size_t bf16_bytes = weight_count * sizeof(uint16_t);
+    const size_t attention_weights = (size_t)hidden * hidden;
+    const size_t mlp_weights = (size_t)mlp * hidden;
+    const size_t max_bf16_count = !int8_mlp && mlp_weights > attention_weights ? mlp_weights : attention_weights;
+    const size_t bf16_bytes = max_bf16_count * sizeof(uint16_t);
     const size_t packed_bytes = bf16_bytes < staging_limit ? bf16_bytes : staging_limit;
-    const size_t fp32_scratch = weight_count * sizeof(float) + packed_bytes;
-    const size_t int8_in_scratch = int8_projection_bytes(rows_max, hidden, mlp);
-    const size_t int8_out_scratch = int8_projection_bytes(rows_max, mlp, hidden);
-    size_t projection_bytes = int8_in_scratch > int8_out_scratch ? int8_in_scratch : int8_out_scratch;
-    if (fp32_scratch > projection_bytes) projection_bytes = fp32_scratch;
+    size_t projection_bytes = max_bf16_count * sizeof(float) + packed_bytes;
+    if (int8_mlp) {
+        const size_t input_scratch = int8_projection_bytes(rows_max, hidden, mlp);
+        const size_t output_scratch = int8_projection_bytes(rows_max, mlp, hidden);
+        if (input_scratch > projection_bytes) projection_bytes = input_scratch;
+        if (output_scratch > projection_bytes) projection_bytes = output_scratch;
+    }
     const size_t bytes = matrix_bytes + norm_bytes + mod_bytes + middle_bytes + projection_bytes;
-    const size_t int8_bytes = (size_t)mlp * hidden;
-    const size_t largest_upload = int8_bytes > bf16_bytes ? int8_bytes : bf16_bytes;
+    const size_t largest_upload = int8_mlp && mlp_weights > bf16_bytes ? mlp_weights : bf16_bytes;
     const size_t pin_bytes = largest_upload < staging_limit ? largest_upload : staging_limit;
     if (bytes > workspace_limit) return 0;
     if (!prepare(bytes, pin_bytes)) {
@@ -1033,8 +1075,6 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
     float *sine = cosine + rope_elements;
     float *norm_weights = sine + rope_elements;
     char *scratch = (char *)q + middle_bytes;
-    float *weights = (float *)scratch;
-    uint16_t *packed = (uint16_t *)(weights + weight_count);
 
     for (int part = 0; part < 2; part++) {
         const auto &data = *parts[part];
@@ -1054,12 +1094,9 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
             goto failed;
         double_adaln<<<data.rows, softmax_threads, 0, stream>>>(norm, state + offset, part_mod, hidden, eps);
         if (cudaGetLastError() != cudaSuccess ||
-            !double_attention_projection(q + offset, norm, data.q, data.rows, hidden,
-                                        weights, packed, weight_count, packed_bytes) ||
-            !double_attention_projection(k + offset, norm, data.k, data.rows, hidden,
-                                        weights, packed, weight_count, packed_bytes) ||
-            !double_attention_projection(v + offset, norm, data.v, data.rows, hidden,
-                                        weights, packed, weight_count, packed_bytes))
+            !double_project_bf16(q + offset, norm, data.q, data.rows, hidden, hidden, scratch) ||
+            !double_project_bf16(k + offset, norm, data.k, data.rows, hidden, hidden, scratch) ||
+            !double_project_bf16(v + offset, norm, data.v, data.rows, hidden, hidden, scratch))
             goto failed;
         double_qk_rope<<<data.rows * heads, dim, 0, stream>>>(
             q + offset, k + offset, qw, kw, cosine + rope_offset, sine + rope_offset, heads, eps);
@@ -1075,8 +1112,7 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
         const size_t first = part ? text->rows : 0;
         const size_t offset = first * hidden;
         const size_t count = (size_t)data.rows * hidden;
-        if (!double_attention_projection(norm, q + offset, data.attention_out, data.rows, hidden,
-                                         weights, packed, weight_count, packed_bytes))
+        if (!double_project_bf16(norm, q + offset, data.attention_out, data.rows, hidden, hidden, scratch))
             goto failed;
         double_gated_add<<<(count + 255) / 256, 256, 0, stream>>>(
             state + offset, norm, mod + (part * 6 + 2) * hidden, hidden, count);
@@ -1084,15 +1120,15 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
     }
 
     // Joint attention and its output projections are finished. Reuse that arena for the MLP.
-    if (!double_ffn(state, norm, q, scratch, *text, mod + 3 * hidden, hidden, mlp, eps) ||
-        !double_ffn(state + (size_t)text->rows * hidden, norm, q, scratch, *image,
+    if (!ffn(state, norm, q, scratch, *text, mod + 3 * hidden, hidden, mlp, eps) ||
+        !ffn(state + (size_t)text->rows * hidden, norm, q, scratch, *image,
                     mod + 9 * hidden, hidden, mlp, eps) ||
         cudaMemcpyAsync(host_result, state, matrix_elements * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
         cudaStreamSynchronize(stream) != cudaSuccess)
         goto failed;
 
-    projections += 8;
-    int8_projections += 6;
+    projections += int8_mlp ? 8 : 14;
+    if (int8_mlp) int8_projections += 6;
     joint_attention_calls++;
     resident_double_blocks++;
     return 1;

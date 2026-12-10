@@ -289,6 +289,7 @@ The device backend keeps weights resident when there is room and streams them wh
 `make cuda-offload` defaults to `GPU_ARCH=sm_61` for Pascal and needs a Pascal-compatible toolkit such as CUDA 12.4 for that target. It uses CUDA for large projections in the FLUX.2 pipeline, eligible transformer attention, and large VAE decoder convolutions. Eligible FP32 single blocks keep intermediates on the GPU. Operations fall back to separate CUDA or CPU execution when needed.
 
 These runtime controls apply to the hybrid build. The defaults are suitable for a first run.
+CUDA keeps the single- and double-block activations on the GPU with the original BF16 weights and FP32 GEMMs when the workspace fits.
 
 | Setting | Effect |
 | --- | --- |

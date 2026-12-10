@@ -59,6 +59,7 @@ typedef struct {
     const float *state, *mod, *cosine, *sine;
     const float *norm_q, *norm_k;
     const uint16_t *q, *k, *v, *attention_out;
+    const uint16_t *mlp_gate_bf16, *mlp_up_bf16, *mlp_down_bf16;
     const int8_t *mlp_input, *mlp_output;
     const float *mlp_input_scales, *mlp_output_scales;
     int rows;

@@ -1320,6 +1320,43 @@ passed. The workspace probe at 190 MiB rejected the resident double
 block and completed the separate INT8 projection. Logs are in
 `~/iris-lite-laptop/flux2-double-merge.beIG1x`.
 
+#### FP32 GPU-resident double blocks on the MX330
+
+This experiment used the original BF16 weights and FP32 GEMMs for
+both modes. The resident double block reused the INT8 block's CUDA
+schedule and tiled joint attention. It streamed gate, up, and down
+weights one projection at a time and widened them in shared scratch.
+The block workspace layout required about 275.56 MiB at 512×512.
+Single blocks already used the resident FP32 path in both modes.
+
+The 512×512 bookshop prompt used seed 56, saved embeddings, four Euler
+steps, and four OpenBLAS threads. Fresh processes ran baseline,
+resident, resident, baseline in order. Wall times start from saved
+embeddings. All four runs used 444 CUDA FP32 projections and 80
+resident single blocks. The resident runs also used all 20 resident
+double blocks.
+
+| Pair | Double blocks, baseline / resident | Denoise, baseline / resident | Wall, baseline / resident |
+|---|---:|---:|---:|
+| First | 27.67 / 17.37 s | 103.82 / 88.69 s | 123.47 / 110.67 s |
+| Second | 27.71 / 19.57 s | 104.46 / 90.27 s | 123.31 / 114.70 s |
+
+Denoising saved 14.66 s (14.1%) on average. Double blocks accounted
+for 9.22 s of that difference. Both modes reached a 655 MiB sampled
+GPU peak and 608.0 MiB of explicit shared workspace. Peak host RSS
+averaged 10.17 GiB in the baseline and 10.69 GiB with resident double
+blocks. The two runs within each mode matched byte for byte. Across
+modes, 550 of 786,432 RGB channel values differed, each by one level
+out of 255. This comparison used one prompt and seed.
+
+The integrated FP32 path passed all three FLUX.2 regressions. The
+260 MiB workspace probe rejected the resident double block and
+completed the separate FP32 projection. The integrated INT8 path
+reproduced its previous benchmark PNG byte for byte.
+
+Scripts, timing logs, and images are in
+`~/iris-lite-laptop/flux2-fp32-resident-double.oLhRHK`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against

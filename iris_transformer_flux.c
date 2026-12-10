@@ -2199,9 +2199,19 @@ static int double_block_resident(float *img_hidden, float *txt_hidden,
     };
     ptrdiff_t index = block - tf->double_blocks;
     int hidden = tf->hidden_size, mlp = tf->mlp_hidden;
-    if (!read_double_block_mlp(tf, index, "ff", &image, hidden, mlp) ||
-        !read_double_block_mlp(tf, index, "ff_context", &text, hidden, mlp) ||
-        !iris_cuda_offload_double_block(tf->work1, &text, &image, tf->num_heads, tf->head_dim, mlp, 1e-6f))
+    if (tf->int8_weights) {
+        if (!read_double_block_mlp(tf, index, "ff", &image, hidden, mlp) ||
+            !read_double_block_mlp(tf, index, "ff_context", &text, hidden, mlp))
+            return 0;
+    } else {
+        image.mlp_gate_bf16 = block->img_mlp_gate_weight_bf16;
+        image.mlp_up_bf16 = block->img_mlp_up_weight_bf16;
+        image.mlp_down_bf16 = block->img_mlp_down_weight_bf16;
+        text.mlp_gate_bf16 = block->txt_mlp_gate_weight_bf16;
+        text.mlp_up_bf16 = block->txt_mlp_up_weight_bf16;
+        text.mlp_down_bf16 = block->txt_mlp_down_weight_bf16;
+    }
+    if (!iris_cuda_offload_double_block(tf->work1, &text, &image, tf->num_heads, tf->head_dim, mlp, 1e-6f))
         return 0;
     memcpy(txt_hidden, tf->work1, (size_t)txt_seq * hidden * sizeof(float));
     memcpy(img_hidden, tf->work1 + (size_t)txt_seq * hidden, (size_t)img_seq * hidden * sizeof(float));
@@ -2224,7 +2234,7 @@ static void double_block_forward(float *img_hidden, float *txt_hidden,
                                  int img_seq, int txt_seq,
                                  iris_transformer_flux_t *tf) {
 #ifdef USE_CUDA_OFFLOAD
-    if (tf->int8_weights &&
+    if (tf->use_bf16 &&
         double_block_resident(img_hidden, txt_hidden, block, img_mod, txt_mod,
                               img_rope_cos, img_rope_sin, txt_rope_cos, txt_rope_sin,
                               img_seq, txt_seq, tf))
