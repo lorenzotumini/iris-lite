@@ -3501,13 +3501,18 @@ static int int8_projection(const iris_transformer_flux_t *tf, const char *name, 
                                         scales + first_row, seq, in_dim, out_dim, qkv_cols);
 }
 
-static int single_block_int8_resident(iris_transformer_flux_t *tf, const single_block_t *block,
-                               float *out, const float *norm,
-                               const float *txt_cos, const float *txt_sin,
-                               const float *img_cos, const float *img_sin,
-                               int seq, int img_offset, int heads, int head_dim,
-                               int mlp, float eps) {
-    const int hidden = heads * head_dim;
+static int single_block_cuda(iris_transformer_flux_t *tf, const single_block_t *block,
+                             float *out, const float *activation,
+                             const float *txt_cos, const float *txt_sin,
+                             const float *img_cos, const float *img_sin,
+                             int seq, int txt_seq, float eps, const iris_cuda_single_chain_t *chain) {
+    const int heads = tf->num_heads, dim = tf->head_dim, mlp = tf->mlp_hidden;
+    if (!tf->int8_weights)
+        return iris_cuda_offload_single_block(out, activation, block->qkv_mlp_weight_bf16,
+                                              block->proj_mlp_weight_bf16, block->norm_q_weight,
+                                              block->norm_k_weight, txt_cos, txt_sin, img_cos, img_sin,
+                                              seq, txt_seq, heads, dim, mlp, eps, chain);
+    const int hidden = heads * dim;
     char name[256];
     const int8_t *input, *output;
     const float *input_scales, *output_scales;
@@ -3518,9 +3523,40 @@ static int single_block_int8_resident(iris_transformer_flux_t *tf, const single_
     snprintf(name, sizeof(name), "single_transformer_blocks.%td.attn.to_out.weight", index);
     if (!read_int8_projection(tf, name, hidden + mlp, hidden, &output, &output_scales))
         return 0;
-    return iris_cuda_offload_single_block_int8(out, norm, input, input_scales, output, output_scales,
-                                        block->norm_q_weight, block->norm_k_weight, txt_cos, txt_sin,
-                                        img_cos, img_sin, seq, img_offset, heads, head_dim, mlp, eps);
+    return iris_cuda_offload_single_block_int8(out, activation, input, input_scales, output, output_scales,
+                                              block->norm_q_weight, block->norm_k_weight, txt_cos, txt_sin,
+                                              img_cos, img_sin, seq, txt_seq, heads, dim, mlp, eps, chain);
+}
+
+static int single_blocks_cuda(float *state, const float *t_emb,
+                              const float *img_cos, const float *img_sin,
+                              const float *txt_cos, const float *txt_sin,
+                              int seq, int txt_seq, iris_transformer_flux_t *tf) {
+    if (tf->num_single_layers < 2 || !iris_cuda_offload_single_chain_available()) return 0;
+    const int hidden = tf->hidden_size, mlp = tf->mlp_hidden;
+    float *mod = tf->work2 + (size_t)seq * (3 * hidden + 2 * mlp);
+    for (int i = 0; i < hidden; i++) {
+        float x = t_emb[i];
+        tf->t_emb_silu[i] = x / (1.0f + expf(-x));
+    }
+    iris_linear_nobias(mod, tf->t_emb_silu, tf->adaln_single_weight, 1, hidden, 3 * hidden);
+
+    /* Commit the result only when the full sequence succeeds, so a failed
+     * chain can restart from the original host state. */
+    for (int i = 0; i < tf->num_single_layers; i++) {
+        single_block_t *block = &tf->single_blocks[i];
+        if (tf->use_mmap && !block->qkv_mlp_weight && !block->qkv_mlp_weight_bf16)
+            load_single_block_weights(block, tf->sf_files, tf->num_sf_files, i, hidden, mlp, tf->use_bf16);
+        const iris_cuda_single_chain_t chain = { mod, i == 0, i == tf->num_single_layers - 1 };
+        int ok = single_block_cuda(tf, block, tf->work1, state, txt_cos, txt_sin, img_cos, img_sin,
+                                   seq, txt_seq, 1e-6f, &chain);
+        if (tf->use_mmap) free_single_block_weights(block);
+        if (!ok) return 0;
+        if (iris_substep_callback)
+            iris_substep_callback(IRIS_SUBSTEP_SINGLE_BLOCK, i, tf->num_single_layers);
+    }
+    memcpy(state, tf->work1, (size_t)seq * hidden * sizeof(float));
+    return 1;
 }
 
 #endif
@@ -3579,15 +3615,8 @@ static void single_block_forward(float *hidden, const single_block_t *block,
 
 #ifdef USE_CUDA_OFFLOAD
     float *cuda_out = tf->single_attn_out;
-    int resident = tf->int8_weights
-        ? single_block_int8_resident(tf, block, cuda_out, norm, txt_rope_cos, txt_rope_sin,
-                                     img_rope_cos, img_rope_sin, seq, img_offset, heads,
-                                     head_dim, mlp_hidden, eps)
-        : iris_cuda_offload_single_block(cuda_out, norm, block->qkv_mlp_weight_bf16,
-                                        block->proj_mlp_weight_bf16, block->norm_q_weight,
-                                        block->norm_k_weight, txt_rope_cos, txt_rope_sin,
-                                        img_rope_cos, img_rope_sin, seq, img_offset, heads,
-                                        head_dim, mlp_hidden, eps);
+    int resident = single_block_cuda(tf, block, cuda_out, norm, txt_rope_cos, txt_rope_sin,
+                                     img_rope_cos, img_rope_sin, seq, img_offset, eps, NULL);
     if (resident) {
         double projection_end = prof_get_time();
         prof_single_cuda += projection_end - _t1;
@@ -3705,6 +3734,46 @@ static void single_block_forward(float *hidden, const single_block_t *block,
     prof_single_gated_add += _t8 - _t7;
 
     /* No free - using pre-allocated buffers */
+}
+
+static void single_blocks_forward(float *state, const float *t_emb,
+                                  const float *img_cos, const float *img_sin,
+                                  const float *txt_cos, const float *txt_sin,
+                                  int seq, int txt_seq, iris_transformer_flux_t *tf,
+                                  int with_references) {
+    (void)with_references;
+#ifdef USE_CUDA_OFFLOAD
+#ifdef DEBUG_SINGLE_BLOCK
+    if (with_references)
+#endif
+    if (single_blocks_cuda(state, t_emb, img_cos, img_sin, txt_cos, txt_sin, seq, txt_seq, tf))
+        return;
+#endif
+    for (int i = 0; i < tf->num_single_layers; i++) {
+        single_block_t *block = &tf->single_blocks[i];
+        if (tf->use_mmap && !block->qkv_mlp_weight && !block->qkv_mlp_weight_bf16)
+            load_single_block_weights(block, tf->sf_files, tf->num_sf_files, i,
+                                      tf->hidden_size, tf->mlp_hidden, tf->use_bf16);
+#ifdef USE_METAL
+        if (with_references ||
+            !single_block_forward_gpu(state, block, t_emb, tf->adaln_single_weight,
+                                      img_cos, img_sin, txt_cos, txt_sin, seq, txt_seq, tf))
+#endif
+            single_block_forward(state, block, t_emb, tf->adaln_single_weight,
+                                 img_cos, img_sin, txt_cos, txt_sin, seq, txt_seq, tf);
+        if (tf->use_mmap) free_single_block_weights(block);
+        if (iris_substep_callback)
+            iris_substep_callback(IRIS_SUBSTEP_SINGLE_BLOCK, i, tf->num_single_layers);
+
+#ifdef DEBUG_SINGLE_BLOCK
+        if (!with_references && (i == 0 || i == 9 || i == 19)) {
+            float *img_part = state + (size_t)txt_seq * tf->hidden_size;
+            fprintf(stderr, "[SGL%d] img_hidden[0,0,:5]: ", i);
+            for (int d = 0; d < 5; d++) fprintf(stderr, "%.6f ", img_part[d]);
+            fprintf(stderr, "\n");
+        }
+#endif
+    }
 }
 
 typedef struct {
@@ -4489,43 +4558,8 @@ float *iris_transformer_forward_flux(iris_transformer_flux_t *tf,
     /* Fall back to per-block GPU/CPU path if both bf16 and f32 chained paths failed */
     if (!bf16_path_ok && !gpu_chained_ok) {
 #endif
-        for (int i = 0; i < tf->num_single_layers; i++) {
-            /* In mmap mode, load block weights on-demand and free after use */
-            if (tf->use_mmap && tf->single_blocks[i].qkv_mlp_weight == NULL
-                             && tf->single_blocks[i].qkv_mlp_weight_bf16 == NULL) {
-                load_single_block_weights(&tf->single_blocks[i], tf->sf_files, tf->num_sf_files, i,
-                                          tf->hidden_size, tf->mlp_hidden, tf->use_bf16);
-            }
-#ifdef USE_METAL
-            /* Try GPU-optimized path first */
-            if (!single_block_forward_gpu(concat_hidden, &tf->single_blocks[i],
-                                          t_emb, tf->adaln_single_weight,
-                                          img_rope_cos, img_rope_sin,
-                                          txt_rope_cos, txt_rope_sin,
-                                          total_seq, txt_seq, tf))
-#endif
-            {
-                /* Fall back to CPU path */
-                single_block_forward(concat_hidden, &tf->single_blocks[i],
-                                     t_emb, tf->adaln_single_weight,
-                                     img_rope_cos, img_rope_sin,
-                                     txt_rope_cos, txt_rope_sin,
-                                     total_seq, txt_seq, tf);  /* txt_seq is the offset to image */
-            }
-            if (tf->use_mmap) free_single_block_weights(&tf->single_blocks[i]);
-            if (iris_substep_callback)
-                iris_substep_callback(IRIS_SUBSTEP_SINGLE_BLOCK, i, tf->num_single_layers);
-
-#ifdef DEBUG_SINGLE_BLOCK
-            if (i == 0 || i == 9 || i == 19) {
-                /* Print image portion (starts at txt_seq offset) */
-                float *img_part = concat_hidden + txt_seq * hidden;
-                fprintf(stderr, "[SGL%d] img_hidden[0,0,:5]: ", i);
-                for (int d = 0; d < 5; d++) fprintf(stderr, "%.6f ", img_part[d]);
-                fprintf(stderr, "\n");
-            }
-#endif
-        }
+        single_blocks_forward(concat_hidden, t_emb, img_rope_cos, img_rope_sin,
+                              txt_rope_cos, txt_rope_sin, total_seq, txt_seq, tf, 0);
 #ifdef USE_METAL
     }
 #endif
@@ -4768,24 +4802,8 @@ float *iris_transformer_forward_refs_flux(iris_transformer_flux_t *tf,
     memcpy(concat_hidden + txt_seq * hidden, combined_hidden, combined_img_seq * hidden * sizeof(float));
     free(combined_hidden);
 
-    /* Single blocks */
-    for (int i = 0; i < tf->num_single_layers; i++) {
-        if (tf->use_mmap) {
-            load_single_block_weights(&tf->single_blocks[i], tf->sf_files, tf->num_sf_files, i,
-                                      tf->hidden_size, tf->mlp_hidden, tf->use_bf16);
-        }
-        single_block_forward(concat_hidden, &tf->single_blocks[i],
-                             t_emb, tf->adaln_single_weight,
-                             combined_rope_cos, combined_rope_sin,
-                             txt_rope_cos, txt_rope_sin,
-                             total_seq, txt_seq, tf);
-        if (tf->use_mmap) {
-            free_single_block_weights(&tf->single_blocks[i]);
-            /* With direct mmap pointers for bf16, no need to clear caches. */
-        }
-        if (iris_substep_callback)
-            iris_substep_callback(IRIS_SUBSTEP_SINGLE_BLOCK, i, tf->num_single_layers);
-    }
+    single_blocks_forward(concat_hidden, t_emb, combined_rope_cos, combined_rope_sin,
+                          txt_rope_cos, txt_rope_sin, total_seq, txt_seq, tf, 1);
 
     /* Extract ONLY target image hidden states (first img_seq tokens after txt) */
     float *img_hidden = (float *)malloc(img_seq * hidden * sizeof(float));
@@ -5012,23 +5030,8 @@ float *iris_transformer_forward_multirefs_flux(iris_transformer_flux_t *tf,
     memcpy(concat_hidden + txt_seq * hidden, combined_hidden, combined_img_seq * hidden * sizeof(float));
     free(combined_hidden);
 
-    /* Single blocks */
-    for (int i = 0; i < tf->num_single_layers; i++) {
-        if (tf->use_mmap) {
-            load_single_block_weights(&tf->single_blocks[i], tf->sf_files, tf->num_sf_files, i,
-                                      tf->hidden_size, tf->mlp_hidden, tf->use_bf16);
-        }
-        single_block_forward(concat_hidden, &tf->single_blocks[i],
-                             t_emb, tf->adaln_single_weight,
-                             combined_rope_cos, combined_rope_sin,
-                             txt_rope_cos, txt_rope_sin,
-                             total_seq, txt_seq, tf);
-        if (tf->use_mmap) {
-            free_single_block_weights(&tf->single_blocks[i]);
-        }
-        if (iris_substep_callback)
-            iris_substep_callback(IRIS_SUBSTEP_SINGLE_BLOCK, i, tf->num_single_layers);
-    }
+    single_blocks_forward(concat_hidden, t_emb, combined_rope_cos, combined_rope_sin,
+                          txt_rope_cos, txt_rope_sin, total_seq, txt_seq, tf, 1);
 
     /* Extract ONLY target image hidden states */
     float *img_hidden = (float *)malloc(img_seq * hidden * sizeof(float));

@@ -286,10 +286,9 @@ The device backend keeps weights resident when there is room and streams them wh
 
 ### CUDA hybrid offload
 
-`make cuda-offload` defaults to `GPU_ARCH=sm_61` for Pascal and needs a Pascal-compatible toolkit such as CUDA 12.4 for that target. It uses CUDA for large projections in the FLUX.2 pipeline, eligible transformer attention, and large VAE decoder convolutions. Eligible FP32 single blocks keep intermediates on the GPU. Operations fall back to separate CUDA or CPU execution when needed.
+`make cuda-offload` defaults to `GPU_ARCH=sm_61` for Pascal and needs a Pascal-compatible toolkit such as CUDA 12.4 for that target. It uses CUDA for large projections in the FLUX.2 pipeline, eligible transformer attention, and large VAE decoder convolutions. Eligible double blocks keep their activations on the GPU within each block.
 
-These runtime controls apply to the hybrid build. The defaults are suitable for a first run.
-CUDA keeps the single- and double-block activations on the GPU with the original BF16 weights and FP32 GEMMs when the workspace fits.
+The hybrid build keeps activations on the GPU across consecutive single blocks by default when the workspace fits. This applies to FP32 GEMMs with the original BF16 weights and to eligible INT8 sidecars, for both text-to-image and reference-image generation. Reference tokens increase the workspace required. The engine can fall back to one resident block at a time, then to separate CUDA or CPU operations. The verbose log reports completed GPU-resident single-block sequences and peak device workspace.
 
 | Setting | Effect |
 | --- | --- |
@@ -297,6 +296,7 @@ CUDA keeps the single- and double-block activations on the GPU with the original
 | `IRIS_CUDA_OFFLOAD=0` | Runs on OpenBLAS alone. Useful for comparing CPU and hybrid runs with the same binary. |
 | `IRIS_CUDA_ATTENTION=0` | Keeps transformer attention on CPU. |
 | `IRIS_CUDA_JOINT_ATTENTION=0` | Uses separate double-block operations and keeps joint attention on CPU. |
+| `IRIS_CUDA_SINGLE_CHAIN=0` | Uses one resident single block at a time when eligible. |
 | `IRIS_CUDA_SINGLE_BLOCK=0` | Uses separate operations for single blocks, including CPU SwiGLU with an INT8 sidecar. |
 | `IRIS_CUDA_VAE=0` | Keeps VAE decoding on CPU. |
 | `IRIS_CUDA_INT8_WEIGHTS` | Selects an optional INT8 sidecar. See [Quantization](#quantization). |
@@ -305,7 +305,7 @@ CUDA keeps the single- and double-block activations on the GPU with the original
 
 The hybrid build supports opt-in INT8 weights for FLUX.2 single-block projections. INT8 can improve speed and change image details. Keep the original BF16 checkpoint for the rest of the model and for fallback, and leave the memory-mapped loader enabled.
 
-With the INT8 sidecar selected, CUDA keeps single-block intermediates on the GPU through attention, SwiGLU, and the output projection when the workspace fits. If the resident block is unavailable, Iris Lite uses separate projections with GPU SwiGLU where possible. An expanded sidecar made with `--double-mlp` also enables GPU-resident double blocks when the workspace fits. GPU rounding can change same-seed image details. Set `IRIS_CUDA_SINGLE_BLOCK=0` to use separate single-block operations and CPU SwiGLU.
+With the INT8 sidecar selected, CUDA keeps eligible single-block intermediates on the GPU through attention, SwiGLU, and the output projection. If the resident block is unavailable, Iris Lite uses separate projections with GPU SwiGLU where possible. An expanded sidecar made with `--double-mlp` also enables GPU-resident double blocks when the workspace fits. GPU rounding can change same-seed image details.
 
 ```bash
 make iris-quantize

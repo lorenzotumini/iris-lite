@@ -79,15 +79,16 @@ Input-only Q4_K reduced peak host RSS by about 1.57 GiB and shortened denoising 
 
 ### Current bottlenecks on the MX330 baseline
 
-The merged CUDA schedules keep activations on the GPU within each block.
-Each block still takes its input from the CPU and returns its output there.
-The single-block path also does AdaLN and the gated residual on the CPU.
-Keeping the state between single blocks removes 2.67 GiB of activation
-transfers per 512×512 image at four steps. The INT8 prototype also
-moved AdaLN and the residual update to CUDA. Three monitored pairs
-after a warm-up saved 4.07 s in the single blocks, 3.90 s in denoising
-and 4.38 s end to end on average with saved embeddings.
-[CUDA block profiling and chaining](BENCHMARKS.md#cuda-block-profiling-and-single-block-chaining-on-the-mx330)
+The hybrid engine now keeps activations on the GPU across consecutive
+single blocks when the workspace fits. FP32 and eligible INT8 models use
+the same scheduler for text-to-image and reference-image generation.
+Keeping the state between blocks removes 2.67 GiB of activation
+transfers per 512×512 text-to-image generation at four steps. Three
+monitored INT8 pairs saved 3.90 s in denoising and 4.38 s end to end on
+average with saved embeddings. Extra reference tokens raise workspace
+requirements. Double blocks keep their activations on the GPU within
+each block.
+[Integrated CUDA schedule](BENCHMARKS.md#default-cuda-single-block-chaining-for-text-and-reference-images)
 
 | Resource | Current status |
 |---|---|

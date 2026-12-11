@@ -1460,6 +1460,62 @@ are in `~/iris-lite-laptop/flux2-block-boundary-rerun.RQ62Q4`.
 The original timing and profiling data are in
 `~/iris-lite-laptop/flux2-block-boundary.BlDRlC`.
 
+#### Default CUDA single-block chaining for text and reference images
+
+The hybrid engine uses one single-block scheduler for text-to-image,
+single-reference, and multi-reference generation. The scheduler uses the
+existing FP32 GEMMs with weights widened from BF16 or the existing INT8
+projections, according to the loaded model and sidecar. It retains the state
+and shared modulation vector on CUDA across the sequence. A failed chain
+restarts from the original host state using the per-block schedule.
+
+The 512×512 text-to-image checks used the bookshop prompt, seed 56, saved
+embeddings, four steps, and four OpenBLAS threads. The baseline uses
+`IRIS_CUDA_SINGLE_CHAIN=0` on the same binary.
+
+| Projection path | Single blocks, baseline / chained | Denoise, baseline / chained | Wall, baseline / chained | Sampled peak VRAM, baseline / chained |
+|---|---:|---:|---:|---:|
+| Expanded INT8 | 36.93 / 29.91 s | 50.66 / 42.37 s | 67.35 / 57.70 s | 599 / 599 MiB |
+| FP32 | 74.68 / 64.74 s | 94.64 / 85.56 s | 107.86 / 106.89 s | 655 / 681 MiB |
+
+These are individual integration pairs. The monitored INT8 pairs above give
+the repeatable speed estimate. In the FP32 pair, the peak device workspace
+rose from 608 to 626 MiB under the 640 MiB default cap, and VAE decode varied
+from 10.8 to 17.1 s. The FP32 image changed by one level out of 255 in 382
+of 786,432 RGB channel values. Both INT8 images matched their respective
+prototype PNGs byte for byte.
+
+The 256×256 editing checks used the regression's 256×256 reference and
+four steps. Both precisions kept the full single-block sequence on CUDA
+in all four steps. The two-reference checks used two 256×256 references
+and completed both chains in their two-step runs.
+
+| Projection path | Single-reference denoise, baseline / chained | Single-reference workspace, baseline / chained | Two-reference workspace, chained |
+|---|---:|---:|---:|
+| Expanded INT8 | 33.61 / 30.08 s | 276.1 / 288.1 MiB | 339.9 MiB |
+| FP32 | 72.22 / 76.54 s | 524.0 / 536.0 MiB | 581.0 MiB |
+
+The FP32 chained edit had a 30.32 s second step, compared with 22.34 s
+in the baseline. GPU utilization reached 50% or higher in 44% of its
+samples, compared with 58% in the baseline. Its other three steps were
+each faster. A reverse-order repeat took 69.18 s with per-block
+execution and 59.17 s with chaining, and each mode reproduced its
+previous PNG byte for byte. Across modes, 82 RGB channel values
+differed by one level out of 255. Available Windows memory fell to
+about 4.0 GiB in the recorded GPU runs, and WSL swap usage reached
+about 292 MiB.
+
+At 512×512, the 384 MiB INT8 and 616 MiB FP32 cap probes used the
+per-block CUDA fallback for all 80 single blocks. The FP32 PNG matched
+the per-block baseline byte for byte. In the INT8 probe two VAE
+convolutions also fell back, and 14 RGB channel values differed by one
+level out of 255.
+
+All three FLUX.2 regressions passed with expanded INT8 and separately
+with FP32. The CPU-only OpenBLAS build passed the quick test.
+Integration logs and images are in
+`~/iris-lite-laptop/flux2-single-chain-merge.L88Lb0`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against
