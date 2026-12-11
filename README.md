@@ -411,10 +411,10 @@ pip install huggingface_hub && python download_model.py zimage-turbo
 
 ## How Fast Is It?
 
-- **Hybrid offload on a 2 GiB laptop GPU.** Four-step 512×512 FLUX.2 Klein 4B runs with GPU-resident single-block intermediates took about 120–126 seconds wall time across two measured prompts. [Laptop benchmarks](BENCHMARKS.md#mx330-laptop-benchmarks)
-- **Device CUDA on an 8 GiB GPU.** A four-step 1024×1024 FLUX.2 Klein 4B run completed in 10.7 seconds reported total time with 6.48 GiB peak sampled VRAM. The same integration study also measured Z-Image Turbo BF16 and a 16 GiB configuration. [CUDA integration benchmarks](BENCHMARKS.md#integration-on-2026-11-29)
+- **Hybrid offload on a 2 GiB laptop GPU.** Four-step 512×512 FLUX.2 Klein 4B runs with within-block single-block GPU activation residency took about 120–126 seconds wall time across two measured prompts (and ~57–65 s with expanded INT8, double-block residency, and across-block single-block chaining). [Laptop baseline](docs/mx330-baseline-and-setup.md) · [Block residency & chaining](docs/block-residency-and-chaining.md)
+- **Device CUDA on an 8 GiB GPU.** A four-step 1024×1024 FLUX.2 Klein 4B run completed in 10.7 seconds reported total time with 6.48 GiB peak sampled VRAM. The same integration study also measured Z-Image Turbo BF16 and a 16 GiB configuration. [CUDA integration benchmarks](docs/historical-comparisons.md#device-cuda-integration-on-8-gib-and-16-gib-gpus-2026-11-29)
 
-These measurements use different systems and workloads. See the benchmark logs for the full setup and CPU comparisons, and the [low-memory roadmap](LOW_MEMORY_ROADMAP.md) for current priorities.
+These measurements use different systems and workloads. See the [chronological benchmark index](BENCHMARKS.md) for the full series, and the [low-memory roadmap and system map](LOW_MEMORY_ROADMAP.md) for current coverage and priorities.
 
 ### Historical upstream Apple Silicon benchmarks
 

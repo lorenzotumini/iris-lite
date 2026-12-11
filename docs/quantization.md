@@ -1,0 +1,162 @@
+# Quantization experiments (INT8, GGUF, and 4-bit Q4_K)
+
+This document covers weight quantization experiments on the MX330 laptop for FLUX.2 Klein 4B, comparing Iris Lite INT8 sidecars, `stable-diffusion.cpp` GGUF models, and 4-bit (`Q4_K`) kernels.
+
+- [INT8 single-block projections](#int8-single-block-projections)
+- [INT8 double-block MLP projections (`--double-mlp`)](#int8-double-block-mlp-projections)
+- [Four-step FLUX.2 GGUF comparison (`stable-diffusion.cpp`)](#four-step-flux2-gguf-comparison)
+- [Fixed-precision VRAM controls (residency vs. lower-bit weights)](#fixed-precision-vram-controls)
+- [Full-size 4-bit MLP projection microbenchmark](#full-size-4-bit-mlp-projection-microbenchmark)
+- [Q4_K placement in within-block resident single blocks](#q4_k-placement-in-within-block-resident-single-blocks)
+
+---
+
+## INT8 single-block projections
+
+`iris-quantize` prequantizes each weight row to INT8 with a separate FP32 scale, tying the sidecar to the source safetensors identity. During inference, CUDA uploads the INT8 weights and scales, quantizes activations per row on-device, runs `cublasGemmEx` with INT32 accumulation, and rescales to FP32.
+
+### Standalone single-block projection benchmark (1,536 rows, 1 warmup + 7 calls)
+
+| Projection | BF16 upload + FP32 GEMM | INT8 full projection | FP32 / INT8 explicit workspace |
+|---|---:|---:|---:|
+| Fused QKV + MLP (`3072 → 27648`) | 513.7 ms | 262.9 ms | 536.0 / 265.6 MiB |
+| Output (`12288 → 3072`) | 240.4 ms | 128.2 ms | 266.0 / 144.0 MiB |
+
+Relative L2 error vs. FP32 was 1.11%–2.18% across the 5 fused components and 3.23% for the output projection. Packing all 40 single-block matrices took 24 s on the laptop (`iris-quantize`), occupying **2.29 GiB** (2,342.4 MiB in pilot).
+
+### Full 512×512 comparison (4 steps, 4 OpenBLAS threads, pre-resident single blocks)
+
+| Prompt and seed | FP32 wall | INT8 wall | FP32 / INT8 denoise | Mean abs RGB diff |
+|---|---:|---:|---:|---:|
+| Apple, 123 | 135.43 s | 108.31 s | 104.93 / 83.06 s | 6.09 / 255 |
+| Violin maker, 914 | 142.26 s | 105.86 s | 105.74 / 74.77 s | 6.79 / 255 |
+| Rainy city, 56 | 145.53 s | 108.79 s | 113.94 / 74.15 s | 8.64 / 255 |
+
+Single-block INT8 (160 INT8 projections + 419 FP32 CUDA projections) cut average wall time by **24%** at the same **599 MiB** sampled peak VRAM (550.3 MiB explicit workspace).
+
+---
+
+## INT8 double-block MLP projections
+
+`iris-quantize --double-mlp` additionally packs the 20 image and text double-block MLP weights (60 matrices total, **3.11 GiB** on disk, packed in 28 s on the laptop). Attention projections remain BF16/FP32.
+
+512×512 comparison (4 steps, 4 OpenBLAS threads, pre-resident blocks):
+
+| Prompt and seed | Single-block INT8 | Expanded INT8 | Double-block time, single / expanded | Mean abs RGB diff |
+|---|---:|---:|---:|---:|
+| Apple, 123 | 104.36 s | 92.97 s | 23.34 / 18.89 s | 6.99 / 255 |
+| Violin maker, 914 | 100.38 s | 92.13 s | 24.54 / 15.22 s | 12.07 / 255 |
+
+Expanded INT8 (280 INT8 projections per image) cut average wall time by **9.6%**, double-block time by **28.8%**, and peak host RSS from 8.83–9.02 GiB down to **8.22–8.23 GiB**, at the same **599 MiB** sampled VRAM peak.
+
+---
+
+## Four-step FLUX.2 GGUF comparison
+
+Compared Iris Lite `eeb6a7e` (expanded INT8, before SwiGLU/resident single blocks) against a local CUDA 12.4 `sm_61` build of `stable-diffusion.cpp` `da1c031` using community FLUX.2 Klein 4B `Q6_K` and `Q4_K_M` GGUF files (same Qwen3 shards and VAE). `sd.cpp` ran CUDA for encoder, denoiser (27 segments), and 256×256 tiled VAE decode, with caps of 1.65 GiB managed GPU and 8 GiB managed host memory.
+
+512×512, 4 Euler steps, 4 CPU threads, fresh processes:
+
+| Prompt and runtime | Wall | Encode | Denoise | Decode | Peak RSS | Sampled peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| Bookshop, Iris Lite expanded INT8 | 94.99 s | 16.0 s | 67.84 s | 9.1 s | 7.93 GiB | 599 MiB |
+| Bookshop, sd.cpp Q6_K | 77.24 s | 11.49 s | 43.88 s | 15.21 s | 6.32 GiB | 1,155 MiB |
+| Bookshop, sd.cpp Q4_K_M | 70.76 s | 10.71 s | 37.71 s | 15.05 s | 6.32 GiB | 1,161 MiB |
+| Violin maker, Iris Lite expanded INT8 | 94.26 s | 13.9 s | 63.75 s | 13.1 s | 7.73 GiB | 599 MiB |
+| Violin maker, sd.cpp Q6_K | 77.97 s | 11.59 s | 43.63 s | 15.12 s | 5.75 GiB | 1,153 MiB |
+| Violin maker, sd.cpp Q4_K_M | 72.01 s | 10.89 s | 38.29 s | 15.20 s | 6.31 GiB | 1,161 MiB |
+
+`sd.cpp` cut wall time by **18.0%** (`Q6_K`) and **24.6%** (`Q4_K_M`) vs. pre-resident Iris Lite expanded INT8, with ~1.6–2.0 GiB lower RSS and **~1.9×** higher sampled VRAM (~1,155–1,161 MiB vs. 599 MiB). With a tighter 0.60 GiB managed cap, `sd.cpp` failed CUDA Qwen3 encoding and needed CPU encoding (118.25 s wall, 1,079 MiB peak VRAM). Archive: `~/iris-lite-laptop/flux2-gguf.SINNux`.
+
+---
+
+## Fixed-precision VRAM controls
+
+Controlled experiment (`f80b94e`, bookshop 512×512, seed 56, 4 steps) isolating **weight residency/VRAM caps** from **weight precision**:
+
+1. **`sd.cpp Q4_K_M` placement & managed cap** (2,186 MiB first-eval uploads, 27 segments):
+
+| Parameter placement and managed GPU cap | Denoise (runs) | Wall (runs) | Peak VRAM, denoise / full run |
+|---|---:|---:|---:|
+| Disk-backed, 0.85 GiB | 38.90 / 41.47 s | 68.77 / 69.37 s | 1,009 / 1,079 MiB |
+| Disk-backed, 1.65 GiB | 41.16 / 41.19 s | 68.42 / 68.84 s | 1,161 / 1,161 MiB |
+| CUDA denoiser parameters, 0.85 GiB | 38.42 s | 77.55 s | 1,021 / 1,117 MiB |
+| CUDA denoiser parameters, 1.65 GiB | 37.01 / 38.75 s | 64.53 / 74.11 s | 1,161 / 1,405 MiB |
+
+Requesting CUDA denoiser parameter residency at 1.65 GiB saved **3.30 s** of denoising on average (GPU utilization 81–86% → ~95%) at the cost of a higher VAE decode peak (1,405 MiB).
+
+2. **Iris Lite VRAM weight caching across steps — BF16 and expanded INT8 (Dropped):**
+
+   * **BF16 weight caching** (512×512 apple, seed 123, 4 steps, 4 OpenBLAS threads, mapped BF16 single-block weights, cache freed before decode):
+
+   | BF16 cache budget | Wall | Denoise | Cache used | Cache hits | Upload avoided | Sampled peak VRAM |
+   |---|---:|---:|---:|---:|---:|---:|
+   | 0 MiB | 136.67 s | 104.72 s | 0 MiB | 0 | 0 MiB | 599 MiB |
+   | 512 MiB | 139.65 s | 108.26 s | 468 MiB | 12 | 1,404 MiB | 1,051 MiB |
+   | 1,024 MiB | 140.04 s | 107.23 s | 846 MiB | 24 | 2,538 MiB | 1,429 MiB |
+   | 1,024 MiB (repeat) | 138.95 s | 108.60 s | 846 MiB | 24 | 2,538 MiB | 1,429 MiB |
+   | 0 MiB (repeat) | 138.03 s | 107.02 s | 0 MiB | 0 | 0 MiB | 599 MiB |
+
+   * **Expanded INT8 weight caching** (saved embeddings, 280 INT8 projections, cache freed before decode):
+
+   | INT8 cache cap | Denoise (2 runs) | Wall (2 runs) | Peak VRAM, denoise / full run | Retained weights | Uploads skipped |
+   |---|---:|---:|---:|---:|---:|
+   | 0 MiB | 64.18 / 64.33 s | 77.06 / 77.00 s | 313 / 599 MiB | 0 MiB | 0 MiB |
+   | 512 MiB | 63.79 / 63.62 s | 76.51 / 76.41 s | 817 / 817 MiB | 486.49 MiB | 1,459.48 MiB |
+   | 1,024 MiB | 65.17 / 64.20 s | 77.88 / 77.18 s | 1,191 / 1,191 MiB | 846.83 MiB | 2,540.50 MiB |
+
+   **Decision:** Dropped in both precisions—retaining up to 846.83 MiB skipped ~2.5 GiB of uploads but gave no speed gain in BF16 and saved **at most 0.55 s** in INT8 (while slowing down at 1,024 MiB and consuming +504 to +878 MiB of VRAM).
+
+3. **Shared BF16 checkpoint comparison** (matching 7,751,089,152 payload bytes across both engines):
+
+| Engine (BF16 weights) | Denoise | Wall | Peak VRAM, denoise | Peak RSS |
+|---|---:|---:|---:|---:|
+| Iris Lite (saved embeddings) | 98.36 s | 112.47 s | 655 MiB | 10.63 GiB |
+| sd.cpp (CUDA encoding) | 95.43 s | 126.34 s | 1,255 MiB | 8.25 GiB |
+
+At equal BF16 precision, denoising differed by only **2.93 s**, whereas switching `sd.cpp` from BF16 to `Q4_K_M` cut denoising from **95.43 s to 41.18 s (-57%)** (8,310 MiB → 2,186 MiB first-eval uploads). This proved the speedup comes from lower-bit weights and kernels, not VRAM weight caching. Archive: `~/iris-lite-laptop/flux2-vram-control.0ceUr3`.
+
+---
+
+## Full-size 4-bit MLP projection microbenchmark
+
+Tested the first single block's MLP gate + up projection (`3072 → 18432`, 1,536 rows, 3 fresh processes × 9 timed calls, pooled medians) comparing Iris Lite INT8 (`75f618e`), 4-bit symmetric groups of 64 unpacked to INT8 on CUDA, and direct `ggml` `Q4_K` CUDA `mmq` (`sm_61`):
+
+| Weights and execution | Wall | Host weight staging | Weight upload | Compute | Output download | Weight payload | Explicit / sampled peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Iris Lite INT8 | 179.75 ms | 6.95 ms | 18.77 ms | 106.93 ms | 39.49 ms | 54.07 MiB | 184.58 / 233 MiB |
+| 4-bit groups of 64, unpack to INT8 | 168.25 ms | 3.38 ms | 9.98 ms | 110.06 ms | 39.28 ms | 28.76 MiB | 213.26 / 261 MiB |
+| Direct Q4_K | 161.02 ms | 3.61 ms | 10.51 ms | 100.05 ms | 39.91 ms | 30.38 MiB | 156.38 / 211 MiB |
+
+| Weights and execution | Gate rel L2 | Up rel L2 | SwiGLU output rel L2 |
+|---|---:|---:|---:|
+| Iris Lite INT8 | 1.98% | 2.18% | 5.71% |
+| 4-bit groups of 64, unpack to INT8 | 8.21% | 9.10% | 16.40% |
+| Direct Q4_K | 5.28% | 5.87% | 10.27% |
+
+Direct `Q4_K` cut wall time by **10.4%**, weight payload by **43.8%**, and sampled VRAM by **22 MiB** vs. INT8. **4-bit unpack-to-INT8 was dropped:** unpacking 4-bit groups to INT8 on-device cost ~3.05 ms, used 28 MiB more VRAM than INT8, and nearly tripled SwiGLU L2 error (`16.40%` vs. `5.71%`). Archive: `~/iris-lite-laptop/flux2-4bit-mlp.4qNpnN`.
+
+---
+
+## Q4_K placement in within-block resident single blocks
+
+Tested `ggml` `Q4_K` (`5db9ef6`, `sm_61`) inside the within-block resident single-block schedule (`05ba58d`, before across-block chaining) on all 20 single blocks (80 calls). `Q4_K` payloads were **45.56 MiB** per input matrix and **20.25 MiB** per output matrix (vs. ~81 MiB and ~36 MiB in INT8).
+
+512×512, saved embeddings, 4 steps, 4 OpenBLAS threads:
+
+| Prompt and weight placement | Denoise | CUDA single blocks | Wall | Peak VRAM, denoise / full | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Bookshop, INT8 (run 1) | 53.91 s | 33.09 s | 67.28 s | 421 / 599 MiB | 7.91 GiB |
+| Bookshop, Q4_K output | 50.54 s | 30.45 s | 62.00 s | 555 / 599 MiB | 7.22 GiB |
+| Bookshop, Q4_K input | 49.48 s | 31.46 s | 65.76 s | 565 / 599 MiB | 6.34 GiB |
+| Bookshop, INT8 (run 2) | 49.52 s | 31.59 s | 63.96 s | 421 / 599 MiB | 7.91 GiB |
+| Bookshop, Q4_K input + output | 51.23 s | 30.82 s | 63.68 s | 693 / 693 MiB | 5.63 GiB |
+| Violin maker, Q4_K input | 49.38 s | 29.24 s | 64.37 s | 565 / 599 MiB | 6.34 GiB |
+| Violin maker, Q4_K output | 51.84 s | 31.55 s | 64.21 s | 561 / 599 MiB | 7.22 GiB |
+| Violin maker, INT8 | 52.33 s | 31.54 s | 64.24 s | 421 / 599 MiB | 7.91 GiB |
+
+- **Input-only `Q4_K`** gave the shortest denoising time on both prompts (2.23–2.94 s faster than resident INT8) and cut peak host RSS by **~1.57 GiB** (7.91 → 6.34 GiB), while wall time stayed about even.
+- **Both input and output `Q4_K`** cut host RSS further to **5.63 GiB**, but the scratch two-format adapter's separate graph buffers raised peak VRAM to **693 MiB** and slowed denoising slightly vs. input-only `Q4_K`.
+- Bookshop `OPEN` remained legible across all runs. Mean absolute RGB diffs vs. resident INT8 were 9.86/255 and 13.62/255 (output-only `Q4_K`), and 15.77/255 and 17.69/255 (input-only `Q4_K`).
+
+Archive: `~/iris-lite-laptop/flux2-resident-q4k.c40mlb`.

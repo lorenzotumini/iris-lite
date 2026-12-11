@@ -1,0 +1,203 @@
+# Transformer attention, within-block residency, and across-block chaining
+
+This document tracks GPU execution improvements for FLUX.2 single and double transformer blocks on the MX330 laptop. See [LOW_MEMORY_ROADMAP.md](../LOW_MEMORY_ROADMAP.md#terminology) for the distinction between *within-block residency*, *across-block chaining*, and *weight caching*.
+
+- [Tiled FP32 single-block attention](#tiled-fp32-single-block-attention)
+- [Tiled FP32 joint attention](#tiled-fp32-joint-attention)
+- [Chained INT8 single-block SwiGLU](#chained-int8-single-block-swiglu)
+- [Within-block activation residency — Single blocks](#within-block-activation-residency--single-blocks)
+- [Within-block activation residency — Double blocks](#within-block-activation-residency--double-blocks)
+- [Across-block chaining — Single blocks & CUDA event profiling](#across-block-chaining--single-blocks--cuda-event-profiling)
+- [Dropped and superseded transformer trials](#dropped-and-superseded-transformer-trials)
+
+---
+
+## Tiled FP32 single-block attention
+
+Enabled by default (`IRIS_CUDA_ATTENTION=0` disables). Runs FLUX.2 single-block self-attention on GPU using strided batched FP32 `cublasSgemm` and a row-wise softmax kernel, tiling queries to cap the score buffer at 32 MiB and reusing the projection workspace.
+
+Tested at 384×384 (apple prompt, seed 123, 4 steps, 4 OpenBLAS threads) in alternating CPU, GPU, GPU, CPU order:
+
+| Single-block attention | Wall | Denoise | Single-block attention time | Peak RSS | Sampled peak VRAM |
+|---|---:|---:|---:|---:|---:|
+| CPU | 136.50 s | 102.45 s | 20.87 s | 10.49 GiB | 531 MiB |
+| MX330 | 121.95 s | 80.54 s | 4.44 s | 10.65 GiB | 531 MiB |
+| MX330 | 125.47 s | 81.52 s | 6.40 s | 10.73 GiB | 531 MiB |
+| CPU | 139.27 s | 101.38 s | 20.42 s | 10.75 GiB | 531 MiB |
+
+GPU attention cut average wall time by **10%** and denoising by **20%** across 80 calls (483.5 MiB explicit workspace). Max absolute error vs. OpenBLAS at 1,088 tokens / 24 heads was `1.2e-7`; 72 of 442,368 RGB channel values differed by 1/255.
+
+---
+
+## Tiled FP32 joint attention
+
+Enabled by default (`IRIS_CUDA_JOINT_ATTENTION=0` disables). Uses the same tiled attention kernel for double-stream blocks, packing text and image queries consecutively.
+
+Tested at 512×512 (apple prompt, seed 123, 4 steps, 4 OpenBLAS threads):
+
+| Joint attention device | Wall | Denoise | Double blocks | Joint attention time | Sampled peak VRAM |
+|---|---:|---:|---:|---:|---:|
+| CPU | 159.86 s | 127.94 s | 46.89 s | 20.77 s | 599 MiB |
+| MX330 | 138.85 s | 110.35 s | 22.43 s | 2.09 s | 599 MiB |
+| MX330 | 138.22 s | 109.54 s | 22.51 s | 2.14 s | 599 MiB |
+| CPU | 146.46 s | 115.42 s | 30.70 s | 10.89 s | 599 MiB |
+
+GPU joint attention cut average full generation by **14.6 s** (20 calls, 550.3 MiB explicit workspace, max absolute error `1.5e-7` vs. OpenBLAS at 1,536 tokens, 334/786,432 channels differed by 1/255).
+
+---
+
+## Chained INT8 single-block SwiGLU
+
+Integrated as the fallback when the within-block resident schedule is disabled (`IRIS_CUDA_SINGLE_BLOCK=0` selects separate projections with CPU SwiGLU). A CUDA epilogue dequantizes Q, K, and V and runs the CPU's SwiGLU approximation on the gate and up rows, packing the compact `[Q, K, V, SwiGLU]` output into the idle input workspace and shrinking the fused projection download at 512×512 from 162 MiB to 108 MiB (avoiding 4,320 MiB of downloads per image).
+
+Tested at 512×512 with saved embeddings, 4 steps, 4 OpenBLAS threads (`6fd663a` scratch):
+
+| Prompt | Baseline denoise | Chained SwiGLU denoise | Baseline wall | Chained SwiGLU wall |
+|---|---:|---:|---:|---:|
+| Bookshop, seed 56, pair 1 | 65.84 s | 59.71 s | 78.62 s | 71.31 s |
+| Bookshop, seed 56, pair 2 | 62.37 s | 59.99 s | 75.16 s | 72.33 s |
+| Violin maker, seed 914 | 63.22 s | 59.57 s | 75.62 s | 72.60 s |
+
+Average denoising fell by **4.05 s (6.3%)** at 599 MiB peak whole-run VRAM (313 → 319 MiB denoising VRAM, 550.3 MiB explicit workspace). Local gated MLP output differed by `5.98e-8` relative L2 (`3.81e-6` max abs); cross-mode mean absolute RGB difference was 5.57/255 (bookshop) and 13.56/255 (violin maker). Archive: `~/iris-lite-laptop/flux2-int8-swiglu.mYGTdZ`.
+
+---
+
+## Within-block activation residency — Single blocks
+
+Keeps activations on CUDA from the input projection through Q/K normalization, RoPE, tiled attention, SwiGLU, and the output projection, reusing the projection weight scratch for attention. (Host AdaLN and final gated residual remain on CPU unless across-block chaining is also active.)
+
+### FP32 single blocks (`ccb99fd`)
+
+Streams BF16 weights and widens them to FP32 in shared scratch.
+
+- **Isolated single block (1,536 × 3,072, 10 paired rounds):** Median latency fell from **900.1 ms** (878.5–926.5 ms) to **745.8 ms** (724.8–787.6 ms), median paired saving **144.0 ms**. Relative L2 error vs. existing hybrid was `8.88e-8`.
+- **Full 512×512 images (4 steps, 4 OpenBLAS threads, INT8 off):**
+
+| Prompt (512×512) | Existing hybrid wall / denoise / single | Within-block resident wall / denoise / single | Explicit workspace | Sampled peak VRAM |
+|---|---:|---:|---:|---:|
+| Apple, seed 123 | 131.99 / 107.20 / 82.62 s | 120.37 / 90.16 / 68.25 s | 550.3 → 608.0 MiB | 599 → 655 MiB |
+| Violin maker, seed 914 | 147.53 / 119.94 / 92.45 s | 125.94 / 94.51 / 69.57 s | 550.3 → 608.0 MiB | 599 → 655 MiB |
+
+Single-block time fell by **14.38 s** (apple) and **22.88 s** (violin maker), with 286 and 954 of 786,432 RGB values changing by 1/255. With a 580 MiB workspace cap, it fell back cleanly to separate operations.
+
+### Quantized (INT8 & mixed INT8/BF16) single blocks (`496ff0b` / `05ba58d` / `36889b0`)
+
+Uses the same resident block schedule and attention stage with streamed INT8 weights (enabled by default when both INT8 projections exist and workspace fits). Tested at 512×512 with saved embeddings (baseline already chained INT8 SwiGLU):
+
+| Weight configuration and prompt | Baseline denoise | Resident denoise | Baseline wall | Resident wall |
+|---|---:|---:|---:|---:|
+| INT8, bookshop, pair 1 | 62.97 s | 49.82 s | 75.11 s | 61.43 s |
+| INT8, bookshop, pair 2 | 61.01 s | 50.16 s | 74.82 s | 61.72 s |
+| INT8, violin maker | 71.58 s | 52.23 s | 85.80 s | 67.24 s |
+| INT8 input + BF16 output, bookshop | 71.86 s | 60.17 s | 86.55 s | 76.81 s |
+
+- Bookshop INT8 pairs averaged a **12.00 s (19.4%)** denoising gain; the mixed INT8-input/BF16-output control saved **11.68 s (16.3%)**.
+- Block workspace was **373.61 MiB** (374.00 MiB mixed); denoising VRAM rose from 319 to **421 MiB**, while whole-run peak stayed at **599 MiB**.
+- Mean absolute RGB diffs vs. chained-SwiGLU baseline were 5.05/255 (bookshop), 9.06/255 (violin maker), and 3.05/255 (mixed control). Archive: `~/iris-lite-laptop/flux2-resident-int8.crHMsI`.
+- *(Note: `Q4_K` placement inside within-block resident single blocks is documented in [quantization.md](quantization.md#q4_k-placement-in-within-block-resident-single-blocks).)*
+
+---
+
+## Within-block activation residency — Double blocks
+
+Keeps both text and image streams on CUDA from the first AdaLN through QKV projections, QK-norm, RoPE, tiled joint attention, attention output projections, gated residuals, and both MLPs. Streams BF16 attention weights and either expanded INT8 MLP weights (`75b3eb8`) or BF16/FP32 MLP weights (`ff8396a`).
+
+### Expanded INT8 MLPs + BF16 attention (`36889b0` → `4fc922e` → `75b3eb8`)
+
+512×512, saved embeddings, 4 steps, 4 OpenBLAS threads (baseline already used resident INT8 single blocks):
+
+| Prompt | Double blocks, baseline / resident | Denoise, baseline / resident | Wall, baseline / resident |
+|---|---:|---:|---:|
+| Bookshop, seed 56, pair 1 | 17.55 / 11.05 s | 53.09 / 44.97 s | 66.27 / 58.17 s |
+| Bookshop, seed 56, pair 2 | 18.89 / 11.95 s | 56.63 / 49.13 s | 72.49 / 64.60 s |
+| Violin maker, seed 914 | 18.64 / 11.99 s | 57.10 / 50.28 s | 71.86 / 64.76 s |
+
+Saved **6.70 s (36.5%)** in double blocks and **7.48 s (13.5%)** in denoising on average, using **201.60 MiB** of block workspace (421 MiB denoising peak, **599 MiB** whole-run peak, host RSS dropped from 7.91 to **7.73 GiB**). Relative L2 error after the first double block was 0.034% (image) and 0.0052% (text); cross-mode mean absolute RGB diffs were 6.73/255 (bookshop) and 12.69/255 (violin maker). In the `75b3eb8` integration check, bookshop denoising fell from 54.14 s to 45.75 s (190 MiB cap fell back cleanly). Archives: `~/iris-lite-laptop/flux2-resident-double.kgFItn`, `~/iris-lite-laptop/flux2-double-merge.beIG1x`.
+
+### FP32 double blocks (`ff8396a`)
+
+512×512 bookshop, seed 56, saved embeddings, 4 steps, 4 OpenBLAS threads (444 FP32 projections, 80 resident single blocks):
+
+| Pair | Double blocks, baseline / resident | Denoise, baseline / resident | Wall, baseline / resident |
+|---|---:|---:|---:|
+| First | 27.67 / 17.37 s | 103.82 / 88.69 s | 123.47 / 110.67 s |
+| Second | 27.71 / 19.57 s | 104.46 / 90.27 s | 123.31 / 114.70 s |
+
+Denoising saved **14.66 s (14.1%)** on average (9.22 s in double blocks) using **275.56 MiB** block workspace (655 MiB sampled VRAM peak, 608.0 MiB explicit workspace, 550/786,432 channels differed by 1/255). Archive: `~/iris-lite-laptop/flux2-fp32-resident-double.oLhRHK`.
+
+---
+
+## Across-block chaining — Single blocks & CUDA event profiling
+
+Eliminates the host boundary *between* consecutive single blocks by computing the shared AdaLN modulation once per step and running CUDA AdaLN + gated residual kernels while keeping the 18 MiB `[1536, 3072]` state on GPU across all 20 single blocks (`IRIS_CUDA_SINGLE_CHAIN=0` disables). At 512×512, this removes 19 round-trips per step (2,736 MiB across 4 steps) for 18 MiB + 36 KiB extra workspace.
+
+### Monitored INT8 reruns (`967c5e3` / `121821d`)
+
+512×512, saved embeddings, 4 steps, 4 OpenBLAS threads (baseline already had resident single and double blocks):
+
+| Prompt | Single blocks, baseline / chained | Denoise, baseline / chained | VAE decode, baseline / chained | Wall, baseline / chained |
+|---|---:|---:|---:|---:|
+| Bookshop, seed 56, pair 1 | 34.49 / 30.33 s | 46.76 / 42.81 s | 12.0 / 12.8 s | 62.03 / 57.54 s |
+| Bookshop, seed 56, pair 2 | 34.00 / 29.80 s | 46.25 / 42.43 s | 12.4 / 12.6 s | 60.91 / 57.14 s |
+| Violin maker, seed 914 | 34.04 / 30.20 s | 46.29 / 42.35 s | 12.9 / 12.0 s | 61.27 / 56.38 s |
+
+Saved **4.07 s** in single blocks, **3.90 s (8.4%)** in denoising, and **4.38 s (7.1%)** overall. Sampled denoising VRAM was 421 → **439 MiB** (whole-run peak **599 MiB**, RSS ~7.72–7.73 GiB, zero WSL swap I/O, median GPU clock 1,708 MHz). Mean absolute RGB diffs were 5.93/255 (bookshop) and 6.81/255 (violin maker).
+
+### CUDA event phase profile (bookshop, cumulative across 80 single and 20 double blocks)
+
+*(Host staging overlaps and varies across fresh processes; uninstrumented baseline also spent 2.80 s in CPU single-block AdaLN/modulation and 0.33 s in CPU single-block residual.)*
+
+| Phase | Single, baseline | Single, chained | Double, baseline |
+|---|---:|---:|---:|
+| INT8 GEMMs | 17.95 s | 17.96 s | 3.07 s |
+| FP32 GEMMs | — | — | 3.21 s |
+| Tiled attention | 6.24 s | 6.24 s | 1.57 s |
+| Weight uploads | 3.27 s | 3.28 s | 2.19 s |
+| BF16 widening | — | — | 0.22 s |
+| INT8 activation quantization | 0.37 s | 0.36 s | 0.09 s |
+| Activation and metadata uploads | 0.67 s | 0.16 s | 0.18 s |
+| Activation downloads | 0.69 s | 0.03 s | 0.19 s |
+| Host weight staging | 5.23 s | 2.33 s | 3.51 s |
+
+A control isolating only the host round-trip (both modes using CUDA AdaLN/residual and single modulation per step) measured **30.232 s** chained vs. **31.722 s** with per-block round trips (**1.49 s** transfer + sync saving, byte-identical PNGs). Archives: `~/iris-lite-laptop/flux2-block-boundary-rerun.RQ62Q4`, `~/iris-lite-laptop/flux2-block-boundary.BlDRlC`.
+
+### Default across text and reference routes (`6d860d5`) & unified parameterization (`8bc094b`)
+
+`6d860d5` unified single-block chaining across text-to-image, single-reference, and multi-reference routes and enabled FP32 single-block chaining as well:
+
+| Projection path (bookshop 512×512, saved embeddings) | Single blocks, baseline / chained | Denoise, baseline / chained | Wall, baseline / chained | Sampled peak VRAM, baseline / chained |
+|---|---:|---:|---:|---:|
+| Expanded INT8 | 36.93 / 29.91 s | 50.66 / 42.37 s | 67.35 / 57.70 s | 599 / 599 MiB |
+| FP32 | 74.68 / 64.74 s | 94.64 / 85.56 s | 107.86 / 106.89 s | 655 / 681 MiB |
+
+`8bc094b` subsequently parameterized the CUDA single-block runner (`iris_cuda_offload_single_block` with `iris_cuda_single_block_t`) and unified the FLUX.2 forward pass (`flux_forward_internal`) across txt2img, single-ref img2img, and multi-ref conditioning, passing all 5 FP32 and INT8 FLUX.2 regression tests.
+
+---
+
+## Dropped and superseded transformer trials
+
+### Chained FP32 double-block MLPs (Superseded)
+
+Before full within-block double-block residency, a prototype kept only each double-block MLP (gate/up → SwiGLU → down) on GPU, avoiding ~3.52 GiB of intermediate transfers across 40 calls at 512×512 (4 steps, 4 OpenBLAS threads, INT8 off):
+
+| Prompt and seed | Separate wall | Chained wall | MLP time, separate / chained | Sampled peak VRAM |
+|---|---:|---:|---:|---:|
+| Apple, 123 | 131.53 s | 130.36 s | 13.05 / 14.17 s | 599 MiB |
+| Violin maker, 914 | 133.81 s | 131.99 s | 15.53 / 11.04 s | 599 MiB |
+
+**Decision:** Superseded—saved only 1.17–1.82 s on its own; full [within-block double-block residency](#within-block-activation-residency--double-blocks) replaced it and saved 14.66 s (FP32) / 7.48 s (INT8).
+
+### Prefetching the next single-block projection (Dropped)
+
+Tested a second CUDA stream copying the entire 72 MiB single-block output-projection matrix while the fused input GEMM was in flight (512×512 apple, seed 123, 4 steps, 4 OpenBLAS threads, saved embeddings, 768 MiB workspace cap):
+
+| Metric | Existing chunked upload | Prefetch (2nd stream) |
+|---|---:|---:|
+| Wall time | 105.50 s | 103.93 s |
+| Denoising | 91.97 s | 90.34 s |
+| Single blocks | 70.34 s | 68.39 s |
+| Peak explicit device workspace | 608.0 MiB | 680.0 MiB |
+| Peak sampled GPU memory | 655 MiB | 727 MiB |
+| Additional pinned host staging | 0 MiB | 72 MiB |
+
+Isolated single-block median latency was 733.57 ms (chunked) vs. 735.51 ms (separate-stream prefetch). **Decision:** Dropped—saved only **1.57 s (1.5%)** while costing +72 MiB VRAM and +72 MiB pinned staging. Archive: `~/iris-lite-laptop/flux2-prefetch.QLYp5W`.

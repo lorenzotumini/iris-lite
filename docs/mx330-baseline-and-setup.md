@@ -1,0 +1,190 @@
+# MX330 laptop baseline and hardware setup
+
+This document records the laptop test environment, standalone microbenchmarks, native Windows vs. WSL2 copy measurements, and baseline full-image profiles on the 2 GiB GeForce MX330.
+
+- [Hardware and software environment](#hardware-and-software-environment)
+- [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
+- [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
+- [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
+- [Resolution and thread scaling (256×256 and 384×384)](#resolution-and-thread-scaling-256256-and-384384)
+- [CUDA projection phase breakdown](#cuda-projection-phase-breakdown)
+- [Double-buffered weight upload (Dropped)](#double-buffered-weight-upload-dropped)
+- [Two, three, and four denoising steps](#two-three-and-four-denoising-steps)
+
+---
+
+## Hardware and software environment
+
+Measured starting 2026-11-29. The laptop runs Windows 11 with:
+- **CPU:** Intel Core i7-1065G7 (4 cores, 8 threads)
+- **System RAM:** 24 GiB total (Ubuntu WSL2 exposed ~11 GiB of RAM and OpenBLAS 0.3.26)
+- **Integrated GPU:** Intel Iris Plus Graphics (Vulkan 1.2; DirectML on D3D12 explicitly selecting the Intel unified-memory adapter)
+- **Discrete GPU:** 2 GiB NVIDIA GeForce MX330 (Pascal, compute capability `sm_61`, PCIe 3.0 ×4 maximum reported)
+- **NVIDIA Driver / CUDA:** Native driver 582.66, CUDA toolkit 12.4
+
+---
+
+## FP32 matrix operations
+
+The three shapes are representative of a 256×256 FLUX.2 Klein 4B generation. Each benchmark runs one warmup and reports the median of nine synchronized calls, checking sample outputs against a double-precision dot product. Input and output are FP32; weights are generated in BF16 then widened to the same FP32 values on each backend.
+
+| Projection (rows × input × output) | OpenBLAS FP32, best of 4/8 threads | MX330 resident | MX330 FP32 weight upload | MX330 BF16 upload and widen | MX330 BF16 full round trip | Iris Plus DirectML resident |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3 gate (512 × 2560 × 9728) | 144.6 ms | 36.9 ms | 68.6 ms | 55.2 ms | 64.0 ms | 74.5 ms |
+| FLUX.2 fused input (768 × 3072 × 27648) | 450.7 ms | 194.0 ms | 304.8 ms | 262.9 ms | 286.7 ms | 640.1 ms |
+| FLUX.2 fused output (768 × 12288 × 3072) | 260.9 ms | 82.5 ms | 129.9 ms | 114.9 ms | 127.2 ms | 325.7 ms |
+
+The MX330's full round trip (moving activations and BF16 weights to GPU, widening on-device, running FP32 GEMM, and returning FP32 output) ran **1.6–2.3× faster** than CPU FP32 GEMM on these shapes. The largest projection used ~576 MiB for explicit CUDA buffers. Intel Iris Plus won the Qwen3 projection and lost both FLUX.2 projections with inputs resident, favoring MX330 offload first.
+
+### Reproduce
+
+Use [debug/bench_laptop_gemm.cpp](../debug/bench_laptop_gemm.cpp) (CSV output):
+
+```sh
+# CPU probe in Ubuntu WSL
+g++ -O3 -march=native debug/bench_laptop_gemm.cpp \
+    $(pkg-config --cflags --libs openblas) -o iris-gemm-cpu
+OPENBLAS_NUM_THREADS=4 ./iris-gemm-cpu 9
+OPENBLAS_NUM_THREADS=8 ./iris-gemm-cpu 9
+```
+
+```bat
+:: Windows GPU probes (x64 Visual Studio Developer Command Prompt)
+nvcc -O3 -std=c++17 -arch=sm_61 -x cu debug\bench_laptop_gemm.cpp -lcublas -o iris-gemm-cuda.exe
+iris-gemm-cuda.exe 9
+cl /nologo /O2 /std:c++17 /EHsc /DIRIS_BENCH_DIRECTML debug\bench_laptop_gemm.cpp /Fe:iris-gemm-intel.exe /link d3d12.lib dxgi.lib directml.lib
+iris-gemm-intel.exe 9
+```
+
+(On Visual Studio 2026 with CUDA 12.4, NVCC required `-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH`.)
+
+---
+
+## Native Windows versus WSL2 transfer latency
+
+The same `sm_61` cubin ran through the CUDA driver API on both Windows and Ubuntu WSL2. Using a 64 MiB pinned host buffer and device allocation (range of two run medians, OS order reversed in the second run; 101 small copies and 15 large copies after warmup):
+
+| Pinned CUDA copy | Native Windows | Ubuntu WSL2 |
+|---|---:|---:|
+| 4 KiB host → device | 15–16 µs | 62–77 µs |
+| 4 KiB device → host | 13–14 µs | 44–65 µs |
+| 64 MiB host → device | 2.99–3.03 GB/s | 3.02 GB/s |
+| 64 MiB device → host | 3.15–3.19 GB/s | 3.11–3.14 GB/s |
+
+Sustained PCIe bandwidth (~3.0–3.2 GB/s) matches across native Windows and WSL2, while native Windows has ~4× lower small-copy launch latency. Keep WSL checkpoints on the Linux ext4 filesystem to avoid Windows-mount I/O overhead.
+
+A Windows UCRT64 GCC syntax check on the generic C sources found three blocking files for a native Windows build: `iris_safetensors.c` (`sys/mman.h`), `linenoise.c` (POSIX console), and `terminals.c` (`mkstemps`).
+
+---
+
+## First WSL offload implementation and full-image baseline
+
+`make cuda-offload` builds the OpenBLAS pipeline with selective CUDA offload. Originally, it offloaded mapped BF16 projections with at least 256 rows and ~2.15B MACs within a 640 MiB default explicit workspace limit and a 32 MiB pinned host staging buffer.
+
+```sh
+cuda_root="$HOME/iris-lite-laptop/cuda12-root/usr/local/cuda-12.4"
+export LD_LIBRARY_PATH="$cuda_root/lib64:/usr/lib/wsl/lib"
+make cuda-offload CUDA_HOME="$cuda_root" NVCC="$cuda_root/bin/nvcc"
+```
+
+### Standalone offload dispatch check (`bench_laptop_gemm.cpp` with `-DIRIS_BENCH_OFFLOAD`)
+
+```sh
+g++ -O3 -march=native -DIRIS_BENCH_OFFLOAD debug/bench_laptop_gemm.cpp \
+    iris_kernels.o iris_cuda_offload.o -L"$cuda_root/lib64" \
+    -lcublas -lcudart -lopenblas -o /tmp/iris-gemm-offload
+OPENBLAS_NUM_THREADS=8 /tmp/iris-gemm-offload 5
+OPENBLAS_NUM_THREADS=8 IRIS_CUDA_OFFLOAD=0 /tmp/iris-gemm-offload 5
+OPENBLAS_NUM_THREADS=8 IRIS_CUDA_OFFLOAD_MIB=64 /tmp/iris-gemm-offload 5
+```
+
+| Projection | MX330 in WSL | OpenBLAS in same binary |
+|---|---:|---:|
+| Qwen3 gate | 63.7 ms | 286.3 ms |
+| FLUX.2 fused input | 299.2 ms | 891.9 ms |
+| FLUX.2 fused output | 128.4 ms | 416.9 ms |
+
+Peak explicit device workspace was 446 MiB across 18 projections; a 64 MiB limit forced OpenBLAS fallback.
+
+### First 256×256 full-image baseline (`ba4a548`, 2026-11-29)
+
+FLUX.2 Klein 4B distilled, 256×256, four steps, seed 123, prompt `"A red apple on a wooden table"`, mmap weights, 8 OpenBLAS threads:
+
+| Run | Wall time | Text encoding | Denoising | Decode | Peak process RSS | Peak CUDA workspace |
+|---|---:|---:|---:|---:|---:|---:|
+| MX330 offload | 118.24 s | 22.5 s | 83.76 s | 8.6 s | 9.97 GiB | 446 MiB |
+| CPU OpenBLAS | 192.42 s | 30.0 s | 147.46 s | 11.4 s | 9.79 GiB | — |
+| MX330 offload repeat | 111.59 s | 13.9 s | 86.24 s | 8.4 s | 9.97 GiB | 446 MiB |
+
+Offload completed 579 CUDA projections and cut wall time by **39–42%** vs. CPU (mean absolute RGB diff 0.0030/255, max 1/255). The repeat spent 65.18 s in single blocks (38.66 s in the two large projections, 20.47 s in CPU attention).
+
+---
+
+## Resolution and thread scaling (256×256 and 384×384)
+
+Measured 2026-11-30 (`7d979ff`) with the same checkpoint, prompt, seed, and 4 steps; `nvidia-smi` sampled ~500 ms intervals:
+
+| Resolution | BLAS threads | Wall | Text encode | Denoise | Decode | Peak RSS | Peak CUDA workspace | Sampled peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256×256 | 8 | 123.75 s | 20.6 s | 89.78 s | 8.4 s | 9.97 GiB | 446 MiB | 493 MiB |
+| 384×384 | 8 | 161.79 s | 15.0 s | 121.57 s | 22.3 s | 10.45 GiB | 483.5 MiB | 531 MiB |
+| 384×384 | 4 | 136.07 s | 16.2 s | 97.67 s | 18.1 s | 10.61 GiB | 483.5 MiB | 531 MiB |
+| 256×256 | 4 | 102.19 s | 13.9 s | 75.34 s | 8.1 s | 9.97 GiB | 446 MiB | 493 MiB |
+
+Single-block breakdown:
+
+| Resolution | BLAS threads | Single-block input proj | Single-block output proj | Single-block CPU attention |
+|---|---:|---:|---:|---:|
+| 256×256 | 8 | 26.47 s | 13.85 s | 19.46 s |
+| 384×384 | 8 | 32.87 s | 15.32 s | 34.81 s |
+| 384×384 | 4 | 36.07 s | 14.68 s | 20.49 s |
+| 256×256 | 4 | 28.02 s | 12.25 s | 13.68 s |
+
+Using **4 OpenBLAS threads** reduced denoising by 16% at 256×256 and 20% at 384×384 (primarily by reducing CPU thread contention in attention), becoming the standard laptop baseline setting.
+
+---
+
+## CUDA projection phase breakdown
+
+Scratch instrumentation on the 80 single-block calls per image (20 blocks × 4 steps) with 4 BLAS threads (note: host staging can overlap device work and event timing adds overhead):
+
+| Resolution | Projection | Call wall | Host weight staging | Activation upload | Weight upload | BF16 widening | FP32 SGEMM | Output readback |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 256×256 | Fused QKV + MLP | 27.74 s | 4.72 s | 0.27 s | 4.46 s | 0.93 s | 15.88 s | 2.51 s |
+| 256×256 | Output | 12.37 s | 2.22 s | 1.07 s | 1.97 s | 0.42 s | 6.84 s | 0.30 s |
+| 384×384 | Fused QKV + MLP | 35.28 s | 5.29 s | 0.38 s | 4.50 s | 0.94 s | 21.67 s | 3.69 s |
+| 384×384 | Output | 14.89 s | 2.04 s | 1.63 s | 1.99 s | 0.42 s | 8.92 s | 0.40 s |
+
+At 384×384, SGEMM accounted for ~31 s, weight staging/upload ~14 s, BF16 widening ~1.4 s, and CPU attention 20.5 s—motivating GPU attention and lower-bit weights.
+
+---
+
+## Double-buffered weight upload (Dropped)
+
+Tested allocating a second 32 MiB pinned host staging buffer (`e09f97b`, 384×384, 4 OpenBLAS threads, 4 steps) to overlap CPU staging with H2D copies, signaled by a CUDA event:
+
+| Host staging | Wall | Denoise | Two large single-block projections | Single-block CPU attention | Peak RSS | Sampled peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| Single buffer | 128.66 s | 93.78 s | 50.46 s | 17.29 s | 10.28 GiB | 531 MiB |
+| Double buffer | 144.20 s | 106.79 s | 49.27 s | 24.60 s | 10.45 GiB | 537 MiB |
+| Double buffer | 133.21 s | 97.56 s | 49.15 s | 22.51 s | 10.50 GiB | 531 MiB |
+| Single buffer | 143.12 s | 104.72 s | 53.05 s | 21.39 s | 10.50 GiB | 531 MiB |
+
+Double buffering saved an average of **2.54 s** in the two projections, swamped by end-to-end variance in CPU attention. **Decision:** Dropped; kept the single 32 MiB pinned staging buffer.
+
+---
+
+## Two, three, and four denoising steps
+
+Tested at 512×512 with 4 OpenBLAS threads, default shifted schedule, and precomputed FP32 embeddings (excluding Qwen3 time), before within-block residency/chaining:
+
+| Prompt and precision | 4 steps wall / denoise | 3 steps wall / denoise | 2 steps wall / denoise |
+|---|---:|---:|---:|
+| Bookshop (seed 56), FP32 | 103.94 / 92.47 s | 80.02 / 68.42 s | 64.77 / 50.92 s |
+| Bookshop (seed 56), expanded INT8 | 76.05 / 65.94 s | 59.72 / 46.00 s | 42.37 / 31.34 s |
+| Violin maker (seed 914), expanded INT8 | 76.15 / 64.50 s | 63.20 / 52.37 s | 43.34 / 32.26 s |
+| Still life (seed 123), expanded INT8 | 74.18 / 60.42 s | 57.26 / 46.38 s | 47.26 / 32.47 s |
+
+Across the three INT8 prompts, mean wall time fell **20.4%** at 3 steps (60.06 s) and **41.3%** at 2 steps (44.32 s), at identical sampled GPU peaks (599 MiB INT8, 655 MiB FP32) and RSS (7.88–8.24 GiB INT8, 10.08–10.94 GiB FP32). Bookshop `OPEN` text stayed legible at all counts; 2 steps softened fine detail and 3 steps is a candidate for faster generation (tested on one seed per prompt).
+
+Archive: `~/iris-lite-laptop/flux2-fewer-steps.oi2vJ5`.
