@@ -1368,34 +1368,42 @@ the shared modulation once per denoising step, and kept the state on
 CUDA through all 20 single blocks. It used the same INT8 projections,
 BF16 attention weights in the double blocks, and four Euler steps.
 
-Timing runs at 512×512 used saved FP32 embeddings and four OpenBLAS
-threads in fresh processes. Bookshop order was baseline, chained,
-chained, baseline. Violin-maker order was chained then baseline.
+Background app activity was reported during the original series.
+One bookshop baseline took 116.70 s overall, including 52.4 s in
+VAE decode, so the timing series was repeated.
+During decode, the share of GPU samples at 50% utilization or
+higher fell from 41% in the first baseline to 9% in the outlier.
+The median active GPU clock was 1,708 MHz in both runs.
+
+The rerun used the same prototype, 512×512 images, saved FP32
+embeddings, and four OpenBLAS threads. After one warm-up, each run
+started in a fresh process. Bookshop order was baseline, chained,
+chained, baseline. Violin-maker order was baseline then chained.
 Wall time starts from saved embeddings.
 
-| Prompt | Single blocks, baseline / chained | Denoise, baseline / chained | Wall, baseline / chained |
-|---|---:|---:|---:|
-| Bookshop, seed 56, first pair | 35.09 / 30.33 s | 50.98 / 43.11 s | 70.38 / 65.22 s |
-| Bookshop, seed 56, second pair | 43.37 / 30.62 s | 58.84 / 44.48 s | 116.70 / 66.23 s |
-| Violin maker, seed 914 | 37.67 / 32.10 s | 50.70 / 47.55 s | 72.35 / 80.61 s |
+| Prompt | Single blocks, baseline / chained | Denoise, baseline / chained | VAE decode, baseline / chained | Wall, baseline / chained |
+|---|---:|---:|---:|---:|
+| Bookshop, seed 56, first pair | 34.49 / 30.33 s | 46.76 / 42.81 s | 12.0 / 12.8 s | 62.03 / 57.54 s |
+| Bookshop, seed 56, second pair | 34.00 / 29.80 s | 46.25 / 42.43 s | 12.4 / 12.6 s | 60.91 / 57.14 s |
+| Violin maker, seed 914 | 34.04 / 30.20 s | 46.29 / 42.35 s | 12.9 / 12.0 s | 61.27 / 56.38 s |
 
-The second bookshop baseline spent 7.62 s on CPU AdaLN and
-modulation, compared with 2.93 s in the first baseline, and 52.4 s
-in VAE decode. In the portrait pair, chaining saved 5.56 s in the
-single blocks, while VAE decode took 8.9 s longer in that process.
-The first bookshop pair saved 4.76 s in the single blocks.
+Chaining saved 4.07 s on average in the single blocks, 3.90 s
+(8.4%) in denoising, and 4.38 s (7.1%) overall. The three pairs
+used 80 resident INT8 single blocks, 20 resident double blocks,
+and 280 INT8 projections per run. Sampled denoising peak VRAM
+was 421 MiB for the baseline and 439 MiB with chaining. Peak
+whole-run VRAM was 599 MiB in both modes. Peak process RSS was
+about 7.73 GiB for the baseline and 7.72 GiB with chaining.
+Windows kept at least 5.3 GiB of physical memory available in the
+rerun samples. WSL recorded zero swap I/O during the timed runs.
+Median GPU clock in denoising samples at 50% utilization or higher
+was 1,708 MHz in every pair.
 
-All runs used 80 resident INT8 single blocks, 20 resident double
-blocks, and 280 INT8 projections. Sampled denoising peak VRAM was
-421 MiB for the baseline and 439–446 MiB with chaining. Peak
-whole-run VRAM was 599 MiB in both modes. Peak host RSS was about
-7.72–7.74 GiB.
-
-Bookshop runs repeated byte for byte within a mode. Moving AdaLN and
-the residual to CUDA changes floating-point rounding. Mean absolute
-RGB differences across modes were 5.93/255 for the bookshop and
-6.81/255 for the violin maker. The OPEN sign stayed legible, and both
-images kept their composition with changes in fine details.
+Each rerun reproduced its original PNG byte for byte. Moving AdaLN
+and the residual to CUDA changes floating-point rounding. Mean
+absolute RGB differences across modes were 5.93/255 for the bookshop
+and 6.81/255 for the violin maker. The OPEN sign stayed legible, and
+both scenes kept their composition with changes in fine details.
 
 At 512×512 the state has 1,536 rows and 3,072 FP32 channels (18 MiB).
 Chaining removes 19 round trips per step, or 2,736 MiB across four
@@ -1403,7 +1411,8 @@ steps. The additional workspace is one state plus 36 KiB for
 modulation. The double blocks, the transition to the single blocks,
 and the final layer still use the existing host boundaries.
 
-CUDA events measured individual phases in separate bookshop runs.
+CUDA events measured individual phases in separate bookshop runs
+from the original series.
 Times are cumulative across 80 single and 20 double blocks. The
 baseline also spent 2.80 s on CPU AdaLN and modulation and 0.33 s
 on the CPU residual within the single blocks.
@@ -1427,11 +1436,11 @@ fell in the double blocks as well, from 3.51 s to 2.01 s. The event
 intervals exclude some kernels and include submission overhead.
 Use the uninstrumented pairs to compare wall time.
 
-In a separate bookshop pair, both modes used CUDA AdaLN and the
-residual kernel with one modulation calculation per step. Restoring
-the host round trip after every block took 32.127 s in the single
-blocks, versus 30.484 s with chaining. This pair estimates a 1.64 s
-saving from removing those transfers and their synchronization.
+In the repeated bookshop control, both modes used CUDA AdaLN and the
+residual kernel with one modulation calculation per step. With
+chaining first, the single blocks took 30.232 s. Restoring the host
+round trip after every block took 31.722 s. This pair estimates a
+1.49 s saving from removing those transfers and their synchronization.
 The control and chained PNGs matched byte for byte.
 
 The double blocks spent 3.21 s in FP32 GEMMs for Q, K, V, and
@@ -1446,7 +1455,9 @@ All three FLUX.2 regressions passed with the prototype enabled.
 Chaining was exercised by the text-to-image cases. The image-to-image
 case exercised the existing schedule.
 
-Scripts, timing logs, and images are in
+Rerun scripts, timings, images, and Windows and WSL resource samples
+are in `~/iris-lite-laptop/flux2-block-boundary-rerun.RQ62Q4`.
+The original timing and profiling data are in
 `~/iris-lite-laptop/flux2-block-boundary.BlDRlC`.
 
 ## Historical upstream CUDA comparison

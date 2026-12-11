@@ -83,15 +83,15 @@ The merged CUDA schedules keep activations on the GPU within each block.
 Each block still takes its input from the CPU and returns its output there.
 The single-block path also does AdaLN and the gated residual on the CPU.
 Keeping the state between single blocks removes 2.67 GiB of activation
-transfers per 512×512 image at four steps. The INT8 prototype
-also moved AdaLN and the residual update to CUDA. Its first bookshop
-pair and the violin-maker pair saved 4.76–5.56 s in the single
-blocks. End-to-end results varied with VAE decode and model loading.
+transfers per 512×512 image at four steps. The INT8 prototype also
+moved AdaLN and the residual update to CUDA. Three monitored pairs
+after a warm-up saved 4.07 s in the single blocks, 3.90 s in denoising
+and 4.38 s end to end on average with saved embeddings.
 [CUDA block profiling and chaining](BENCHMARKS.md#cuda-block-profiling-and-single-block-chaining-on-the-mx330)
 
 | Resource | Current status |
 |---|---|
-| **VRAM (2 GiB)** | The INT8 baseline reached 421 MiB during denoising and 599 MiB across the whole run. Chaining the single blocks used 439–446 MiB during denoising with the same whole-run peak. |
+| **VRAM (2 GiB)** | The INT8 baseline reached 421 MiB during denoising and 599 MiB across the whole run. Chaining the single blocks used 439 MiB during denoising with the same whole-run peak. |
 | **Transfers and staging** | Resident block profiles measured 5.46 s of weight uploads per image. Host weight staging varied substantially across fresh processes. Removing the single-block state round trips cut measured activation copy time by 1.17 s. |
 | **GPU compute** | Resident block profiles measured about 24 s of projection GEMMs and 7.8 s of tiled attention. Single-block INT8 GEMMs alone accounted for about 18 s. |
 | **Host RAM / disk I/O** | Main usability limit on low-RAM laptops (7.73 GiB peak RSS with BF16 + INT8 sidecar; 6.34 GiB with input-only Q4_K). |
