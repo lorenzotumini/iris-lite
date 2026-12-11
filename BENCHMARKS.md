@@ -1357,6 +1357,98 @@ reproduced its previous benchmark PNG byte for byte.
 Scripts, timing logs, and images are in
 `~/iris-lite-laptop/flux2-fp32-resident-double.oLhRHK`.
 
+#### CUDA block profiling and single-block chaining on the MX330
+
+The expanded INT8 build at `ff8396a` used resident CUDA single and
+double blocks as its baseline. Each single block still ran AdaLN on
+the CPU, uploaded the normalized state, downloaded the projection
+result, and applied the gated residual on the CPU. The prototype
+reused the double block's CUDA AdaLN and residual kernels, computed
+the shared modulation once per denoising step, and kept the state on
+CUDA through all 20 single blocks. It used the same INT8 projections,
+BF16 attention weights in the double blocks, and four Euler steps.
+
+Timing runs at 512×512 used saved FP32 embeddings and four OpenBLAS
+threads in fresh processes. Bookshop order was baseline, chained,
+chained, baseline. Violin-maker order was chained then baseline.
+Wall time starts from saved embeddings.
+
+| Prompt | Single blocks, baseline / chained | Denoise, baseline / chained | Wall, baseline / chained |
+|---|---:|---:|---:|
+| Bookshop, seed 56, first pair | 35.09 / 30.33 s | 50.98 / 43.11 s | 70.38 / 65.22 s |
+| Bookshop, seed 56, second pair | 43.37 / 30.62 s | 58.84 / 44.48 s | 116.70 / 66.23 s |
+| Violin maker, seed 914 | 37.67 / 32.10 s | 50.70 / 47.55 s | 72.35 / 80.61 s |
+
+The second bookshop baseline spent 7.62 s on CPU AdaLN and
+modulation, compared with 2.93 s in the first baseline, and 52.4 s
+in VAE decode. In the portrait pair, chaining saved 5.56 s in the
+single blocks, while VAE decode took 8.9 s longer in that process.
+The first bookshop pair saved 4.76 s in the single blocks.
+
+All runs used 80 resident INT8 single blocks, 20 resident double
+blocks, and 280 INT8 projections. Sampled denoising peak VRAM was
+421 MiB for the baseline and 439–446 MiB with chaining. Peak
+whole-run VRAM was 599 MiB in both modes. Peak host RSS was about
+7.72–7.74 GiB.
+
+Bookshop runs repeated byte for byte within a mode. Moving AdaLN and
+the residual to CUDA changes floating-point rounding. Mean absolute
+RGB differences across modes were 5.93/255 for the bookshop and
+6.81/255 for the violin maker. The OPEN sign stayed legible, and both
+images kept their composition with changes in fine details.
+
+At 512×512 the state has 1,536 rows and 3,072 FP32 channels (18 MiB).
+Chaining removes 19 round trips per step, or 2,736 MiB across four
+steps. The additional workspace is one state plus 36 KiB for
+modulation. The double blocks, the transition to the single blocks,
+and the final layer still use the existing host boundaries.
+
+CUDA events measured individual phases in separate bookshop runs.
+Times are cumulative across 80 single and 20 double blocks. The
+baseline also spent 2.80 s on CPU AdaLN and modulation and 0.33 s
+on the CPU residual within the single blocks.
+
+| Phase | Single, baseline | Single, chained | Double, baseline |
+|---|---:|---:|---:|
+| INT8 GEMMs | 17.95 s | 17.96 s | 3.07 s |
+| FP32 GEMMs | — | — | 3.21 s |
+| Tiled attention | 6.24 s | 6.24 s | 1.57 s |
+| Weight uploads | 3.27 s | 3.28 s | 2.19 s |
+| BF16 widening | — | — | 0.22 s |
+| INT8 activation quantization | 0.37 s | 0.36 s | 0.09 s |
+| Activation and metadata uploads | 0.67 s | 0.16 s | 0.18 s |
+| Activation downloads | 0.69 s | 0.03 s | 0.19 s |
+| Host weight staging | 5.23 s | 2.33 s | 3.51 s |
+
+The profiled runs measured 1.17 s less activation copy time in the
+single blocks. Host staging measures the CPU copy from mapped
+weights into pinned buffers. It varies across fresh processes and
+fell in the double blocks as well, from 3.51 s to 2.01 s. The event
+intervals exclude some kernels and include submission overhead.
+Use the uninstrumented pairs to compare wall time.
+
+In a separate bookshop pair, both modes used CUDA AdaLN and the
+residual kernel with one modulation calculation per step. Restoring
+the host round trip after every block took 32.127 s in the single
+blocks, versus 30.484 s with chaining. This pair estimates a 1.64 s
+saving from removing those transfers and their synchronization.
+The control and chained PNGs matched byte for byte.
+
+The double blocks spent 3.21 s in FP32 GEMMs for Q, K, V, and
+attention output across both streams. Combining the QKV projections
+would reduce dispatches and could change GEMM efficiency, while
+processing the same weights and arithmetic. Single-block INT8
+GEMMs and tiled attention account for a larger share of denoising.
+Double-block activation and metadata copies took 0.37 s in total,
+with AdaLN and both residuals already on CUDA.
+
+All three FLUX.2 regressions passed with the prototype enabled.
+Chaining was exercised by the text-to-image cases. The image-to-image
+case exercised the existing schedule.
+
+Scripts, timing logs, and images are in
+`~/iris-lite-laptop/flux2-block-boundary.BlDRlC`.
+
 ## Historical upstream CUDA comparison
 
 Recorded 2026-10-31. Compared this fork at `c08d239` against

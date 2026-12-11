@@ -79,13 +79,21 @@ Input-only Q4_K reduced peak host RSS by about 1.57 GiB and shortened denoising 
 
 ### Current bottlenecks on the MX330 baseline
 
-With both single and double blocks keeping activations resident on CUDA, CPU–GPU activation ping-pong is largely eliminated. On the 512×512 four-step baseline, denoising takes about 45–50 s (roughly 30–32 s in single blocks and 11–12 s in double blocks), alongside 9–10.5 s for VAE decode and 10–16 s for Qwen3 encoding when embeddings are not reused.
+The merged CUDA schedules keep activations on the GPU within each block.
+Each block still takes its input from the CPU and returns its output there.
+The single-block path also does AdaLN and the gated residual on the CPU.
+Keeping the state between single blocks removes 2.67 GiB of activation
+transfers per 512×512 image at four steps. The INT8 prototype
+also moved AdaLN and the residual update to CUDA. Its first bookshop
+pair and the violin-maker pair saved 4.76–5.56 s in the single
+blocks. End-to-end results varied with VAE decode and model loading.
+[CUDA block profiling and chaining](BENCHMARKS.md#cuda-block-profiling-and-single-block-chaining-on-the-mx330)
 
 | Resource | Current status |
 |---|---|
-| **VRAM (2 GiB)** | Not the bottleneck (421 MiB during denoising, 599 MiB whole-run peak). |
-| **PCIe bandwidth (~3 GB/s)** | Mostly solved for activations; weight streaming is a minor share of runtime. |
-| **GPU compute** | Main speed limit for denoising and VAE decode; direct 4-bit kernels (`Q4_K`) can trim transformer compute further, though gains are incremental compared with resident blocks. |
+| **VRAM (2 GiB)** | The INT8 baseline reached 421 MiB during denoising and 599 MiB across the whole run. Chaining the single blocks used 439–446 MiB during denoising with the same whole-run peak. |
+| **Transfers and staging** | Resident block profiles measured 5.46 s of weight uploads per image. Host weight staging varied substantially across fresh processes. Removing the single-block state round trips cut measured activation copy time by 1.17 s. |
+| **GPU compute** | Resident block profiles measured about 24 s of projection GEMMs and 7.8 s of tiled attention. Single-block INT8 GEMMs alone accounted for about 18 s. |
 | **Host RAM / disk I/O** | Main usability limit on low-RAM laptops (7.73 GiB peak RSS with BF16 + INT8 sidecar; 6.34 GiB with input-only Q4_K). |
 
 The remaining quantization targets are the unquantized double-block attention projections, the Qwen3 text encoder, and replacing BF16 weights on disk instead of keeping a separate sidecar.
