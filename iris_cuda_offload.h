@@ -28,29 +28,26 @@ typedef struct {
 
 int iris_cuda_offload_single_chain_available(void);
 
-/* Run the two FP32 single-block projections and their intervening operations.
- * With a chain, pass raw state to the first block and read output from the
- * last. Calls in a chain must have the same shape and precision and use the
- * shared workspace consecutively. Without a chain, pass the normalized input
- * and read back the projection. Return 0 to retry from the original host state. */
-int iris_cuda_offload_single_block(float *out, const float *norm,
-                                   const uint16_t *input_weights, const uint16_t *output_weights,
-                                   const float *norm_q, const float *norm_k,
-                                   const float *text_cos, const float *text_sin,
-                                   const float *image_cos, const float *image_sin,
-                                   int seq, int text_seq, int heads, int dim, int mlp, float eps,
-                                   const iris_cuda_single_chain_t *chain);
+typedef struct {
+    const float *input;
+    const float *norm_q, *norm_k;
+    const float *text_cos, *text_sin;
+    const float *image_cos, *image_sin;
+    const uint16_t *input_bf16, *output_bf16;
+    const int8_t *input_int8, *output_int8;
+    const float *input_scales, *output_scales;
+    const iris_cuda_single_chain_t *chain;
+    int seq, text_seq, heads, dim, mlp;
+    float eps;
+} iris_cuda_single_block_t;
 
-/* Run a resident single block with INT8 input and output projection weights.
- * The input, output, and chain follow the same contract as the FP32 block. */
-int iris_cuda_offload_single_block_int8(float *out, const float *norm,
-                                        const int8_t *input_weights, const float *input_scales,
-                                        const int8_t *output_weights, const float *output_scales,
-                                        const float *norm_q, const float *norm_k,
-                                        const float *text_cos, const float *text_sin,
-                                        const float *image_cos, const float *image_sin,
-                                        int seq, int text_seq, int heads, int dim, int mlp, float eps,
-                                        const iris_cuda_single_chain_t *chain);
+/* Run the two single-block projections (BF16 or INT8) and their intervening
+ * attention and SwiGLU stages on CUDA. With a chain, pass raw state to the
+ * first block and read output from the last. Calls in a chain must have the
+ * same shape and precision and use the shared workspace consecutively. Without
+ * a chain, pass the normalized input and read back the projection. Return 0 to
+ * retry from the original host state. */
+int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *block);
 
 /* Noncausal attention for two query streams. K and V are concatenated
  * in the same order as the queries. Return 0 to use CPU attention. */

@@ -150,11 +150,6 @@ static inline void gated_add(float *out, const float *gate, const float *proj,
  * Transformer Data Structures
  * ======================================================================== */
 
-/* AdaLN-Zero modulation parameters (shared across blocks) */
-typedef struct {
-    float *mod_weight;      /* [hidden * 6] for double, [hidden * 3] for single */
-} adaln_t;
-
 /* Double-stream block (MM-DiT style) */
 typedef struct {
     /* Image stream - separate Q, K, V weights (f32 and bf16) */
@@ -3507,25 +3502,37 @@ static int single_block_cuda(iris_transformer_flux_t *tf, const single_block_t *
                              const float *img_cos, const float *img_sin,
                              int seq, int txt_seq, float eps, const iris_cuda_single_chain_t *chain) {
     const int heads = tf->num_heads, dim = tf->head_dim, mlp = tf->mlp_hidden;
-    if (!tf->int8_weights)
-        return iris_cuda_offload_single_block(out, activation, block->qkv_mlp_weight_bf16,
-                                              block->proj_mlp_weight_bf16, block->norm_q_weight,
-                                              block->norm_k_weight, txt_cos, txt_sin, img_cos, img_sin,
-                                              seq, txt_seq, heads, dim, mlp, eps, chain);
+    iris_cuda_single_block_t req = {
+        .input = activation,
+        .norm_q = block->norm_q_weight,
+        .norm_k = block->norm_k_weight,
+        .text_cos = txt_cos,
+        .text_sin = txt_sin,
+        .image_cos = img_cos,
+        .image_sin = img_sin,
+        .chain = chain,
+        .seq = seq,
+        .text_seq = txt_seq,
+        .heads = heads,
+        .dim = dim,
+        .mlp = mlp,
+        .eps = eps,
+    };
+    if (!tf->int8_weights) {
+        req.input_bf16 = block->qkv_mlp_weight_bf16;
+        req.output_bf16 = block->proj_mlp_weight_bf16;
+        return iris_cuda_offload_single_block(out, &req);
+    }
     const int hidden = heads * dim;
     char name[256];
-    const int8_t *input, *output;
-    const float *input_scales, *output_scales;
     ptrdiff_t index = block - tf->single_blocks;
     snprintf(name, sizeof(name), "single_transformer_blocks.%td.attn.to_qkv_mlp_proj.weight", index);
-    if (!read_int8_projection(tf, name, hidden, 3 * hidden + 2 * mlp, &input, &input_scales))
+    if (!read_int8_projection(tf, name, hidden, 3 * hidden + 2 * mlp, &req.input_int8, &req.input_scales))
         return 0;
     snprintf(name, sizeof(name), "single_transformer_blocks.%td.attn.to_out.weight", index);
-    if (!read_int8_projection(tf, name, hidden + mlp, hidden, &output, &output_scales))
+    if (!read_int8_projection(tf, name, hidden + mlp, hidden, &req.output_int8, &req.output_scales))
         return 0;
-    return iris_cuda_offload_single_block_int8(out, activation, input, input_scales, output, output_scales,
-                                              block->norm_q_weight, block->norm_k_weight, txt_cos, txt_sin,
-                                              img_cos, img_sin, seq, txt_seq, heads, dim, mlp, eps, chain);
+    return iris_cuda_offload_single_block(out, &req);
 }
 
 static int single_blocks_cuda(float *state, const float *t_emb,
@@ -4208,125 +4215,126 @@ fail:
  * blocks (joint img/txt attention) followed by single blocks (fused stream).
  * Routes to the GPU bf16 path when Metal is available. RoPE tables are cached
  * across calls since they only depend on image dimensions (not timestep). */
-float *iris_transformer_forward_flux(iris_transformer_flux_t *tf,
-                                const float *img_latent, int img_h, int img_w,
-                                const float *txt_emb, int txt_seq,
-                                float timestep) {
+static void transpose_nchw_to_nlc(float *dst, const float *src, int seq, int channels) {
+    for (int pos = 0; pos < seq; pos++) {
+        for (int c = 0; c < channels; c++) {
+            dst[pos * channels + c] = src[c * seq + pos];
+        }
+    }
+}
+
+/* Unified transformer forward pass for text-to-image (num_refs == 0),
+ * single-reference img2img (num_refs == 1), and multi-reference conditioning. */
+static float *flux_forward_internal(iris_transformer_flux_t *tf,
+                                    const float *img_latent, int img_h, int img_w,
+                                    const iris_ref_t *refs, int num_refs,
+                                    const float *txt_emb, int txt_seq,
+                                    float timestep) {
 #ifdef IRIS_DEV
     if (tf->dev) {
-        float *out = forward_dev_flux(tf, img_latent, img_h, img_w, NULL, 0,
-                                       txt_emb, txt_seq, timestep);
+        float *out = forward_dev_flux(tf, img_latent, img_h, img_w, refs, num_refs,
+                                      txt_emb, txt_seq, timestep);
         if (out) return out;
     }
 #endif
     int hidden = tf->hidden_size;
     int img_seq = img_h * img_w;
+    int channels = tf->latent_channels;
+    int total_ref_seq = 0;
+    for (int r = 0; r < num_refs; r++) {
+        total_ref_seq += refs[r].h * refs[r].w;
+    }
+    int combined_img_seq = img_seq + total_ref_seq;
+    int total_seq = combined_img_seq + txt_seq;
 
-    /* Ensure work buffers are sized for actual sequence length */
-    int total_seq = img_seq + txt_seq;
     if (ensure_work_buffers(tf, total_seq) < 0) {
         fprintf(stderr, "Failed to allocate work buffers for seq_len=%d\n", total_seq);
         return NULL;
     }
-    if (ensure_attn_scores(tf, img_seq, txt_seq) < 0) {
+    if (ensure_attn_scores(tf, combined_img_seq, txt_seq) < 0) {
         fprintf(stderr, "Failed to allocate attention scores buffer\n");
         return NULL;
     }
 
-    /* Get timestep embedding
-     * FLUX.2-klein uses 256-dim sinusoidal (128 frequencies), not hidden_size
-     * Use t_emb_silu as work buffer (it's not used until double blocks)
-     */
     int sincos_dim = tf->time_embed.sincos_dim;
     float *t_emb = (float *)malloc(hidden * sizeof(float));
     float t_sincos[256];  /* sincos_dim is always 256 */
     get_timestep_embedding(t_sincos, timestep * 1000.0f, sincos_dim, 10000.0f);
     time_embed_forward(t_emb, t_sincos, &tf->time_embed, hidden, tf->t_emb_silu);
 
-    /* Get cached 2D RoPE frequencies for image tokens */
-    float *img_rope_cos, *img_rope_sin;
-    get_cached_img_rope(tf, img_h, img_w, &img_rope_cos, &img_rope_sin);
+    float *img_rope_cos = NULL, *img_rope_sin = NULL;
+    int free_img_rope = 0;
+    if (num_refs == 0) {
+        get_cached_img_rope(tf, img_h, img_w, &img_rope_cos, &img_rope_sin);
+    } else if (num_refs == 1) {
+        get_cached_combined_rope(tf, img_h, img_w, refs[0].h, refs[0].w, refs[0].t_offset,
+                                 &img_rope_cos, &img_rope_sin);
+    } else {
+        int axis_dim = 32;
+        img_rope_cos = (float *)malloc((size_t)combined_img_seq * axis_dim * 4 * sizeof(float));
+        img_rope_sin = (float *)malloc((size_t)combined_img_seq * axis_dim * 4 * sizeof(float));
+        compute_rope_2d(img_rope_cos, img_rope_sin, img_h, img_w, axis_dim, tf->rope_theta);
+        int rope_offset = img_seq * axis_dim * 4;
+        for (int r = 0; r < num_refs; r++) {
+            int ref_seq = refs[r].h * refs[r].w;
+            compute_rope_2d_with_t_offset(img_rope_cos + rope_offset,
+                                          img_rope_sin + rope_offset,
+                                          refs[r].h, refs[r].w,
+                                          axis_dim, tf->rope_theta, refs[r].t_offset);
+            rope_offset += ref_seq * axis_dim * 4;
+        }
+        free_img_rope = 1;
+    }
 
-    /* Get cached text RoPE frequencies */
     float *txt_rope_cos, *txt_rope_sin;
     get_cached_txt_rope(tf, txt_seq, &txt_rope_cos, &txt_rope_sin);
 
-    /* Transpose input from NCHW [channels, h, w] to NLC [seq, channels] format
-     * Input: img_latent[c * img_seq + pos] for channel c at position pos
-     * Output: transposed[pos * channels + c]
-     */
-    int channels = tf->latent_channels;
-    float *img_transposed = (float *)malloc(img_seq * channels * sizeof(float));
-    for (int pos = 0; pos < img_seq; pos++) {
-        for (int c = 0; c < channels; c++) {
-            img_transposed[pos * channels + c] = img_latent[c * img_seq + pos];
-        }
+    /* Transpose target and any reference latents from NCHW to NLC. */
+    float *combined_transposed = (float *)malloc((size_t)combined_img_seq * channels * sizeof(float));
+    transpose_nchw_to_nlc(combined_transposed, img_latent, img_seq, channels);
+    int trans_offset = img_seq;
+    for (int r = 0; r < num_refs; r++) {
+        int ref_seq = refs[r].h * refs[r].w;
+        transpose_nchw_to_nlc(combined_transposed + (size_t)trans_offset * channels,
+                              refs[r].latent, ref_seq, channels);
+        trans_offset += ref_seq;
     }
 
 #ifdef USE_METAL
-    /* With direct mmap pointers, the bf16 pipeline now works correctly in mmap mode.
-     * Cache entries are stable (pointers point into mmap region) so no collision. */
     if (iris_metal_available() && iris_bf16_pipeline_available() && tf->use_bf16) {
-        float *bf16_output = iris_transformer_forward_bf16_flux(tf, img_transposed, img_seq,
-                                                           img_seq, /* extract_seq = img_seq for txt2img */
-                                                           txt_emb, txt_seq, t_emb,
-                                                           img_rope_cos, img_rope_sin,
-                                                           txt_rope_cos, txt_rope_sin);
+        float *bf16_output = iris_transformer_forward_bf16_flux(
+            tf, combined_transposed, combined_img_seq, img_seq,
+            txt_emb, txt_seq, t_emb,
+            img_rope_cos, img_rope_sin, txt_rope_cos, txt_rope_sin);
         if (bf16_output) {
-            free(img_transposed);
+            free(combined_transposed);
             free(t_emb);
-            /* RoPE buffers are cached in transformer struct - don't free */
+            if (free_img_rope) {
+                free(img_rope_cos);
+                free(img_rope_sin);
+            }
             return bf16_output;
-        } else {
-            BF16_DEBUG("[BF16] bf16 pipeline failed, falling back\n");
         }
-    } else {
+        BF16_DEBUG("[BF16] bf16 pipeline failed (num_refs=%d), falling back\n", num_refs);
+    } else if (num_refs == 0) {
         BF16_DEBUG("[BF16] gate metal=%d bf16_pipeline=%d use_mmap=%d use_bf16=%d\n",
                    iris_metal_available(), iris_bf16_pipeline_available(),
                    tf->use_mmap, tf->use_bf16);
     }
 #endif
 
-    /* Project image latent to hidden */
     float *img_hidden = tf->img_hidden;
-    LINEAR_BF16_OR_F32(img_hidden, img_transposed, tf->img_in_weight, tf->img_in_weight_bf16,
-                       img_seq, tf->latent_channels, hidden);
-    free(img_transposed);
+    LINEAR_BF16_OR_F32(img_hidden, combined_transposed, tf->img_in_weight, tf->img_in_weight_bf16,
+                       combined_img_seq, tf->latent_channels, hidden);
+    free(combined_transposed);
 
-    /* Project text embeddings to hidden */
     float *txt_hidden = tf->txt_hidden;
     LINEAR_BF16_OR_F32(txt_hidden, txt_emb, tf->txt_in_weight, tf->txt_in_weight_bf16,
                        txt_seq, tf->text_dim, hidden);
 
-#ifdef DEBUG_TRANSFORMER
-    /* Debug: print intermediate values for comparison with Python */
-    fprintf(stderr, "\n[DEBUG] t_emb first 10: ");
-    for (int i = 0; i < 10; i++) fprintf(stderr, "%.6f ", t_emb[i]);
-    fprintf(stderr, "\n");
-
-    fprintf(stderr, "[DEBUG] img_hidden[0,0,:5] (img_proj): ");
-    for (int i = 0; i < 5; i++) fprintf(stderr, "%.6f ", img_hidden[i]);
-    fprintf(stderr, "\n");
-
-    fprintf(stderr, "[DEBUG] txt_hidden[0,0,:5] (txt_proj): ");
-    for (int i = 0; i < 5; i++) fprintf(stderr, "%.6f ", txt_hidden[i]);
-    fprintf(stderr, "\n");
-
-    fprintf(stderr, "[DEBUG] img_rope_cos[0, :10]: ");
-    for (int i = 0; i < 10; i++) fprintf(stderr, "%.6f ", img_rope_cos[i]);
-    fprintf(stderr, "\n");
-
-    fprintf(stderr, "[DEBUG] txt_rope_cos[10, 96:106]: ");
-    for (int i = 96; i < 106; i++) fprintf(stderr, "%.6f ", txt_rope_cos[10 * head_dim + i]);
-    fprintf(stderr, "\n");
-#endif
-
     /* Double-stream blocks */
     double double_start = tf_get_time_ms();
-
-    /* Pre-compute AdaLN modulation ONCE for all 5 double blocks.
-     * t_emb and adaln weights are the same for all blocks within a step. */
-    int double_mod_size = hidden * 6;  /* shift1, scale1, gate1, shift2, scale2, gate2 */
+    int double_mod_size = hidden * 6;
     for (int j = 0; j < hidden; j++) {
         float x = t_emb[j];
         tf->t_emb_silu[j] = x / (1.0f + expf(-x));
@@ -4337,7 +4345,6 @@ float *iris_transformer_forward_flux(iris_transformer_flux_t *tf,
                        1, hidden, double_mod_size);
 
     for (int i = 0; i < tf->num_double_layers; i++) {
-        /* In mmap mode, load block weights on-demand and free after use */
         if (tf->use_mmap && tf->double_blocks[i].img_q_weight == NULL
                          && tf->double_blocks[i].img_q_weight_bf16 == NULL) {
             load_double_block_weights(&tf->double_blocks[i], tf->sf_files, tf->num_sf_files, i,
@@ -4348,149 +4355,28 @@ float *iris_transformer_forward_flux(iris_transformer_flux_t *tf,
                              tf->double_mod_img, tf->double_mod_txt,
                              img_rope_cos, img_rope_sin,
                              txt_rope_cos, txt_rope_sin,
-                             img_seq, txt_seq, tf);
+                             combined_img_seq, txt_seq, tf);
         if (tf->use_mmap) free_double_block_weights(&tf->double_blocks[i]);
         if (iris_substep_callback)
             iris_substep_callback(IRIS_SUBSTEP_DOUBLE_BLOCK, i, tf->num_double_layers);
-#ifdef DEBUG_TRANSFORMER
-        if (i == 0) {
-            fprintf(stderr, "\n[DEBUG] After double block 0:\n");
-            fprintf(stderr, "[DEBUG] img_hidden[0,0,:10]: ");
-            for (int d = 0; d < 10; d++) fprintf(stderr, "%.6f ", img_hidden[d]);
-            fprintf(stderr, "\n");
-            float sum = 0, sum_sq = 0;
-            for (int d = 0; d < img_seq * hidden; d++) {
-                sum += img_hidden[d];
-                sum_sq += img_hidden[d] * img_hidden[d];
-            }
-            float mean = sum / (img_seq * hidden);
-            float std = sqrtf(sum_sq / (img_seq * hidden) - mean * mean);
-            fprintf(stderr, "[DEBUG] img_hidden mean=%.6f, std=%.6f\n", mean, std);
-        }
-#endif
     }
-
     double double_time = tf_get_time_ms() - double_start;
 
-    /* Concatenate text and image for single-stream blocks
-     * Python uses [txt, img] order for concatenation
-     */
-    float *concat_hidden = (float *)malloc(total_seq * hidden * sizeof(float));
-    memcpy(concat_hidden, txt_hidden, txt_seq * hidden * sizeof(float));
-    memcpy(concat_hidden + txt_seq * hidden, img_hidden,
-           img_seq * hidden * sizeof(float));
+    /* Concatenate [txt, img(+refs)] for single-stream blocks */
+    float *concat_hidden = (float *)malloc((size_t)total_seq * hidden * sizeof(float));
+    memcpy(concat_hidden, txt_hidden, (size_t)txt_seq * hidden * sizeof(float));
+    memcpy(concat_hidden + (size_t)txt_seq * hidden, img_hidden,
+           (size_t)combined_img_seq * hidden * sizeof(float));
 
     /* Single-stream blocks */
     double single_start = tf_get_time_ms();
+    int with_references = num_refs > 0;
 
 #ifdef USE_METAL
-    /* Try BF16 native path first */
-    int bf16_path_ok = 0;
     int gpu_chained_ok = 0;
     iris_gpu_tensor_t concat_hidden_gpu = NULL;
 
-    /* BF16 native single block path - currently disabled.
-     * MPS GEMM doesn't support bf16, so our custom bf16 linear kernel is ~4x slower than
-     * MPS SGEMM with f16 weights. To achieve higher bf16 performance, we would need
-     * highly optimized custom Metal matmul kernels.
-     * The f32 path with f16 weights and pre-warmed caches is currently faster. */
-    if (0 && iris_metal_available() && iris_bf16_pipeline_available() && !tf->use_mmap && tf->use_bf16) {
-        /* Create f32 GPU tensor first, then convert to bf16 */
-        iris_gpu_tensor_t hidden_f32 = iris_gpu_tensor_create(concat_hidden, total_seq * hidden);
-        if (hidden_f32) {
-            iris_gpu_tensor_t hidden_bf16 = iris_gpu_tensor_f32_to_bf16(hidden_f32);
-            iris_gpu_tensor_free(hidden_f32);
-
-            if (hidden_bf16) {
-                iris_gpu_tensor_set_persistent(hidden_bf16, 1);
-                bf16_path_ok = 1;
-
-                /* Pre-compute AdaLN modulation and convert to bf16 */
-                int mod_size = hidden * 3;
-                for (int j = 0; j < hidden; j++) {
-                    float x = t_emb[j];
-                    tf->t_emb_silu[j] = x / (1.0f + expf(-x));
-                }
-                int fused_dim = hidden * 3 + tf->mlp_hidden * 2;
-                float *mod_params = tf->work2 + total_seq * fused_dim;
-                iris_linear_nobias(mod_params, tf->t_emb_silu, tf->adaln_single_weight, 1, hidden, mod_size);
-
-                /* Convert modulation to bf16 GPU tensors */
-                iris_gpu_tensor_t shift_f32 = iris_gpu_tensor_create(mod_params, hidden);
-                iris_gpu_tensor_t scale_f32 = iris_gpu_tensor_create(mod_params + hidden, hidden);
-                iris_gpu_tensor_t gate_f32 = iris_gpu_tensor_create(mod_params + hidden * 2, hidden);
-
-                iris_gpu_tensor_t shift_bf16 = shift_f32 ? iris_gpu_tensor_f32_to_bf16(shift_f32) : NULL;
-                iris_gpu_tensor_t scale_bf16 = scale_f32 ? iris_gpu_tensor_f32_to_bf16(scale_f32) : NULL;
-                iris_gpu_tensor_t gate_bf16 = gate_f32 ? iris_gpu_tensor_f32_to_bf16(gate_f32) : NULL;
-
-                if (shift_f32) iris_gpu_tensor_free(shift_f32);
-                if (scale_f32) iris_gpu_tensor_free(scale_f32);
-                if (gate_f32) iris_gpu_tensor_free(gate_f32);
-
-                if (shift_bf16 && scale_bf16 && gate_bf16) {
-                    iris_gpu_batch_begin();
-
-                    /* Process all single blocks in bf16 */
-                    for (int i = 0; i < tf->num_single_layers && bf16_path_ok; i++) {
-                        /* Convert norm weights to bf16 tensors for this block */
-                        iris_gpu_tensor_t norm_q_f32 = iris_gpu_tensor_create(
-                            tf->single_blocks[i].norm_q_weight, tf->head_dim);
-                        iris_gpu_tensor_t norm_k_f32 = iris_gpu_tensor_create(
-                            tf->single_blocks[i].norm_k_weight, tf->head_dim);
-                        iris_gpu_tensor_t norm_q_bf16 = norm_q_f32 ? iris_gpu_tensor_f32_to_bf16(norm_q_f32) : NULL;
-                        iris_gpu_tensor_t norm_k_bf16 = norm_k_f32 ? iris_gpu_tensor_f32_to_bf16(norm_k_f32) : NULL;
-
-                        if (norm_q_f32) iris_gpu_tensor_free(norm_q_f32);
-                        if (norm_k_f32) iris_gpu_tensor_free(norm_k_f32);
-
-                        if (!norm_q_bf16 || !norm_k_bf16 ||
-                            !single_block_forward_bf16(hidden_bf16, &tf->single_blocks[i],
-                                                       shift_bf16, scale_bf16, gate_bf16,
-                                                       norm_q_bf16, norm_k_bf16,
-                                                       img_rope_cos, img_rope_sin,
-                                                       txt_rope_cos, txt_rope_sin,
-                                                       total_seq, txt_seq, tf, NULL)) {
-                            bf16_path_ok = 0;
-                            iris_gpu_batch_end();
-                            /* Convert back to f32 for fallback */
-                            iris_gpu_tensor_t result_f32 = iris_gpu_tensor_bf16_to_f32(hidden_bf16);
-                            if (result_f32) {
-                                iris_gpu_tensor_read(result_f32, concat_hidden);
-                                iris_gpu_tensor_free(result_f32);
-                            }
-                        }
-
-                        if (norm_q_bf16) iris_gpu_tensor_free(norm_q_bf16);
-                        if (norm_k_bf16) iris_gpu_tensor_free(norm_k_bf16);
-
-                        if (iris_substep_callback)
-                            iris_substep_callback(IRIS_SUBSTEP_SINGLE_BLOCK, i, tf->num_single_layers);
-                    }
-
-                    if (bf16_path_ok) {
-                        iris_gpu_batch_end();
-                        /* Convert final result back to f32 */
-                        iris_gpu_tensor_t result_f32 = iris_gpu_tensor_bf16_to_f32(hidden_bf16);
-                        if (result_f32) {
-                            iris_gpu_tensor_read(result_f32, concat_hidden);
-                            iris_gpu_tensor_free(result_f32);
-                        }
-                    }
-                } else {
-                    bf16_path_ok = 0;
-                }
-
-                if (shift_bf16) iris_gpu_tensor_free(shift_bf16);
-                if (scale_bf16) iris_gpu_tensor_free(scale_bf16);
-                if (gate_bf16) iris_gpu_tensor_free(gate_bf16);
-                iris_gpu_tensor_free(hidden_bf16);
-            }
-        }
-    }
-
-    /* Fall back to f32 GPU-chained path if bf16 path not used or failed */
-    if (!bf16_path_ok && iris_metal_available() && iris_metal_shaders_available() && !tf->use_mmap) {
+    if (!with_references && iris_metal_available() && iris_metal_shaders_available() && !tf->use_mmap) {
         /* Create persistent GPU tensor for hidden state */
         concat_hidden_gpu = iris_gpu_tensor_create(concat_hidden, total_seq * hidden);
         if (concat_hidden_gpu) {
@@ -4555,19 +4441,19 @@ float *iris_transformer_forward_flux(iris_transformer_flux_t *tf,
         }
     }
 
-    /* Fall back to per-block GPU/CPU path if both bf16 and f32 chained paths failed */
-    if (!bf16_path_ok && !gpu_chained_ok) {
+    /* Fall back to per-block GPU/CPU path if f32 chained path failed */
+    if (!gpu_chained_ok) {
 #endif
         single_blocks_forward(concat_hidden, t_emb, img_rope_cos, img_rope_sin,
-                              txt_rope_cos, txt_rope_sin, total_seq, txt_seq, tf, 0);
+                              txt_rope_cos, txt_rope_sin, total_seq, txt_seq, tf, with_references);
 #ifdef USE_METAL
     }
 #endif
 
     double single_time = tf_get_time_ms() - single_start;
 
-    /* Extract image hidden states (image is after text) */
-    memcpy(img_hidden, concat_hidden + txt_seq * hidden, img_seq * hidden * sizeof(float));
+    /* Extract only target image hidden states (first img_seq tokens after txt) */
+    memcpy(img_hidden, concat_hidden + (size_t)txt_seq * hidden, (size_t)img_seq * hidden * sizeof(float));
     free(concat_hidden);
 
 #ifdef DEBUG_FINAL_LAYER
@@ -4576,50 +4462,39 @@ float *iris_transformer_forward_flux(iris_transformer_flux_t *tf,
     fprintf(stderr, "\n");
 #endif
 
-    /* Final layer: AdaLN modulation -> project to latent channels
-     * norm_out.linear.weight is [6144, 3072] = [shift, scale] projection
-     * Apply SiLU to t_emb before modulation projection (FLUX architecture)
-     */
+    /* Final layer: AdaLN modulation -> project to latent channels */
     double final_start = tf_get_time_ms();
-    /* Reuse pre-allocated t_emb_silu buffer */
     for (int i = 0; i < hidden; i++) {
         float x = t_emb[i];
         tf->t_emb_silu[i] = x / (1.0f + expf(-x));
     }
 
-    /* Reuse double_mod_img buffer for final_mod (needs hidden*2, has hidden*6) */
     float *final_mod = tf->double_mod_img;
     iris_linear_nobias(final_mod, tf->t_emb_silu, tf->final_norm_weight, 1, hidden, hidden * 2);
 
-    /* Python: scale, shift = mod.chunk(2, dim=1) - scale is first half, shift is second half */
     float *final_scale = final_mod;
     float *final_shift = final_mod + hidden;
-
     float *final_norm = tf->work1;
     apply_adaln(final_norm, img_hidden, final_shift, final_scale, img_seq, hidden, 1e-6f);
 
-    float *output_nlc = (float *)malloc(img_seq * tf->latent_channels * sizeof(float));
+    float *output_nlc = (float *)malloc((size_t)img_seq * tf->latent_channels * sizeof(float));
     LINEAR_BF16_OR_F32(output_nlc, final_norm, tf->final_proj_weight, tf->final_proj_weight_bf16,
                        img_seq, hidden, tf->latent_channels);
 
-    /* Transpose output from NLC [seq, channels] to NCHW [channels, h, w] format
-     * Input: output_nlc[pos * channels + c]
-     * Output: output[c * img_seq + pos]
-     */
-    float *output = (float *)malloc(img_seq * tf->latent_channels * sizeof(float));
+    float *output = (float *)malloc((size_t)img_seq * tf->latent_channels * sizeof(float));
     for (int pos = 0; pos < img_seq; pos++) {
         for (int c = 0; c < channels; c++) {
             output[c * img_seq + pos] = output_nlc[pos * channels + c];
         }
     }
     free(output_nlc);
-
     free(t_emb);
-    /* RoPE buffers are cached in the transformer and freed in iris_transformer_free_flux(). */
+    if (free_img_rope) {
+        free(img_rope_cos);
+        free(img_rope_sin);
+    }
 
     double final_time = tf_get_time_ms() - final_start;
-
-    /* Update global timing counters */
     iris_timing_transformer_double += double_time;
     iris_timing_transformer_single += single_time;
     iris_timing_transformer_final += final_time;
@@ -4629,13 +4504,18 @@ float *iris_transformer_forward_flux(iris_transformer_flux_t *tf,
         iris_substep_callback(IRIS_SUBSTEP_FINAL_LAYER, 0, 1);
 
 #ifdef USE_METAL
-    /* Ensure all GPU operations complete before returning.
-     * This prevents issues where subsequent denoising steps
-     * start before previous step's GPU work is fully done. */
     iris_gpu_sync();
 #endif
 
     return output;
+}
+
+float *iris_transformer_forward_flux(iris_transformer_flux_t *tf,
+                                const float *img_latent, int img_h, int img_w,
+                                const float *txt_emb, int txt_seq,
+                                float timestep) {
+    return flux_forward_internal(tf, img_latent, img_h, img_w, NULL, 0,
+                                 txt_emb, txt_seq, timestep);
 }
 
 /* ========================================================================
@@ -4670,186 +4550,13 @@ float *iris_transformer_forward_refs_flux(iris_transformer_flux_t *tf,
                                           int t_offset,
                                           const float *txt_emb, int txt_seq,
                                           float timestep) {
-    /* If no reference, delegate to regular function */
     if (ref_latent == NULL) {
-        return iris_transformer_forward_flux(tf, img_latent, img_h, img_w,
-                                        txt_emb, txt_seq, timestep);
+        return flux_forward_internal(tf, img_latent, img_h, img_w, NULL, 0,
+                                     txt_emb, txt_seq, timestep);
     }
-
-#ifdef IRIS_DEV
-    if (tf->dev) {
-        iris_ref_t ref = {ref_latent, ref_h, ref_w, t_offset};
-        float *out = forward_dev_flux(tf, img_latent, img_h, img_w, &ref, 1,
-                                       txt_emb, txt_seq, timestep);
-        if (out) return out;
-    }
-#endif
-    int hidden = tf->hidden_size;
-    int img_seq = img_h * img_w;
-    int ref_seq = ref_h * ref_w;
-    int combined_img_seq = img_seq + ref_seq;  /* Target + reference */
-    int channels = tf->latent_channels;
-
-    /* Ensure work buffers are sized for combined sequence */
-    int total_seq = combined_img_seq + txt_seq;
-    if (ensure_work_buffers(tf, total_seq) < 0) {
-        fprintf(stderr, "Failed to allocate work buffers for seq_len=%d\n", total_seq);
-        return NULL;
-    }
-    if (ensure_attn_scores(tf, combined_img_seq, txt_seq) < 0) {
-        fprintf(stderr, "Failed to allocate attention scores buffer\n");
-        return NULL;
-    }
-
-    /* Get timestep embedding */
-    int sincos_dim = tf->time_embed.sincos_dim;
-    float *t_emb = (float *)malloc(hidden * sizeof(float));
-    float t_sincos[256];
-    get_timestep_embedding(t_sincos, timestep * 1000.0f, sincos_dim, 10000.0f);
-    time_embed_forward(t_emb, t_sincos, &tf->time_embed, hidden, tf->t_emb_silu);
-
-    /* Get cached combined RoPE for img2img (target + reference) */
-    float *combined_rope_cos, *combined_rope_sin;
-    get_cached_combined_rope(tf, img_h, img_w, ref_h, ref_w, t_offset,
-                             &combined_rope_cos, &combined_rope_sin);
-
-    /* Get cached text RoPE */
-    float *txt_rope_cos, *txt_rope_sin;
-    get_cached_txt_rope(tf, txt_seq, &txt_rope_cos, &txt_rope_sin);
-
-    /* Transpose and concatenate image latents: [target, reference] */
-    float *combined_transposed = (float *)malloc(combined_img_seq * channels * sizeof(float));
-
-    /* Target image */
-    for (int pos = 0; pos < img_seq; pos++) {
-        for (int c = 0; c < channels; c++) {
-            combined_transposed[pos * channels + c] = img_latent[c * img_seq + pos];
-        }
-    }
-    /* Reference image */
-    for (int pos = 0; pos < ref_seq; pos++) {
-        for (int c = 0; c < channels; c++) {
-            combined_transposed[(img_seq + pos) * channels + c] = ref_latent[c * ref_seq + pos];
-        }
-    }
-
-#ifdef USE_METAL
-    /* Try BF16 GPU-accelerated path for img2img.
-     * Pass combined_img_seq as img_seq (full sequence including reference),
-     * but only extract img_seq (target) tokens at the end. */
-    if (iris_metal_available() && iris_bf16_pipeline_available() && tf->use_bf16) {
-        float *bf16_output = iris_transformer_forward_bf16_flux(tf, combined_transposed, combined_img_seq,
-                                                           img_seq, /* extract_seq = target only */
-                                                           txt_emb, txt_seq, t_emb,
-                                                           combined_rope_cos, combined_rope_sin,
-                                                           txt_rope_cos, txt_rope_sin);
-        if (bf16_output) {
-            free(combined_transposed);
-            free(t_emb);
-            /* RoPE buffers are cached in transformer struct - don't free */
-            return bf16_output;
-        } else {
-            BF16_DEBUG("[BF16] bf16 pipeline failed for refs, falling back\n");
-        }
-    }
-#endif
-
-    /* Project combined image latent to hidden */
-    float *combined_hidden = (float *)malloc(combined_img_seq * hidden * sizeof(float));
-    LINEAR_BF16_OR_F32(combined_hidden, combined_transposed, tf->img_in_weight, tf->img_in_weight_bf16,
-                       combined_img_seq, tf->latent_channels, hidden);
-    free(combined_transposed);
-
-    /* Project text embeddings to hidden */
-    float *txt_hidden = tf->txt_hidden;
-    LINEAR_BF16_OR_F32(txt_hidden, txt_emb, tf->txt_in_weight, tf->txt_in_weight_bf16,
-                       txt_seq, tf->text_dim, hidden);
-
-    /* Pre-compute AdaLN modulation for double blocks */
-    int double_mod_size = hidden * 6;  /* shift1, scale1, gate1, shift2, scale2, gate2 */
-    for (int j = 0; j < hidden; j++) {
-        float x = t_emb[j];
-        tf->t_emb_silu[j] = x / (1.0f + expf(-x));
-    }
-    iris_linear_nobias(tf->double_mod_img, tf->t_emb_silu, tf->adaln_double_img_weight,
-                       1, hidden, double_mod_size);
-    iris_linear_nobias(tf->double_mod_txt, tf->t_emb_silu, tf->adaln_double_txt_weight,
-                       1, hidden, double_mod_size);
-
-    /* Double blocks - process combined image with text */
-    for (int i = 0; i < tf->num_double_layers; i++) {
-        if (tf->use_mmap) {
-            load_double_block_weights(&tf->double_blocks[i], tf->sf_files, tf->num_sf_files, i,
-                                      tf->hidden_size, tf->mlp_hidden, tf->use_bf16);
-        }
-        double_block_forward(combined_hidden, txt_hidden,
-                             &tf->double_blocks[i],
-                             tf->double_mod_img, tf->double_mod_txt,
-                             combined_rope_cos, combined_rope_sin,
-                             txt_rope_cos, txt_rope_sin,
-                             combined_img_seq, txt_seq, tf);
-        if (tf->use_mmap) {
-            free_double_block_weights(&tf->double_blocks[i]);
-            /* With direct mmap pointers for bf16, no need to clear caches. */
-        }
-        if (iris_substep_callback)
-            iris_substep_callback(IRIS_SUBSTEP_DOUBLE_BLOCK, i, tf->num_double_layers);
-    }
-
-    /* Concatenate for single blocks: [txt, combined_img] */
-    float *concat_hidden = (float *)malloc(total_seq * hidden * sizeof(float));
-    memcpy(concat_hidden, txt_hidden, txt_seq * hidden * sizeof(float));
-    memcpy(concat_hidden + txt_seq * hidden, combined_hidden, combined_img_seq * hidden * sizeof(float));
-    free(combined_hidden);
-
-    single_blocks_forward(concat_hidden, t_emb, combined_rope_cos, combined_rope_sin,
-                          txt_rope_cos, txt_rope_sin, total_seq, txt_seq, tf, 1);
-
-    /* Extract ONLY target image hidden states (first img_seq tokens after txt) */
-    float *img_hidden = (float *)malloc(img_seq * hidden * sizeof(float));
-    memcpy(img_hidden, concat_hidden + txt_seq * hidden, img_seq * hidden * sizeof(float));
-    free(concat_hidden);
-
-    /* Final layer - only for target image tokens */
-    for (int i = 0; i < hidden; i++) {
-        float x = t_emb[i];
-        tf->t_emb_silu[i] = x / (1.0f + expf(-x));
-    }
-
-    float *final_mod = tf->double_mod_img;
-    iris_linear_nobias(final_mod, tf->t_emb_silu, tf->final_norm_weight, 1, hidden, hidden * 2);
-
-    float *final_scale = final_mod;
-    float *final_shift = final_mod + hidden;
-
-    float *final_norm = tf->work1;
-    apply_adaln(final_norm, img_hidden, final_shift, final_scale, img_seq, hidden, 1e-6f);
-    free(img_hidden);
-
-    float *output_nlc = (float *)malloc(img_seq * tf->latent_channels * sizeof(float));
-    LINEAR_BF16_OR_F32(output_nlc, final_norm, tf->final_proj_weight, tf->final_proj_weight_bf16,
-                       img_seq, hidden, tf->latent_channels);
-
-    /* Transpose output from NLC to NCHW */
-    float *output = (float *)malloc(img_seq * tf->latent_channels * sizeof(float));
-    for (int pos = 0; pos < img_seq; pos++) {
-        for (int c = 0; c < channels; c++) {
-            output[c * img_seq + pos] = output_nlc[pos * channels + c];
-        }
-    }
-    free(output_nlc);
-
-    free(t_emb);
-    /* RoPE buffers are cached in the transformer and freed in iris_transformer_free_flux(). */
-
-    if (iris_substep_callback)
-        iris_substep_callback(IRIS_SUBSTEP_FINAL_LAYER, 0, 1);
-
-#ifdef USE_METAL
-    iris_gpu_sync();
-#endif
-
-    return output;
+    iris_ref_t ref = {ref_latent, ref_h, ref_w, t_offset};
+    return flux_forward_internal(tf, img_latent, img_h, img_w, &ref, 1,
+                                 txt_emb, txt_seq, timestep);
 }
 
 /* ========================================================================
@@ -4865,221 +4572,8 @@ float *iris_transformer_forward_multirefs_flux(iris_transformer_flux_t *tf,
                                                 const iris_ref_t *refs, int num_refs,
                                                 const float *txt_emb, int txt_seq,
                                                 float timestep) {
-    /* No references - delegate to regular forward */
-    if (refs == NULL || num_refs == 0) {
-        return iris_transformer_forward_flux(tf, img_latent, img_h, img_w,
-                                        txt_emb, txt_seq, timestep);
-    }
-
-    /* Single reference - use optimized path */
-    if (num_refs == 1) {
-        return iris_transformer_forward_refs_flux(tf, img_latent, img_h, img_w,
-                                                  refs[0].latent, refs[0].h, refs[0].w,
-                                                  refs[0].t_offset,
-                                                  txt_emb, txt_seq, timestep);
-    }
-
-#ifdef IRIS_DEV
-    if (tf->dev) {
-        float *out = forward_dev_flux(tf, img_latent, img_h, img_w, refs, num_refs,
-                                       txt_emb, txt_seq, timestep);
-        if (out) return out;
-    }
-#endif
-    int hidden = tf->hidden_size;
-    int img_seq = img_h * img_w;
-    int axis_dim = 32;
-    int channels = tf->latent_channels;
-
-    /* Calculate total reference sequence length */
-    int total_ref_seq = 0;
-    for (int r = 0; r < num_refs; r++) {
-        total_ref_seq += refs[r].h * refs[r].w;
-    }
-
-    int combined_img_seq = img_seq + total_ref_seq;
-    int total_seq = combined_img_seq + txt_seq;
-
-    /* Ensure work buffers */
-    if (ensure_work_buffers(tf, total_seq) < 0) {
-        fprintf(stderr, "Failed to allocate work buffers for seq_len=%d\n", total_seq);
-        return NULL;
-    }
-    if (ensure_attn_scores(tf, combined_img_seq, txt_seq) < 0) {
-        fprintf(stderr, "Failed to allocate attention scores buffer\n");
-        return NULL;
-    }
-
-    /* Get timestep embedding */
-    int sincos_dim = tf->time_embed.sincos_dim;
-    float *t_emb = (float *)malloc(hidden * sizeof(float));
-    float t_sincos[256];
-    get_timestep_embedding(t_sincos, timestep * 1000.0f, sincos_dim, 10000.0f);
-    time_embed_forward(t_emb, t_sincos, &tf->time_embed, hidden, tf->t_emb_silu);
-
-    /* Allocate combined RoPE arrays */
-    float *combined_rope_cos = (float *)malloc(combined_img_seq * axis_dim * 4 * sizeof(float));
-    float *combined_rope_sin = (float *)malloc(combined_img_seq * axis_dim * 4 * sizeof(float));
-
-    /* Compute RoPE for target image (T=0) */
-    compute_rope_2d(combined_rope_cos, combined_rope_sin, img_h, img_w, axis_dim, tf->rope_theta);
-
-    /* Compute RoPE for each reference and append */
-    int rope_offset = img_seq * axis_dim * 4;
-    for (int r = 0; r < num_refs; r++) {
-        int ref_seq = refs[r].h * refs[r].w;
-        compute_rope_2d_with_t_offset(combined_rope_cos + rope_offset,
-                                      combined_rope_sin + rope_offset,
-                                      refs[r].h, refs[r].w,
-                                      axis_dim, tf->rope_theta, refs[r].t_offset);
-        rope_offset += ref_seq * axis_dim * 4;
-    }
-
-    /* Get cached text RoPE */
-    float *txt_rope_cos, *txt_rope_sin;
-    get_cached_txt_rope(tf, txt_seq, &txt_rope_cos, &txt_rope_sin);
-
-    /* Transpose and concatenate all image latents */
-    float *combined_transposed = (float *)malloc(combined_img_seq * channels * sizeof(float));
-
-    /* Target image */
-    for (int pos = 0; pos < img_seq; pos++) {
-        for (int c = 0; c < channels; c++) {
-            combined_transposed[pos * channels + c] = img_latent[c * img_seq + pos];
-        }
-    }
-
-    /* Reference images */
-    int trans_offset = img_seq;
-    for (int r = 0; r < num_refs; r++) {
-        int ref_seq = refs[r].h * refs[r].w;
-        for (int pos = 0; pos < ref_seq; pos++) {
-            for (int c = 0; c < channels; c++) {
-                combined_transposed[(trans_offset + pos) * channels + c] =
-                    refs[r].latent[c * ref_seq + pos];
-            }
-        }
-        trans_offset += ref_seq;
-    }
-
-#ifdef USE_METAL
-    /* Try BF16 GPU-accelerated path for multi-ref img2img. */
-    if (iris_metal_available() && iris_bf16_pipeline_available() && tf->use_bf16) {
-        float *bf16_output = iris_transformer_forward_bf16_flux(tf, combined_transposed, combined_img_seq,
-                                                           img_seq, /* extract_seq = target only */
-                                                           txt_emb, txt_seq, t_emb,
-                                                           combined_rope_cos, combined_rope_sin,
-                                                           txt_rope_cos, txt_rope_sin);
-        if (bf16_output) {
-            free(combined_transposed);
-            free(t_emb);
-            free(combined_rope_cos);
-            free(combined_rope_sin);
-            /* txt_rope is cached - don't free */
-            return bf16_output;
-        } else {
-            BF16_DEBUG("[BF16] bf16 pipeline failed for multi-refs, falling back\n");
-        }
-    }
-#endif
-
-    /* Project combined image latent to hidden */
-    float *combined_hidden = (float *)malloc(combined_img_seq * hidden * sizeof(float));
-    LINEAR_BF16_OR_F32(combined_hidden, combined_transposed, tf->img_in_weight, tf->img_in_weight_bf16,
-                       combined_img_seq, tf->latent_channels, hidden);
-    free(combined_transposed);
-
-    /* Project text embeddings to hidden */
-    float *txt_hidden = tf->txt_hidden;
-    LINEAR_BF16_OR_F32(txt_hidden, txt_emb, tf->txt_in_weight, tf->txt_in_weight_bf16,
-                       txt_seq, tf->text_dim, hidden);
-
-    /* Pre-compute AdaLN modulation */
-    int double_mod_size = hidden * 6;
-    for (int j = 0; j < hidden; j++) {
-        float x = t_emb[j];
-        tf->t_emb_silu[j] = x / (1.0f + expf(-x));
-    }
-    iris_linear_nobias(tf->double_mod_img, tf->t_emb_silu, tf->adaln_double_img_weight,
-                       1, hidden, double_mod_size);
-    iris_linear_nobias(tf->double_mod_txt, tf->t_emb_silu, tf->adaln_double_txt_weight,
-                       1, hidden, double_mod_size);
-
-    /* Double blocks */
-    for (int i = 0; i < tf->num_double_layers; i++) {
-        if (tf->use_mmap) {
-            load_double_block_weights(&tf->double_blocks[i], tf->sf_files, tf->num_sf_files, i,
-                                      tf->hidden_size, tf->mlp_hidden, tf->use_bf16);
-        }
-        double_block_forward(combined_hidden, txt_hidden,
-                             &tf->double_blocks[i],
-                             tf->double_mod_img, tf->double_mod_txt,
-                             combined_rope_cos, combined_rope_sin,
-                             txt_rope_cos, txt_rope_sin,
-                             combined_img_seq, txt_seq, tf);
-        if (tf->use_mmap) {
-            free_double_block_weights(&tf->double_blocks[i]);
-        }
-        if (iris_substep_callback)
-            iris_substep_callback(IRIS_SUBSTEP_DOUBLE_BLOCK, i, tf->num_double_layers);
-    }
-
-    /* Concatenate for single blocks */
-    float *concat_hidden = (float *)malloc(total_seq * hidden * sizeof(float));
-    memcpy(concat_hidden, txt_hidden, txt_seq * hidden * sizeof(float));
-    memcpy(concat_hidden + txt_seq * hidden, combined_hidden, combined_img_seq * hidden * sizeof(float));
-    free(combined_hidden);
-
-    single_blocks_forward(concat_hidden, t_emb, combined_rope_cos, combined_rope_sin,
-                          txt_rope_cos, txt_rope_sin, total_seq, txt_seq, tf, 1);
-
-    /* Extract ONLY target image hidden states */
-    float *img_hidden = (float *)malloc(img_seq * hidden * sizeof(float));
-    memcpy(img_hidden, concat_hidden + txt_seq * hidden, img_seq * hidden * sizeof(float));
-    free(concat_hidden);
-
-    /* Final layer */
-    for (int i = 0; i < hidden; i++) {
-        float x = t_emb[i];
-        tf->t_emb_silu[i] = x / (1.0f + expf(-x));
-    }
-
-    float *final_mod = tf->double_mod_img;
-    iris_linear_nobias(final_mod, tf->t_emb_silu, tf->final_norm_weight, 1, hidden, hidden * 2);
-
-    float *final_scale = final_mod;
-    float *final_shift = final_mod + hidden;
-
-    float *final_norm = tf->work1;
-    apply_adaln(final_norm, img_hidden, final_shift, final_scale, img_seq, hidden, 1e-6f);
-    free(img_hidden);
-
-    float *output_nlc = (float *)malloc(img_seq * tf->latent_channels * sizeof(float));
-    LINEAR_BF16_OR_F32(output_nlc, final_norm, tf->final_proj_weight, tf->final_proj_weight_bf16,
-                       img_seq, hidden, tf->latent_channels);
-
-    /* Transpose output from NLC to NCHW */
-    float *output = (float *)malloc(img_seq * tf->latent_channels * sizeof(float));
-    for (int pos = 0; pos < img_seq; pos++) {
-        for (int c = 0; c < channels; c++) {
-            output[c * img_seq + pos] = output_nlc[pos * channels + c];
-        }
-    }
-    free(output_nlc);
-
-    free(t_emb);
-    free(combined_rope_cos);
-    free(combined_rope_sin);
-    /* Text RoPE buffers are cached in the transformer and freed in iris_transformer_free_flux(). */
-
-    if (iris_substep_callback)
-        iris_substep_callback(IRIS_SUBSTEP_FINAL_LAYER, 0, 1);
-
-#ifdef USE_METAL
-    iris_gpu_sync();
-#endif
-
-    return output;
+    return flux_forward_internal(tf, img_latent, img_h, img_w, refs,
+                                 refs ? num_refs : 0, txt_emb, txt_seq, timestep);
 }
 
 /* ========================================================================
