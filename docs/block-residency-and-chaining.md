@@ -354,6 +354,45 @@ The prototype is enabled with `IRIS_TRIAL_TRANSPOSED_FUSED=1` in the
 scratch build. Scripts, timings, and resource samples are in
 `~/iris-lite-laptop/flux2-fused-gemm.fGYDBo`.
 
+### Transposed fused projection integration
+
+The hybrid build defaults to the transposed layout on CUDA compute
+capability 6.1 for the Klein 4B fused `3072 → 27648` INT8 input projection
+at 512 or more tokens. The resident and separate projection schedules use
+the same upload and GEMM routine, including when SwiGLU runs on the CPU.
+The sidecar stores the original INT8 values and scales. The transposition
+reuses the existing device workspace and pinned staging. Set
+`IRIS_CUDA_TRANSPOSED_FUSED=0` to select the original layout. If cuBLAS
+rejects the NN configuration, the routine reloads the weights in their
+original layout and uses TN for subsequent projections in that process.
+
+A synthetic sweep on the MX330 reproduced all INT32 accumulators with
+both layouts. For the Klein 4B shape, the median paired GEMM-only saving
+was 14.5 ms at 256 tokens and 30.8–149.2 ms across the tested sizes from
+512 to 2,560 tokens. The real prototype spent about 13.7 ms per projection
+on transposition. The synthetic Klein 9B shape (`4096 → 36864`) saved
+5.2–12.0 ms across 512 to 1,536 tokens before transposition. These results
+set the default eligibility bound for this layout.
+
+The integration pair at 512×512 reproduced the prototype PNG byte for
+byte with the default and original layouts. Sampled peaks were 439 MiB
+during denoising and 599 MiB over the whole run in both cases. This pair
+saved 2.98 s in single blocks with variable Windows CPU load. The
+alternating prototype runs above give the performance estimate. The
+integrated default also reproduced the two-reference 256×256 PNG byte
+for byte at 387 MiB sampled peak VRAM.
+
+A 170 MiB workspace cap selected separate projections with GPU SwiGLU.
+That schedule executed 40 transposed fused projections over two steps
+and reproduced the original-layout PNG. Injecting
+`CUBLAS_STATUS_NOT_SUPPORTED` into the first NN call triggered a single
+retry in the original layout and also reproduced the PNG. With
+`IRIS_CUDA_SINGLE_BLOCK=0`, the separate CUDA projections executed 40
+transposed calls with CPU SwiGLU and reproduced their original-layout
+PNG. `make test` passed all three FLUX.2 cases with and without the
+expanded INT8 sidecar. The shape sweep and integration logs are in
+`~/iris-lite-laptop/flux2-fused-merge.m8wNQo`.
+
 ---
 
 ## Dropped and superseded transformer trials

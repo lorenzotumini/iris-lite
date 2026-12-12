@@ -2107,7 +2107,7 @@ cleanup:
 #ifdef USE_CUDA_OFFLOAD
 static int int8_projection(const iris_transformer_flux_t *tf, const char *name, float *out,
                             const float *x, int seq, int in_dim, int out_dim,
-                            int first_row, int weight_rows, int qkv_cols);
+                            int first_row, int weight_rows, int qkv_cols, int fused_input);
 #endif
 
 /* SwiGLU FFN with optional bf16 weights - uses pre-allocated buffers from tf */
@@ -2129,14 +2129,14 @@ static void swiglu_ffn_bf16(float *out, const float *x,
 #ifdef USE_CUDA_OFFLOAD
     char name[256];
     snprintf(name, sizeof(name), "transformer_blocks.%td.%s.linear_in.weight", block_index, stream_name);
-    if (!int8_projection(tf, name, gate, x, seq, hidden, mlp_hidden, 0, 2 * mlp_hidden, 0))
+    if (!int8_projection(tf, name, gate, x, seq, hidden, mlp_hidden, 0, 2 * mlp_hidden, 0, 0))
 #else
     (void)block_index;
     (void)stream_name;
 #endif
         LINEAR_BF16_OR_F32(gate, x, gate_weight, gate_weight_bf16, seq, hidden, mlp_hidden);
 #ifdef USE_CUDA_OFFLOAD
-    if (!int8_projection(tf, name, up, x, seq, hidden, mlp_hidden, mlp_hidden, 2 * mlp_hidden, 0))
+    if (!int8_projection(tf, name, up, x, seq, hidden, mlp_hidden, mlp_hidden, 2 * mlp_hidden, 0, 0))
 #endif
         LINEAR_BF16_OR_F32(up, x, up_weight, up_weight_bf16, seq, hidden, mlp_hidden);
     iris_gpu_end_batch();
@@ -2147,7 +2147,7 @@ static void swiglu_ffn_bf16(float *out, const float *x,
     /* Down projection */
 #ifdef USE_CUDA_OFFLOAD
     snprintf(name, sizeof(name), "transformer_blocks.%td.%s.linear_out.weight", block_index, stream_name);
-    if (!int8_projection(tf, name, out, gate, seq, mlp_hidden, hidden, 0, hidden, 0))
+    if (!int8_projection(tf, name, out, gate, seq, mlp_hidden, hidden, 0, hidden, 0, 0))
 #endif
         LINEAR_BF16_OR_F32(out, gate, down_weight, down_weight_bf16, seq, mlp_hidden, hidden);
 
@@ -3459,13 +3459,13 @@ static safetensors_file_t *open_int8_weights(const iris_transformer_flux_t *tf,
 }
 
 static int single_block_int8(iris_transformer_flux_t *tf, const single_block_t *block,
-                              const char *projection, float *out, const float *x,
+                              int fused_input, float *out, const float *x,
                               int seq, int in_dim, int out_dim, int qkv_cols) {
     if (!tf->int8_weights) return 0;
     char name[256];
     snprintf(name, sizeof(name), "single_transformer_blocks.%td.attn.%s.weight",
-             block - tf->single_blocks, projection);
-    return int8_projection(tf, name, out, x, seq, in_dim, out_dim, 0, out_dim, qkv_cols);
+             block - tf->single_blocks, fused_input ? "to_qkv_mlp_proj" : "to_out");
+    return int8_projection(tf, name, out, x, seq, in_dim, out_dim, 0, out_dim, qkv_cols, fused_input);
 }
 
 static int read_int8_projection(const iris_transformer_flux_t *tf, const char *name,
@@ -3488,12 +3488,12 @@ static int read_int8_projection(const iris_transformer_flux_t *tf, const char *n
 
 static int int8_projection(const iris_transformer_flux_t *tf, const char *name, float *out,
                             const float *x, int seq, int in_dim, int out_dim,
-                            int first_row, int weight_rows, int qkv_cols) {
+                            int first_row, int weight_rows, int qkv_cols, int fused_input) {
     const int8_t *packed;
     const float *scales;
     return read_int8_projection(tf, name, in_dim, weight_rows, &packed, &scales) &&
            iris_cuda_offload_linear_int8(out, x, packed + (size_t)first_row * in_dim,
-                                        scales + first_row, seq, in_dim, out_dim, qkv_cols);
+                                        scales + first_row, seq, in_dim, out_dim, qkv_cols, fused_input);
 }
 
 static int single_block_cuda(iris_transformer_flux_t *tf, const single_block_t *block,
@@ -3640,10 +3640,10 @@ static void single_block_forward(float *hidden, const single_block_t *block,
     float *fused_out = tf->work2;
     int fused_swiglu = 0;
 #ifdef USE_CUDA_OFFLOAD
-    fused_swiglu = single_block_int8(tf, block, "to_qkv_mlp_proj", fused_out, norm,
+    fused_swiglu = single_block_int8(tf, block, 1, fused_out, norm,
                                     seq, h_size, fused_dim, 3 * h_size);
     if (!fused_swiglu &&
-        !single_block_int8(tf, block, "to_qkv_mlp_proj", fused_out, norm, seq, h_size, fused_dim, 0))
+        !single_block_int8(tf, block, 1, fused_out, norm, seq, h_size, fused_dim, 0))
 #endif
         LINEAR_BF16_OR_F32(fused_out, norm, block->qkv_mlp_weight, block->qkv_mlp_weight_bf16,
                            seq, h_size, fused_dim);
@@ -3727,7 +3727,7 @@ static void single_block_forward(float *hidden, const single_block_t *block,
 
     float *proj_out = tf->work1;
 #ifdef USE_CUDA_OFFLOAD
-    if (!single_block_int8(tf, block, "to_out", proj_out, concat, seq, h_size + mlp_hidden, h_size, 0))
+    if (!single_block_int8(tf, block, 0, proj_out, concat, seq, h_size + mlp_hidden, h_size, 0))
 #endif
         LINEAR_BF16_OR_F32(proj_out, concat, block->proj_mlp_weight, block->proj_mlp_weight_bf16,
                            seq, h_size + mlp_hidden, h_size);

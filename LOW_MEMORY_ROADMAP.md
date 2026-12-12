@@ -36,7 +36,7 @@ allow them.
 | **Single blocks — within-block residency** | Default | Default | Scratch (`04d10ab`) | Yes | Yes | Unified runner (`8bc094b`) · [Block residency & chaining](docs/block-residency-and-chaining.md#within-block-activation-residency--single-blocks) |
 | **Single blocks — across-block chaining** | Default | Default | Untested | Yes | Yes | Default (`IRIS_CUDA_SINGLE_CHAIN=0` disables) · [Chaining](docs/block-residency-and-chaining.md#across-block-chaining--single-blocks--cuda-event-profiling) |
 | **Single blocks — fused INT8 SwiGLU epilogue** | N/A | Resident and separate CUDA projections | N/A | Yes | Yes | `IRIS_CUDA_SINGLE_BLOCK=0` selects CPU SwiGLU · [SwiGLU](docs/block-residency-and-chaining.md#chained-int8-single-block-swiglu) |
-| **Fused QKV/MLP input — transposed INT8 weights** | — | Scratch | — | Scratch | Scratch | 6.13 s saved in 512×512 single blocks on the MX330 · [Transposed weights](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights) |
+| **Fused QKV/MLP input — transposed INT8 weights** | — | Default (SM 6.1, ≥512 tokens) | — | Yes | Yes | Resident and separate CUDA projections · [Transposed weights](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights) |
 | **Double blocks — within-block residency** | Default | Default (INT8 MLP, BF16 attn) | No | Yes | Yes | Enabled when workspace fits · [Double blocks](docs/block-residency-and-chaining.md#within-block-activation-residency--double-blocks) |
 | **Double blocks — across-block chaining** | Scratch | Scratch | — | Scratch | Scratch (INT8) | Median four-step estimates were 0.24 s FP32 and 0.44 s INT8 on the MX330 · [Double-block chaining](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks) |
 | **Double-to-single transition** | Host handoff | Host handoff | — | Yes | Yes | The host concatenates the text and image states before the single blocks. |
@@ -49,7 +49,7 @@ allow them.
 
 ## Current bottlenecks on the MX330 baseline
 
-The hybrid engine keeps activations on CUDA within double blocks and across consecutive single blocks in both generation routes. The double blocks still return their state to the host. The monitored 512×512 four-step expanded INT8 runs with four OpenBLAS threads and saved embeddings averaged **42.53 s** denoising, including about **30 s** in single blocks and **11–12 s** in double blocks. Decode took **12.0–12.9 s** across the paired series. Qwen3 encoding took about **10–16 s** in separate runs.
+The hybrid engine keeps activations on CUDA within double blocks and across consecutive single blocks in both generation routes. The double blocks still return their state to the host. With the transposed fused projection enabled, two monitored 512×512 four-step expanded INT8 runs with four OpenBLAS threads and saved embeddings averaged **37.79 s** denoising, including **25.02 s** in single blocks. Decode took **12.7–14.7 s** in those runs. Qwen3 encoding took about **10–16 s** in separate runs. [Transposed weights](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights)
 
 Chaining single blocks removes **2.67 GiB** of host–device activation transfers per 512×512 generation (saving **3.90 s** in denoising and **4.38 s** end-to-end across three monitored INT8 pairs). Extra reference tokens raise workspace requirements.
 
@@ -57,7 +57,7 @@ Chaining single blocks removes **2.67 GiB** of host–device activation transfer
 |---|---|
 | **VRAM (2 GiB)** | Not the bottleneck. INT8 denoising peaked at **421 MiB** unchained and **439 MiB** chained; whole-run peak stayed at **599 MiB** (set by VAE decode). |
 | **Transfers and staging** | The profile measured **5.46 s** of weight uploads per image. Host staging varied across fresh processes. Single-block chaining cut activation copy time by **1.17 s** and moved AdaLN and the gated residual from the CPU to CUDA. Those CPU operations took **3.13 s** in the profiled baseline. |
-| **GPU compute** | Main speed limit. Resident block profiles measured **~24 s** of projection GEMMs (~18 s in single-block INT8 GEMMs) and **~7.8 s** of tiled attention; direct 4-bit (`Q4_K`) kernels can trim compute further incrementally. |
+| **GPU compute** | Main speed limit. Resident block profiles measured **~24 s** of projection GEMMs and **~7.8 s** of tiled attention before the fused layout change. The fused input GEMMs then took **5.09 s**, with **1.10 s** for transposition, down from **12.21 s** of fused input GEMMs in the original profile. |
 | **Host RAM / disk I/O** | Main usability limit on low-RAM laptops (**7.72–7.73 GiB** peak RSS with BF16 + INT8 sidecar; **6.34 GiB** with input-only `Q4_K`, **5.63 GiB** with both single-block projections `Q4_K`). |
 
 The remaining quantization targets are the unquantized double-block attention projections, the Qwen3 text encoder, and replacing BF16 weights on disk instead of keeping a separate sidecar.
@@ -88,7 +88,7 @@ and candidate runs. Record GPU clocks and temperatures, Windows CPU and
 memory activity, and WSL swap I/O. Use CUDA events for kernel timings and
 repeat pairs with host stalls before drawing wall-time conclusions.
 
-- **Single-block matrix multiplies:** The transposed INT8 weight prototype saved **6.13 s** in single blocks at 512×512, using the existing workspace and reproducing the stock PNG. The two-reference single-block check saved **1.25 s per step**. Benchmark the same representation on the output projection and double-block MLP shapes independently. [Transposed weights](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights)
+- Benchmark transposed INT8 weights separately for the **single-block output projection and double-block MLPs**, including the cost to transpose streamed weights. The default fused input layout saved **6.13 s** in 512×512 single blocks and **1.25 s per step** in the two-reference check. [Transposed weights](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights)
 - **Tiled attention:** Measure QKᵀ, softmax, and the value pass separately in the shared FP32 CUDA routine. Compare query tile sizes within the workspace budget before changing the algorithm. Include the longer sequences from reference images and compare outputs with the existing implementation.
 - **Compact INT8 checkpoint (low host RAM / disk):** Prototype replacing BF16 tensors with the existing INT8 weights for eligible projections rather than carrying a sidecar. Tensor payloads suggest **4.15 GiB** for FLUX.2 Klein 4B vs. **7.22 GiB** in BF16. Verify GPU output parity, CPU fallback, and fresh-process peak RSS.
 - **Expand quantization to remaining BF16 layers:** Quantize double-block attention projections and Qwen3 in separate experiments, prioritizing host RAM and disk footprint when quantized weights replace originals. Measure embedding/image quality, peak RSS, and phase timings.

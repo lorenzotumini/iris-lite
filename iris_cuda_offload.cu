@@ -18,6 +18,8 @@ static void *workspace;
 static uint16_t *staging;
 static size_t workspace_size, staging_size, peak_workspace;
 static size_t projections, int8_projections;
+static size_t transposed_fused_projections;
+static bool transposed_fused_enabled;
 static size_t attention_calls;
 static size_t joint_attention_calls;
 static int attention_enabled;
@@ -63,6 +65,9 @@ static void cleanup(void) {
         fprintf(stderr, "CUDA offload: %zu tiled FP32 VAE convolutions\n", vae_convolutions);
     if (iris_verbose && int8_projections)
         fprintf(stderr, "CUDA offload: %zu INT8 projections\n", int8_projections);
+    if (iris_verbose && transposed_fused_projections)
+        fprintf(stderr, "CUDA offload: %zu transposed fused INT8 projections\n",
+                transposed_fused_projections);
     free_workspace();
     if (staging) cudaFreeHost(staging);
     if (blas) cublasDestroy(blas);
@@ -108,6 +113,9 @@ int iris_cuda_offload_available(void) {
         cudaGetLastError();
         return 0;
     }
+    const char *transposed_fused = getenv("IRIS_CUDA_TRANSPOSED_FUSED");
+    transposed_fused_enabled = properties.major == 6 && properties.minor == 1 &&
+                               (!transposed_fused || strcmp(transposed_fused, "0") != 0);
     atexit(cleanup);
     available = 1;
     if (iris_verbose)
@@ -681,8 +689,54 @@ static int int8_project_eligible(int rows, int in, int out) {
     return projection_eligible(rows, in, out) && in % 4 == 0 && in <= INT32_MAX / (127 * 127);
 }
 
+static constexpr int weight_tile = 32;
+static constexpr int weight_tile_rows = 8;
+
+__global__ static void transpose_int8_weight_rows(int8_t *dst, const int8_t *src, int in,
+                                                  int out, int start_row, int rows) {
+    __shared__ int8_t tile[weight_tile][weight_tile + 1];
+    const int x = threadIdx.x, y = threadIdx.y;
+    const int input_col = blockIdx.x * weight_tile + x;
+    const int weight_row = blockIdx.y * weight_tile + y;
+    for (int j = 0; j < weight_tile; j += weight_tile_rows) {
+        if (input_col < in && weight_row + j < rows)
+            tile[y + j][x] = src[(size_t)(weight_row + j) * in + input_col];
+    }
+    __syncthreads();
+    const int output_row = blockIdx.x * weight_tile + y;
+    const int output_col = blockIdx.y * weight_tile + x;
+    for (int j = 0; j < weight_tile; j += weight_tile_rows) {
+        if (output_row + j < in && output_col < rows)
+            dst[(size_t)(output_row + j) * out + start_row + output_col] = tile[x][y + j];
+    }
+}
+
+static int upload_int8_weights(const Int8ProjectionBuffers &buffers, const int8_t *weights,
+                               int in, int out, size_t chunk_limit, bool transpose) {
+    const size_t count = (size_t)in * out;
+    for (size_t offset = 0; offset < count; offset += chunk_limit) {
+        const size_t bytes = count - offset < chunk_limit ? count - offset : chunk_limit;
+        // The output accumulator is idle until GEMM and can hold one upload chunk.
+        int8_t *upload = transpose ? (int8_t *)buffers.accum : buffers.weights + offset;
+        memcpy(staging, weights + offset, bytes);
+        if (cudaMemcpyAsync(upload, staging, bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess)
+            return 0;
+        if (transpose) {
+            const int rows = bytes / in;
+            const dim3 grid((in + weight_tile - 1) / weight_tile, (rows + weight_tile - 1) / weight_tile);
+            const dim3 block(weight_tile, weight_tile_rows);
+            transpose_int8_weight_rows<<<grid, block, 0, stream>>>(buffers.weights, upload, in, out,
+                                                                  offset / in, rows);
+            if (cudaGetLastError() != cudaSuccess) return 0;
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return 0;
+    }
+    return 1;
+}
+
 static int project_int8_device(const float *dx, const int8_t *weights, const float *scales,
-                               int rows, int in, int out, const Int8ProjectionBuffers &buffers) {
+                               int rows, int in, int out, const Int8ProjectionBuffers &buffers,
+                               bool fused_input = false) {
     auto *dx8 = buffers.input;
     auto *dw8 = buffers.weights;
     auto *accum = buffers.accum;
@@ -695,22 +749,40 @@ static int project_int8_device(const float *dx, const int8_t *weights, const flo
     if (cudaGetLastError() != cudaSuccess ||
         cudaMemcpyAsync(weight_scale, scales, out * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
         return 0;
-    for (size_t offset = 0; offset < w_count; offset += pin_bytes) {
-        size_t chunk = w_count - offset < pin_bytes ? w_count - offset : pin_bytes;
-        memcpy(staging, weights + offset, chunk);
-        if (cudaMemcpyAsync(dw8 + offset, staging, chunk, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-            cudaStreamSynchronize(stream) != cudaSuccess) return 0;
+    const auto gemm = [&](bool transpose) {
+        return cublasGemmEx(blas, transpose ? CUBLAS_OP_N : CUBLAS_OP_T, CUBLAS_OP_N,
+                            out, rows, in, &one, dw8, CUDA_R_8I, transpose ? out : in,
+                            dx8, CUDA_R_8I, in, &zero, accum, CUDA_R_32I, out,
+                            CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
+    };
+
+    // cuBLAS layout performance is shape-dependent. These are the measured
+    // Klein 4B fused dimensions, with enough rows to pay for the transpose.
+    if (fused_input && transposed_fused_enabled && rows >= 512 && in == 3072 && out == 27648) {
+        const size_t accum_bytes = (size_t)rows * out * sizeof(int32_t);
+        const size_t copy_limit = pin_bytes < accum_bytes ? pin_bytes : accum_bytes;
+        const size_t tile_bytes = (size_t)in * weight_tile;
+        const size_t chunk_bytes = copy_limit / tile_bytes * tile_bytes;
+        if (chunk_bytes) {
+            if (!upload_int8_weights(buffers, weights, in, out, chunk_bytes, true)) return 0;
+            const cublasStatus_t status = gemm(true);
+            if (status == CUBLAS_STATUS_SUCCESS) {
+                transposed_fused_projections++;
+                return 1;
+            }
+            if (status != CUBLAS_STATUS_NOT_SUPPORTED && status != CUBLAS_STATUS_ARCH_MISMATCH &&
+                status != CUBLAS_STATUS_INVALID_VALUE)
+                return 0;
+            transposed_fused_enabled = false;
+        }
     }
-    if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in,
-                     &one, dw8, CUDA_R_8I, in, dx8, CUDA_R_8I, in, &zero,
-                     accum, CUDA_R_32I, out, CUBLAS_COMPUTE_32I,
-                     CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
-        return 0;
-    return 1;
+    return upload_int8_weights(buffers, weights, in, out, pin_bytes, false) &&
+           gemm(false) == CUBLAS_STATUS_SUCCESS;
 }
 
 int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weights,
-                                  const float *scales, int rows, int in, int out, int qkv_cols) {
+                                  const float *scales, int rows, int in, int out, int qkv_cols,
+                                  int fused_input) {
     if (!int8_project_eligible(rows, in, out) || !iris_cuda_offload_available())
         return 0;
     if (qkv_cols && (!single_block_enabled || qkv_cols >= out || (out - qkv_cols) % 2))
@@ -743,7 +815,7 @@ int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weight
     if (cudaMemcpyAsync(dx, x, x_count * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
         return abort_offload(false);
     if (!project_int8_device(dx, weights, scales, rows, in, out,
-                             { dx8, dw8, accum, row_scale, weight_scale }))
+                             { dx8, dw8, accum, row_scale, weight_scale }, fused_input != 0))
         return abort_offload(false);
     if (qkv_cols) {
         pack_int8_swiglu<<<(unsigned)((download_count + 255) / 256), 256, 0, stream>>>(
@@ -846,7 +918,8 @@ int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *b
 
     if (input_int8) {
         const auto first = int8_projection_buffers(scratch + matrix_bytes, seq, hidden, fused_width);
-        if (!project_int8_device(input, block->input_int8, block->input_scales, seq, hidden, fused_width, first))
+        if (!project_int8_device(input, block->input_int8, block->input_scales,
+                                 seq, hidden, fused_width, first, true))
             return abort_offload(true);
         pack_int8_swiglu<<<(fused_elements + 255) / 256, 256, 0, stream>>>(
             fused, first.accum, first.row_scale, first.weight_scale, fused_width, 3 * hidden, mlp, fused_elements);
