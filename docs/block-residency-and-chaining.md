@@ -10,6 +10,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Across-block chaining — Single blocks & CUDA event profiling](#across-block-chaining--single-blocks--cuda-event-profiling)
 - [Across-block chaining — Double blocks](#across-block-chaining--double-blocks)
 - [Single-block INT8 projection split](#single-block-int8-projection-split)
+- [Transposed INT8 fused input weights](#transposed-int8-fused-input-weights)
 - [Dropped and superseded transformer trials](#dropped-and-superseded-transformer-trials)
 
 ---
@@ -283,6 +284,75 @@ rows and from −2.84 to +5.72 ms at 1,280 rows. Its median saving at
 1,536 rows projects to about 0.21 s across the 80 input projections
 before any integration effects. Keep the existing unsplit GEMM.
 The profiler and partition test are in the same scratch archive.
+
+## Transposed INT8 fused input weights
+
+The MX330 scratch build at `3afaf2c` tested three representations for
+the 3,072 → 27,648 fused QKV/MLP input projection. The stock path
+uses the checkpoint's row-major weight order and cuBLAS TN. The
+candidate stores the same signed INT8 values in the transposed memory
+order and uses cuBLAS NN. A third layout swaps the operands and writes
+the accumulators in feature-major order.
+
+The resident-input microbenchmark screened the default and explicit
+cuBLAS algorithms for each layout. It checked the fastest two supported
+variants per layout against every stock INT32 accumulator, then measured
+ten alternating pairs per variant. Both NN cases below used the default
+cuBLAS algorithm.
+
+| Rows | Stock TN, median | Transposed weights NN, median | Median paired saving |
+|---|---:|---:|---:|
+| 1,536 | 151.604 ms | 62.529 ms | 89.249 ms |
+| 1,280 | 126.978 ms | 52.347 ms | 74.131 ms |
+
+The best explicit algorithm in the stock layout saved 11.216 ms at
+1,536 rows. The best feature-major case saved 11.385 ms before any
+epilogue changes. All shortlisted cases matched the stock accumulators
+exactly.
+
+For the full-generation prototype, each streamed weight chunk goes into
+the idle INT32 accumulator buffer. A CUDA tile transpose writes it into
+the existing weight buffer before GEMM. This reuses the loaded sidecar
+and the projection workspace. An instrumented warm-up measured
+**5.090 s** for 80 fused input GEMMs and **1.097 s** for their 240
+chunk transposes. The earlier stock profile measured **12.214 s** for
+the same 80 input GEMMs. [CUDA 12.4 cuBLAS GEMM interface](https://docs.nvidia.com/cuda/archive/12.4.0/cublas/index.html#cublasgemmex)
+
+The text-to-image runs used saved bookshop embeddings, seed 56,
+512×512, four steps, and four OpenBLAS threads. After the warm-up,
+fresh processes ran in stock, transposed, transposed, stock order,
+with phase instrumentation disabled.
+
+| Workload | Single blocks, stock / transposed | Denoise, stock / transposed | VAE decode, stock / transposed | Wall, stock / transposed |
+|---|---:|---:|---:|---:|
+| 512×512, first pair | 30.57 / 25.86 s | 43.07 / 38.45 s | 18.1 / 12.7 s | 64.79 / 56.01 s |
+| 512×512, reversed pair | 31.72 / 24.18 s | 46.34 / 37.13 s | 19.7 / 14.7 s | 68.56 / 53.98 s |
+
+The two text pairs saved **6.13 s (19.7%)** on average in the single
+blocks and **6.91 s (15.5%)** across denoising. Decode varied across
+the runs. The single-block timings give the most direct estimate of
+the fused projection change. Sampled VRAM stayed at **439 MiB** during
+denoising and **599 MiB** for the whole run. WSL recorded zero swap I/O
+during denoising in these four runs. Every bookshop PNG matched stock
+byte for byte.
+
+The 256×256 two-reference pair reproduced the stock PNG byte for byte.
+The first transposed process took 23.36 s in denoising compared with
+17.67 s for stock. During the transposed run Windows CPU activity rose
+and WSL recorded 18,566 pages of swap-out. The share of denoising GPU
+samples at 50% utilization or higher fell from 95% to 66%.
+
+The edit was checked again in one process. Each step restored the same
+incoming single-block state for a warm-up and four timed passes in
+transposed, stock, stock, transposed order. The four pairs saved
+**1.25 s per step** on average in the single blocks (range **1.00–1.50 s**),
+about 2.50 s across two steps. The states and final PNG matched stock
+byte for byte. WSL recorded zero swap I/O in the measured passes. Both
+ordinary edit runs reached **387 MiB** sampled VRAM.
+
+The prototype is enabled with `IRIS_TRIAL_TRANSPOSED_FUSED=1` in the
+scratch build. Scripts, timings, and resource samples are in
+`~/iris-lite-laptop/flux2-fused-gemm.fGYDBo`.
 
 ---
 
