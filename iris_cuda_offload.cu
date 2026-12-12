@@ -765,9 +765,10 @@ int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weight
 // Reuse projection scratch after the first GEMM and attention scratch after assembly.
 int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *block) {
     if (!block || !block->input || !block->norm_q || !block->norm_k ||
-        !block->text_cos || !block->text_sin || !block->image_cos || !block->image_sin ||
         block->seq < 512 || block->heads < 1 || block->mlp < 1 ||
         block->dim != attention_head_dim || block->text_seq < 0 || block->text_seq > block->seq ||
+        (block->text_seq > 0 && (!block->text_cos || !block->text_sin)) ||
+        (block->text_seq < block->seq && (!block->image_cos || !block->image_sin)) ||
         !iris_cuda_offload_available() || !attention_enabled || !single_block_enabled)
         return 0;
 
@@ -785,12 +786,12 @@ int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *b
 
     if (input_int8) {
         if (!block->input_scales || !int8_project_eligible(seq, hidden, fused_width)) return 0;
-    } else if (!block->input_bf16 || !projection_eligible(seq, hidden, fused_width)) {
+    } else if (!block->input_bf16) {
         return 0;
     }
     if (output_int8) {
         if (!block->output_scales || !int8_project_eligible(seq, combined_width, hidden)) return 0;
-    } else if (!block->output_bf16 || !projection_eligible(seq, combined_width, hidden)) {
+    } else if (!block->output_bf16) {
         return 0;
     }
 

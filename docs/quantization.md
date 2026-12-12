@@ -114,7 +114,12 @@ Requesting CUDA denoiser parameter residency at 1.65 GiB saved **3.30 s** of den
 | Iris Lite (saved embeddings) | 98.36 s | 112.47 s | 655 MiB | 10.63 GiB |
 | sd.cpp (CUDA encoding) | 95.43 s | 126.34 s | 1,255 MiB | 8.25 GiB |
 
-At equal BF16 precision, denoising differed by only **2.93 s**, whereas switching `sd.cpp` from BF16 to `Q4_K_M` cut denoising from **95.43 s to 41.18 s (-57%)** (8,310 MiB → 2,186 MiB first-eval uploads). This proved the speedup comes from lower-bit weights and kernels, not VRAM weight caching. Archive: `~/iris-lite-laptop/flux2-vram-control.0ceUr3`.
+At equal BF16 precision, denoising differed by **2.93 s**. In the same
+engine, switching `sd.cpp` from BF16 to `Q4_K_M` cut denoising from
+**95.43 s to 41.18 s (-57%)** and first-eval uploads from 8,310 to
+2,186 MiB. The precision change had a much larger measured effect
+than changing the VRAM budget or requesting parameter residency.
+Archive: `~/iris-lite-laptop/flux2-vram-control.0ceUr3`.
 
 ---
 

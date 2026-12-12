@@ -43,7 +43,7 @@ FLUX.3 variants (FLUX Kommunity License):
   (downscaled so its 16-px canvas fits 4 MP, reflect-padded, output cropped back),
   several are downscaled under 1 MP and center-cropped. Side cap: IRIS_VAE_MAX_DIM.
 - Text embeddings are generated via Qwen3.
-- VAE is used for latent/image conversion in both families.
+- All three model families use a VAE for latent/image conversion.
 
 # File Structure
 
@@ -61,7 +61,7 @@ iris_metal.m              - Metal GPU acceleration runtime
 iris_metal.h              - Metal/GPU API surface
 iris_dev.h                - Device (CUDA / ROCm / Metal) compute API
 iris_cuda.cu              - CUDA / ROCm (HIP) implementation of iris_dev.h
-iris_cuda_offload.cu      - Optional FP32 CUDA projections, attention, and VAE convolutions
+iris_cuda_offload.cu      - Hybrid FP32/INT8 CUDA projections, block scheduling, attention, and VAE convolutions
 iris_dev_metal.m          - Metal implementation of iris_dev.h
 iris_shaders.metal        - Metal compute kernels
 iris_safetensors.c        - Weight loading
@@ -84,9 +84,9 @@ The project provides these inference build targets:
   one source for nvcc and hipcc). All the transformers, the Qwen3 text
   encoder and the VAE.
 - BLAS: optimized CPU inference via BLAS/OpenBLAS.
-- CUDA offload: experimental OpenBLAS build with selective FP32 GPU
-  projections from mapped BF16 weights, tiled FLUX.2 attention, and VAE
-  decoder convolutions. Uses CUDA 12.x for Pascal.
+- CUDA offload: OpenBLAS hybrid build with selective CUDA projections from
+  mapped BF16 weights or an INT8 sidecar, resident FLUX.2 blocks, tiled
+  attention, and VAE decoder convolutions. Uses CUDA 12.x for Pascal.
 - generic: pure C fallback, very slow.
 
 # Development Rules
@@ -100,6 +100,11 @@ The project provides these inference build targets:
 - Keep code simple and understandable; leave no dead code.
 - If you optimize one backend, verify others were not regressed.
 - Stick to standard C; avoid compiler-specific tricks/pragmas unless strictly required.
+
+Keep the current architecture, optimization coverage, and priorities in
+[LOW_MEMORY_ROADMAP.md](LOW_MEMORY_ROADMAP.md). Record experiment methods and
+measurements in the relevant topic under `docs/` and link to it from the
+[chronological benchmark index](BENCHMARKS.md).
 
 # How To Run
 

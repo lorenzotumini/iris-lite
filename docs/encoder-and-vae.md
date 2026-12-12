@@ -32,6 +32,9 @@ Paired savings ranged from 2.18–4.91 s (apple) and 1.51–2.84 s (workshop).
 3. **Exact FP32 embedding export and reuse (`-e`):**
    Saving the `512 × 7680` tensor as a 15 MiB raw float file and loading it via `-e` in a fresh process skipped **1.1 s** Qwen3 load + **12.8 s** encoding (< 0.1 s load) and produced a byte-identical PNG (apple 512×512: 126.94 s fresh vs. 104.94 s reused, with 8.98 s denoising variance). Archive: `~/iris-lite-laptop/flux2-qwen3.eTWVhC`.
 
+The CLI loads saved embeddings with `-e` for text-to-image. Reference-image
+generation encodes its prompt and uses the same Qwen3 padding skip.
+
 ---
 
 ## Qwen3 projection profile (MLP chaining dropped)

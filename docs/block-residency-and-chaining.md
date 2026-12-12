@@ -48,7 +48,7 @@ GPU joint attention cut average full generation by **14.6 s** (20 calls, 550.3 M
 
 ## Chained INT8 single-block SwiGLU
 
-Integrated as the fallback when the within-block resident schedule is disabled (`IRIS_CUDA_SINGLE_BLOCK=0` selects separate projections with CPU SwiGLU). A CUDA epilogue dequantizes Q, K, and V and runs the CPU's SwiGLU approximation on the gate and up rows, packing the compact `[Q, K, V, SwiGLU]` output into the idle input workspace and shrinking the fused projection download at 512×512 from 162 MiB to 108 MiB (avoiding 4,320 MiB of downloads per image).
+The INT8 resident block uses the CUDA SwiGLU epilogue. The separate CUDA input projection also uses it when the resident block cannot run and the epilogue fits. Setting `IRIS_CUDA_SINGLE_BLOCK=0` selects separate projections with CPU SwiGLU. The epilogue dequantizes Q, K, and V and runs the CPU's SwiGLU approximation on the gate and up rows. It packs the compact `[Q, K, V, SwiGLU]` output, shrinking the separate projection download at 512×512 from 162 MiB to 108 MiB (4,320 MiB saved per image).
 
 Tested at 512×512 with saved embeddings, 4 steps, 4 OpenBLAS threads (`6fd663a` scratch):
 
@@ -145,7 +145,7 @@ Saved **4.07 s** in single blocks, **3.90 s (8.4%)** in denoising, and **4.38 s 
 
 ### CUDA event phase profile (bookshop, cumulative across 80 single and 20 double blocks)
 
-*(Host staging overlaps and varies across fresh processes; uninstrumented baseline also spent 2.80 s in CPU single-block AdaLN/modulation and 0.33 s in CPU single-block residual.)*
+The CUDA events cover selected phases in separate instrumented runs. Host staging measures the CPU copy from mapped weights to pinned memory and varied across processes. The profiled baseline also spent 2.80 s on CPU single-block AdaLN and modulation and 0.33 s on the CPU gated residual.
 
 | Phase | Single, baseline | Single, chained | Double, baseline |
 |---|---:|---:|---:|
@@ -170,7 +170,41 @@ A control isolating only the host round-trip (both modes using CUDA AdaLN/residu
 | Expanded INT8 | 36.93 / 29.91 s | 50.66 / 42.37 s | 67.35 / 57.70 s | 599 / 599 MiB |
 | FP32 | 74.68 / 64.74 s | 94.64 / 85.56 s | 107.86 / 106.89 s | 655 / 681 MiB |
 
-`8bc094b` subsequently parameterized the CUDA single-block runner (`iris_cuda_offload_single_block` with `iris_cuda_single_block_t`) and unified the FLUX.2 forward pass (`flux_forward_internal`) across txt2img, single-ref img2img, and multi-ref conditioning, passing all 5 FP32 and INT8 FLUX.2 regression tests.
+`8bc094b` subsequently parameterized the CUDA single-block runner
+(`iris_cuda_offload_single_block` with `iris_cuda_single_block_t`) and unified
+the FLUX.2 forward pass (`flux_forward_internal`) across text-to-image,
+single-reference editing, and multi-reference conditioning.
+
+### Refactor audit
+
+In the refactor checks, FP32 peak device workspace fell from 626 to 554 MiB
+for 512×512 text-to-image and from 581 to 521 MiB for 256×256 generation with
+two references. The shared layout reuses input projection scratch for the
+combined attention and MLP output once the first GEMM has finished. Both
+checks reproduced the pre-refactor PNG byte for byte. The expanded INT8
+text-to-image and two-reference checks also matched their prior PNGs exactly.
+
+A two-step FP32 single-reference edit at 448×448 chained both steps at
+624.2 MiB of device workspace under the 640 MiB cap (CUDA 12.4, WSL2,
+Windows driver 582.66). During denoising
+the GPU reached at least 50% utilization in 94% of samples, with a
+1,695 MHz median clock in those samples and zero WSL swap-ins. The
+single-reference route can resize the input to the output dimensions.
+With both images at 512×512 and 512 text tokens, the chain would
+require about 686 MiB. That edit attempt fell back to separate
+operations and timed out. These checks cover workspace and execution
+routes under WSL2.
+
+The audit restored the resident FP32 block's eligibility for smaller
+projection shapes. The standalone projection cutoff had also been applied
+to FP32 here during parameterization. A 512-token, 128-channel synthetic
+block reproduced its exact result before the refactor and after the
+correction, with both zero and one text row. The refactored build rejected
+both cases. Empty text or image segments can omit their RoPE tables.
+
+All three standard FLUX.2 regressions passed on the corrected build in
+both FP32 and expanded INT8. Logs and probes are in
+`~/iris-lite-laptop/flux2-refactor-audit.Y0D4lH`.
 
 ---
 

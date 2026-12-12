@@ -10,33 +10,51 @@ To avoid conflating separate mechanisms across the codebase and logs:
 - **Across-block chaining:** Keeping the hidden state (and precomputed modulation) on CUDA *across* consecutive blocks (`IRIS_CUDA_SINGLE_CHAIN`), avoiding per-block CPU AdaLN, gated residuals, and PCIe round-trips.
 - **Weight caching / residency:** Retaining weight matrices in VRAM across denoising steps (distinct from activation residency; tested and dropped on 2 GiB VRAM—see [VRAM controls](docs/quantization.md#fixed-precision-vram-controls)).
 
+## Shared hybrid CUDA execution
+
+`flux_forward_internal` routes text-to-image and reference-image generation
+through the same FLUX.2 stages. Reference latents follow target latents in
+the image stream. The single blocks receive the combined
+`[text, target, references]` sequence.
+[`iris_transformer_flux.c`](iris_transformer_flux.c)
+
+`iris_cuda_offload_single_block` shares a workspace and scheduler across
+precision variants. The kernels in `project_int8_device` and
+`device_attention` also serve other eligible hybrid operations. Tune shared
+kernels here and verify their use through both generation routes.
+[`iris_cuda_offload.cu`](iris_cuda_offload.cu)
+
 ## Optimization coverage matrix (CUDA hybrid offload)
 
-Current status on the FLUX.2 Klein 4B hybrid build (`make cuda-offload`) as of commit `8bc094b`:
+Current status on the FLUX.2 Klein 4B hybrid build (`make cuda-offload`).
+The route columns describe the production FP32 and INT8 paths. The
+default CUDA stages run when the shapes, available weights, and workspace
+allow them.
 
 | Optimization / Stage | FP32 (BF16 weights) | Expanded INT8 (`--double-mlp`) | Q4_K | txt2img | img2img / multi-ref | Status & reference |
 |---|---|---|---|---|---|---|
 | **Single blocks — within-block residency** | Default | Default | Scratch (`04d10ab`) | Yes | Yes | Unified runner (`8bc094b`) · [Block residency & chaining](docs/block-residency-and-chaining.md#within-block-activation-residency--single-blocks) |
 | **Single blocks — across-block chaining** | Default | Default | Untested | Yes | Yes | Default (`IRIS_CUDA_SINGLE_CHAIN=0` disables) · [Chaining](docs/block-residency-and-chaining.md#across-block-chaining--single-blocks--cuda-event-profiling) |
-| **Single blocks — fused SwiGLU epilogue** | N/A | Fallback | No | Yes | Yes | Active when `IRIS_CUDA_SINGLE_BLOCK=0` · [SwiGLU](docs/block-residency-and-chaining.md#chained-int8-single-block-swiglu) |
+| **Single blocks — fused INT8 SwiGLU epilogue** | N/A | Resident and separate CUDA projections | N/A | Yes | Yes | `IRIS_CUDA_SINGLE_BLOCK=0` selects CPU SwiGLU · [SwiGLU](docs/block-residency-and-chaining.md#chained-int8-single-block-swiglu) |
 | **Double blocks — within-block residency** | Default | Default (INT8 MLP, BF16 attn) | No | Yes | Yes | Enabled when workspace fits · [Double blocks](docs/block-residency-and-chaining.md#within-block-activation-residency--double-blocks) |
 | **Double blocks — across-block chaining & double→single handoff** | No | No | No | No | No | Candidate boundary optimization · [Profile](docs/block-residency-and-chaining.md#across-block-chaining--single-blocks--cuda-event-profiling) |
-| **Tiled GPU attention & joint attention** | Default | Default (FP32) | N/A | Yes | Yes | `IRIS_CUDA_ATTENTION=0` / `IRIS_CUDA_JOINT_ATTENTION=0` · [Attention](docs/block-residency-and-chaining.md#tiled-fp32-single-block-attention) |
+| **Tiled GPU attention & joint attention** | Default | Default (FP32) | FP32 single-block attention in scratch | Yes | Yes | `IRIS_CUDA_ATTENTION=0` / `IRIS_CUDA_JOINT_ATTENTION=0` · [Attention](docs/block-residency-and-chaining.md#tiled-fp32-single-block-attention) |
 | **Transformer weight quantization (single in/out + double MLP)** | Baseline | Sidecar (60 matrices, 3.11 GiB) | Scratch single-block only | Yes | Yes | `iris-quantize --double-mlp` · [Quantization](docs/quantization.md) |
 | **Double-block attention projections (Q/K/V/out)** | BF16→FP32 | BF16→FP32 | Not yet | Yes | Yes | Remaining transformer quant target · [Roadmap](#hybrid-cuda-and-cpu-experiments) |
-| **Qwen3 encoder — padding skip & `-e` reuse** | Default | Not quantized | Not quantized | Yes | Yes | Saves 2.0–2.8 s (skip) / ~14 s (`-e`) · [Encoder](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
-| **VAE decoder — tiled 3×3 GPU convolutions** | Default | N/A | N/A | Yes | Yes | `IRIS_CUDA_VAE=0` disables · [VAE](docs/encoder-and-vae.md#tiled-fp32-vae-decode) |
+| **Qwen3 encoder — padding skip** | Default | Default | Same encoder | Yes | Yes | Saved 2.0–2.8 s · [Encoder](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
+| **CLI exact embeddings (`-e`)** | Supported | Supported | Used in scratch | Yes | — | Saved about 14 s in the apple run · [Encoder](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
+| **VAE decoder — tiled 3×3 GPU convolutions** | Default | Default (FP32) | Same decoder | Yes | Yes | `IRIS_CUDA_VAE=0` disables · [VAE](docs/encoder-and-vae.md#tiled-fp32-vae-decode) |
 
 ## Current bottlenecks on the MX330 baseline
 
-With both single and double blocks keeping activations on CUDA and consecutive single blocks chained across text-to-image and reference-image routes (`6d860d5` / `8bc094b`), CPU–GPU activation ping-pong is largely eliminated. On the 512×512 four-step expanded INT8 baseline (4 OpenBLAS threads, saved prompt embeddings), denoising takes about **42.4 s** (~30 s in single blocks, ~11–12 s in double blocks), alongside **12–12.8 s** for VAE decode and **10–16 s** for Qwen3 encoding when embeddings are not reused.
+The hybrid engine keeps activations on CUDA within double blocks and across consecutive single blocks in both generation routes. The double blocks still return their state to the host. The monitored 512×512 four-step expanded INT8 runs with four OpenBLAS threads and saved embeddings averaged **42.53 s** denoising, including about **30 s** in single blocks and **11–12 s** in double blocks. Decode took **12.0–12.9 s** across the paired series. Qwen3 encoding took about **10–16 s** in separate runs.
 
 Chaining single blocks removes **2.67 GiB** of host–device activation transfers per 512×512 generation (saving **3.90 s** in denoising and **4.38 s** end-to-end across three monitored INT8 pairs). Extra reference tokens raise workspace requirements.
 
 | Resource | Current status |
 |---|---|
 | **VRAM (2 GiB)** | Not the bottleneck. INT8 denoising peaked at **421 MiB** unchained and **439 MiB** chained; whole-run peak stayed at **599 MiB** (set by VAE decode). |
-| **Transfers and staging** | Resident block profiles measured **5.46 s** of weight uploads per image; host weight staging varied across fresh processes. Single-block chaining cut activation copy time by **1.17 s** (and CPU AdaLN/residual by **3.13 s**). |
+| **Transfers and staging** | The profile measured **5.46 s** of weight uploads per image. Host staging varied across fresh processes. Single-block chaining cut activation copy time by **1.17 s** and moved AdaLN and the gated residual from the CPU to CUDA. Those CPU operations took **3.13 s** in the profiled baseline. |
 | **GPU compute** | Main speed limit. Resident block profiles measured **~24 s** of projection GEMMs (~18 s in single-block INT8 GEMMs) and **~7.8 s** of tiled attention; direct 4-bit (`Q4_K`) kernels can trim compute further incrementally. |
 | **Host RAM / disk I/O** | Main usability limit on low-RAM laptops (**7.72–7.73 GiB** peak RSS with BF16 + INT8 sidecar; **6.34 GiB** with input-only `Q4_K`, **5.63 GiB** with both single-block projections `Q4_K`). |
 
@@ -63,10 +81,17 @@ The remaining quantization targets are the unquantized double-block attention pr
 
 Use distilled FLUX.2 Klein 4B at four steps and 512×512 as the laptop baseline. Rerun FP32 and expanded INT8 on the same build with four OpenBLAS threads before comparing changes.
 
+For laptop speed comparisons, warm the model cache and alternate baseline
+and candidate runs. Record GPU clocks and temperatures, Windows CPU and
+memory activity, and WSL swap I/O. Use CUDA events for kernel timings and
+repeat pairs with host stalls before drawing wall-time conclusions.
+
+- **Single-block matrix multiplies:** Split the roughly 18 s of INT8 GEMMs into the fused QKV/MLP input and output projections. Time each GEMM separately from host staging, uploads, and the epilogue. Compare kernel choices or weight layouts with the same INT8 weights, then validate any gain through the shared scheduler in text-to-image and reference-image runs.
+- **Tiled attention:** Measure QKᵀ, softmax, and the value pass separately in the shared FP32 CUDA routine. Compare query tile sizes within the workspace budget before changing the algorithm. Include the longer sequences from reference images and compare outputs with the existing implementation.
 - **Compact INT8 checkpoint (low host RAM / disk):** Prototype replacing BF16 tensors with the existing INT8 weights for eligible projections rather than carrying a sidecar. Tensor payloads suggest **4.15 GiB** for FLUX.2 Klein 4B vs. **7.22 GiB** in BF16. Verify GPU output parity, CPU fallback, and fresh-process peak RSS.
 - **Expand quantization to remaining BF16 layers:** Quantize double-block attention projections and Qwen3 in separate experiments, prioritizing host RAM and disk footprint when quantized weights replace originals. Measure embedding/image quality, peak RSS, and phase timings.
-- **Direct 4-bit (`Q4_K`) in the shared workspace:** Evaluate `Q4_K` (and mixed INT8/Q4_K precision profiles) using the shared resident workspace—avoiding the scratch adapter's separate 693 MiB graph buffers—across a wider prompt/seed set. See [Q4_K benchmarks](docs/quantization.md#q4_k-placement-in-within-block-resident-single-blocks).
-- **Double-block boundary & offload cutoff:** Evaluate keeping activations on GPU across double blocks and into single blocks, and profile smaller projection shapes to tune the GPU offload cutoff (including Intel Iris Plus / DirectML).
+- **Direct 4-bit (`Q4_K`) in the shared workspace:** Evaluate `Q4_K` and mixed INT8/Q4_K profiles with shared buffers across more prompts and seeds. The scratch adapter used separate graph buffers and reached a 693 MiB whole-run peak in the test with both single-block projections quantized. [Q4_K benchmarks](docs/quantization.md#q4_k-placement-in-within-block-resident-single-blocks)
+- **Double-block boundary and offload cutoff:** The resident double blocks spent only **0.37 s** on activation and metadata copies in the 512×512 profile. Revisit their boundaries after profiling the larger compute costs. Profile smaller projections separately when tuning offload cutoffs, including Intel Iris Plus / DirectML.
 
 ### Faster modes that can change the image
 
