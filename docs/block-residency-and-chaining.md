@@ -8,6 +8,8 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Within-block activation residency — Single blocks](#within-block-activation-residency--single-blocks)
 - [Within-block activation residency — Double blocks](#within-block-activation-residency--double-blocks)
 - [Across-block chaining — Single blocks & CUDA event profiling](#across-block-chaining--single-blocks--cuda-event-profiling)
+- [Across-block chaining — Double blocks](#across-block-chaining--double-blocks)
+- [Single-block INT8 projection split](#single-block-int8-projection-split)
 - [Dropped and superseded transformer trials](#dropped-and-superseded-transformer-trials)
 
 ---
@@ -205,6 +207,82 @@ both cases. Empty text or image segments can omit their RoPE tables.
 All three standard FLUX.2 regressions passed on the corrected build in
 both FP32 and expanded INT8. Logs and probes are in
 `~/iris-lite-laptop/flux2-refactor-audit.Y0D4lH`.
+
+## Across-block chaining — Double blocks
+
+A scratch build at `2df75e0` kept both streams and the step's modulation
+on CUDA across consecutive double blocks. The existing per-block device
+layout already had room for this state. Chaining used the same workspace,
+projections, attention, and residual kernels. It skipped four host round
+trips per step and read the state back before the single blocks. At
+512×512 and four steps this avoided 576 MiB of activation transfers.
+
+On the MX330, each bookshop denoising step used the same incoming states
+for an untimed warm-up and four timed passes in per-block, chained,
+chained, per-block order. This gave eight adjacent pairs per precision
+across four steps. Every pass produced byte-identical text and image
+states. The final bookshop PNGs matched the stock build's PNGs. The
+timed scope was the five double blocks, including weight loading and
+staging.
+
+An INT8 two-reference edit at 256×256 chained both steps through the
+normal CLI path and reproduced the stock PNG byte for byte.
+
+| Projection path | Median saving per step | Paired range | Four-step estimate |
+|---|---:|---:|---:|
+| Expanded INT8 | 110 ms | 14 to 1,578 ms | 0.44 s |
+| FP32 | 59 ms | −1,426 to 136 ms | 0.24 s |
+
+Two INT8 per-block passes and two FP32 chained passes took about 1.5 s
+longer than their other passes. The range includes them. The estimates
+multiply the paired medians by four. Keep the existing per-block schedule
+on this hardware. Double blocks already run AdaLN and both residuals on
+CUDA, so chaining removes transfers and synchronization. The single-block
+change also moved CPU work to CUDA.
+
+Scripts and resource logs are in `~/iris-lite-laptop/flux2-double-chain.IYpmvr`.
+
+## Single-block INT8 projection split
+
+The scratch profiler at `2df75e0` timed each INT8 projection with CUDA
+events around activation quantization, weight upload, GEMM, and the
+epilogue. Host staging measures the CPU copy from mapped weights to
+pinned memory. The engine used its default resident single-block
+schedule, the production double-block schedule, and the expanded INT8
+sidecar.
+
+| Workload and projection | GEMM dimensions (rows × input × output) | Calls | Host staging | Weight upload | Activation quantization | GEMM | Epilogue |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 512×512 text-to-image, input | 1,536 × 3,072 × 27,648 | 80 | 4.992 s | 2.258 s | 0.056 s | 12.214 s | 0.504 s |
+| 512×512 text-to-image, output | 1,536 × 12,288 × 3,072 | 80 | 2.477 s | 1.033 s | 0.301 s | 5.743 s | 0.072 s |
+| 256×256 two-reference edit, input | 1,280 × 3,072 × 27,648 | 40 | 1.933 s | 1.136 s | 0.024 s | 5.091 s | 0.210 s |
+| 256×256 two-reference edit, output | 1,280 × 12,288 × 3,072 | 40 | 0.701 s | 0.514 s | 0.126 s | 2.416 s | 0.030 s |
+
+The 512×512 bookshop run used saved embeddings and four steps. The
+two-reference edit used two steps. The input projection accounted for
+68% of single-block INT8 GEMM time in both cases. Both PNGs matched
+the stock build's PNGs byte for byte. Host staging varied across
+processes. The figures are phase timings from instrumented runs.
+
+As a first same-precision test, the resident GEMM microbenchmark
+partitioned the fused input projection over rows or output channels.
+It used deterministic INT8 inputs at both measured shapes, the same
+cuBLAS compute mode as the engine, CUDA events, and eight alternating
+pairs per variant. Each split reproduced the unsplit INT32 accumulators
+exactly.
+
+| Partition | Median saving at 1,536 rows | Median saving at 1,280 rows |
+|---|---:|---:|
+| Two row groups | 1.87 ms | 0.47 ms |
+| Four row groups | 2.61 ms | −16.53 ms |
+| Two output-channel groups | 1.28 ms | −1.58 ms |
+| Four output-channel groups | 2.65 ms | 2.52 ms |
+
+The four-way channel split varied from −0.95 to +10.81 ms at 1,536
+rows and from −2.84 to +5.72 ms at 1,280 rows. Its median saving at
+1,536 rows projects to about 0.21 s across the 80 input projections
+before any integration effects. Keep the existing unsplit GEMM.
+The profiler and partition test are in the same scratch archive.
 
 ---
 
