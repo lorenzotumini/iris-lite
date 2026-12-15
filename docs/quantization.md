@@ -4,6 +4,7 @@ This document covers weight quantization experiments on the MX330 laptop for FLU
 
 - [INT8 single-block projections](#int8-single-block-projections)
 - [INT8 double-block MLP projections (`--double-mlp`)](#int8-double-block-mlp-projections)
+- [Compact INT8 checkpoint](#compact-int8-checkpoint)
 - [Four-step FLUX.2 GGUF comparison (`stable-diffusion.cpp`)](#four-step-flux2-gguf-comparison)
 - [Fixed-precision VRAM controls (residency vs. lower-bit weights)](#fixed-precision-vram-controls)
 - [Full-size 4-bit MLP projection microbenchmark](#full-size-4-bit-mlp-projection-microbenchmark)
@@ -48,6 +49,55 @@ Single-block INT8 (160 INT8 projections + 419 FP32 CUDA projections) cut average
 | Violin maker, 914 | 100.38 s | 92.13 s | 24.54 / 15.22 s | 12.07 / 255 |
 
 Expanded INT8 (280 INT8 projections per image) cut average wall time by **9.6%**, double-block time by **28.8%**, and peak host RSS from 8.83–9.02 GiB down to **8.22–8.23 GiB**, at the same **599 MiB** sampled VRAM peak.
+
+---
+
+## Compact INT8 checkpoint
+
+`iris-quantize --compact` writes a standalone transformer with the same
+per-row signed INT8 weights and FP32 scales as the expanded sidecar. The
+60 packed matrices cover the single-block input and output projections
+and the double-block MLPs. Other tensors are copied from the original
+checkpoint. The transformer lives in the usual model directory with its
+config, Qwen3 encoder, tokenizer, and VAE.
+
+Iris Lite detects the compact format when it opens the transformer and
+validates the dimensions of its INT8 matrices and scales. The CUDA path
+uses the existing INT8 projection kernels and resident schedules. CPU
+fallback expands at most 256 output rows into a reusable FP32 workspace.
+That workspace is 12 MiB for Klein 4B. The transformer stays memory mapped
+when loaded through the eager-loading entry point as well.
+
+| Transformer files for Klein 4B | Size |
+|---|---:|
+| Original BF16 | 7.22 GiB |
+| Original BF16 plus expanded INT8 sidecar | 10.30 GiB |
+| Compact INT8 transformer | 4.15 GiB |
+
+The complete compact model directory is about 12 GiB, including the
+original Qwen3 encoder and VAE. The compact model reproduced the expanded
+sidecar's 512×512 four-step bookshop PNG and 256×256 two-reference edit PNG
+byte for byte. CUDA ran 280 INT8 projections and four resident single-block
+chains in the bookshop comparison.
+
+| 512×512 run | Wall | Denoise | Peak process RSS | Sampled peak VRAM |
+|---|---:|---:|---:|---:|
+| Expanded INT8 sidecar | 92.46 s | 38.85 s | 7.93 GiB | 599 MiB |
+| Compact INT8 | 113.61 s | 47.70 s | 7.92 GiB | 599 MiB |
+
+Both runs encoded the prompt from scratch. Windows CPU activity during
+denoising had medians of 61.4% and 56.6%, and the share of busy GPU samples
+was 81.3% and 66.5%, respectively. These runs verified output and memory
+use. The timing comparison includes substantial host load variation.
+CPU fallback completed a 64×64 image with saved embeddings and one step
+at 5.64 GiB peak process RSS. A separate OpenBLAS build invoked with
+`--no-mmap` produced the same PNG using the compact transformer's mapped
+loader. The full `make test` suite passed for the compact and original
+BF16 checkpoints, and all 229 stored tensors matched their source
+payloads byte for byte.
+
+The local model directory, commands, and logs are in
+`~/iris-lite-laptop/flux2-compact-int8.bSlkpg`.
 
 ---
 

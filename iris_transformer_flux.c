@@ -15,9 +15,7 @@
 
 #include "iris.h"
 #include "iris_kernels.h"
-#ifdef USE_CUDA_OFFLOAD
 #include "iris_cuda_offload.h"
-#endif
 #include "iris_safetensors.h"
 #ifdef IRIS_DEV
 #include "iris_dev.h"
@@ -25,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <math.h>
 #include <time.h>
 #include <sys/time.h>
@@ -215,6 +214,8 @@ typedef struct {
 
 /* Full transformer context */
 typedef struct iris_transformer_flux {
+    const safetensors_file_t *compact_weights; /* owned by sf_files */
+    float *compact_projection_scratch;
 #ifdef USE_CUDA_OFFLOAD
     safetensors_file_t *int8_weights;
 #endif
@@ -499,9 +500,9 @@ static int open_transformer_shards(const char *model_dir,
 
 /* Forward declarations */
 void iris_transformer_free_flux(iris_transformer_flux_t *tf);
-static int load_double_block_weights(double_block_t *b, safetensors_file_t **files, int num_files, int idx, int h, int mlp, int use_bf16);
+static int load_double_block_weights(double_block_t *b, safetensors_file_t **files, int num_files, int idx, int h, int mlp, int use_bf16, int compact);
 static void free_double_block_weights(double_block_t *b);
-static int load_single_block_weights(single_block_t *b, safetensors_file_t **files, int num_files, int idx, int h, int mlp, int use_bf16);
+static int load_single_block_weights(single_block_t *b, safetensors_file_t **files, int num_files, int idx, int use_bf16, int compact);
 static void free_single_block_weights(single_block_t *b);
 
 /* ========================================================================
@@ -533,7 +534,7 @@ static uint16_t *mmap_get_bf16(safetensors_file_t **files, int num_files, const 
  * bf16 GPU path, also returns direct bf16 pointers from the safetensors data.
  * The fused FFN weight layout packs gate and up projections into linear_in. */
 static int load_double_block_weights(double_block_t *b, safetensors_file_t **files,
-                                     int num_files, int idx, int h, int mlp, int use_bf16) {
+                                     int num_files, int idx, int h, int mlp, int use_bf16, int compact) {
     char name[256];
 
     /* Image attention - QK norm weights (always f32) */
@@ -557,30 +558,32 @@ static int load_double_block_weights(double_block_t *b, safetensors_file_t **fil
     if (use_bf16) b->img_proj_weight_bf16 = mmap_get_bf16(files, num_files, name);
     if (!b->img_proj_weight_bf16) b->img_proj_weight = mmap_get_f32(files, num_files, name);
 
-    /* Image FFN - linear_in contains gate and up fused - skip f32 if bf16 available */
-    snprintf(name, sizeof(name), "transformer_blocks.%d.ff.linear_in.weight", idx);
-    if (use_bf16) {
-        uint16_t *ff_in_bf16 = mmap_get_bf16(files, num_files, name);
-        if (ff_in_bf16) {
-            /* Direct pointers with offset - no malloc/copy needed */
-            b->img_mlp_gate_weight_bf16 = ff_in_bf16;
-            b->img_mlp_up_weight_bf16 = ff_in_bf16 + (size_t)mlp * h;
+    if (!compact) {
+        /* Image FFN - linear_in contains gate and up fused - skip f32 if bf16 available */
+        snprintf(name, sizeof(name), "transformer_blocks.%d.ff.linear_in.weight", idx);
+        if (use_bf16) {
+            uint16_t *ff_in_bf16 = mmap_get_bf16(files, num_files, name);
+            if (ff_in_bf16) {
+                /* Direct pointers with offset - no malloc/copy needed */
+                b->img_mlp_gate_weight_bf16 = ff_in_bf16;
+                b->img_mlp_up_weight_bf16 = ff_in_bf16 + (size_t)mlp * h;
+            }
         }
-    }
-    if (!b->img_mlp_gate_weight_bf16) {
-        float *ff_in = mmap_get_f32(files, num_files, name);
-        if (ff_in) {
-            b->img_mlp_gate_weight = malloc(mlp * h * sizeof(float));
-            b->img_mlp_up_weight = malloc(mlp * h * sizeof(float));
-            memcpy(b->img_mlp_gate_weight, ff_in, mlp * h * sizeof(float));
-            memcpy(b->img_mlp_up_weight, ff_in + mlp * h, mlp * h * sizeof(float));
-            free(ff_in);
+        if (!b->img_mlp_gate_weight_bf16) {
+            float *ff_in = mmap_get_f32(files, num_files, name);
+            if (ff_in) {
+                b->img_mlp_gate_weight = malloc(mlp * h * sizeof(float));
+                b->img_mlp_up_weight = malloc(mlp * h * sizeof(float));
+                memcpy(b->img_mlp_gate_weight, ff_in, mlp * h * sizeof(float));
+                memcpy(b->img_mlp_up_weight, ff_in + mlp * h, mlp * h * sizeof(float));
+                free(ff_in);
+            }
         }
-    }
 
-    snprintf(name, sizeof(name), "transformer_blocks.%d.ff.linear_out.weight", idx);
-    if (use_bf16) b->img_mlp_down_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!b->img_mlp_down_weight_bf16) b->img_mlp_down_weight = mmap_get_f32(files, num_files, name);
+        snprintf(name, sizeof(name), "transformer_blocks.%d.ff.linear_out.weight", idx);
+        if (use_bf16) b->img_mlp_down_weight_bf16 = mmap_get_bf16(files, num_files, name);
+        if (!b->img_mlp_down_weight_bf16) b->img_mlp_down_weight = mmap_get_f32(files, num_files, name);
+    }
 
     /* Text stream - QK norm weights (always f32) */
     snprintf(name, sizeof(name), "transformer_blocks.%d.attn.norm_added_q.weight", idx);
@@ -603,30 +606,32 @@ static int load_double_block_weights(double_block_t *b, safetensors_file_t **fil
     if (use_bf16) b->txt_proj_weight_bf16 = mmap_get_bf16(files, num_files, name);
     if (!b->txt_proj_weight_bf16) b->txt_proj_weight = mmap_get_f32(files, num_files, name);
 
-    /* Text FFN - skip f32 if bf16 available */
-    snprintf(name, sizeof(name), "transformer_blocks.%d.ff_context.linear_in.weight", idx);
-    if (use_bf16) {
-        uint16_t *txt_ff_in_bf16 = mmap_get_bf16(files, num_files, name);
-        if (txt_ff_in_bf16) {
-            /* Direct pointers with offset - no malloc/copy needed */
-            b->txt_mlp_gate_weight_bf16 = txt_ff_in_bf16;
-            b->txt_mlp_up_weight_bf16 = txt_ff_in_bf16 + (size_t)mlp * h;
+    if (!compact) {
+        /* Text FFN - skip f32 if bf16 available */
+        snprintf(name, sizeof(name), "transformer_blocks.%d.ff_context.linear_in.weight", idx);
+        if (use_bf16) {
+            uint16_t *txt_ff_in_bf16 = mmap_get_bf16(files, num_files, name);
+            if (txt_ff_in_bf16) {
+                /* Direct pointers with offset - no malloc/copy needed */
+                b->txt_mlp_gate_weight_bf16 = txt_ff_in_bf16;
+                b->txt_mlp_up_weight_bf16 = txt_ff_in_bf16 + (size_t)mlp * h;
+            }
         }
-    }
-    if (!b->txt_mlp_gate_weight_bf16) {
-        float *txt_ff_in = mmap_get_f32(files, num_files, name);
-        if (txt_ff_in) {
-            b->txt_mlp_gate_weight = malloc(mlp * h * sizeof(float));
-            b->txt_mlp_up_weight = malloc(mlp * h * sizeof(float));
-            memcpy(b->txt_mlp_gate_weight, txt_ff_in, mlp * h * sizeof(float));
-            memcpy(b->txt_mlp_up_weight, txt_ff_in + mlp * h, mlp * h * sizeof(float));
-            free(txt_ff_in);
+        if (!b->txt_mlp_gate_weight_bf16) {
+            float *txt_ff_in = mmap_get_f32(files, num_files, name);
+            if (txt_ff_in) {
+                b->txt_mlp_gate_weight = malloc(mlp * h * sizeof(float));
+                b->txt_mlp_up_weight = malloc(mlp * h * sizeof(float));
+                memcpy(b->txt_mlp_gate_weight, txt_ff_in, mlp * h * sizeof(float));
+                memcpy(b->txt_mlp_up_weight, txt_ff_in + mlp * h, mlp * h * sizeof(float));
+                free(txt_ff_in);
+            }
         }
-    }
 
-    snprintf(name, sizeof(name), "transformer_blocks.%d.ff_context.linear_out.weight", idx);
-    if (use_bf16) b->txt_mlp_down_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!b->txt_mlp_down_weight_bf16) b->txt_mlp_down_weight = mmap_get_f32(files, num_files, name);
+        snprintf(name, sizeof(name), "transformer_blocks.%d.ff_context.linear_out.weight", idx);
+        if (use_bf16) b->txt_mlp_down_weight_bf16 = mmap_get_bf16(files, num_files, name);
+        if (!b->txt_mlp_down_weight_bf16) b->txt_mlp_down_weight = mmap_get_f32(files, num_files, name);
+    }
 
     return 0;
 }
@@ -680,15 +685,16 @@ static void free_double_block_weights(double_block_t *b) {
  * gate, up] into one weight matrix, enabling a single large matmul instead
  * of five separate ones during inference. */
 static int load_single_block_weights(single_block_t *b, safetensors_file_t **files,
-                                     int num_files, int idx, int h, int mlp, int use_bf16) {
+                                     int num_files, int idx, int use_bf16, int compact) {
     char name[256];
-    (void)h; (void)mlp;  /* Unused in single block */
 
     /* QK norm weights (always f32, small) */
     snprintf(name, sizeof(name), "single_transformer_blocks.%d.attn.norm_q.weight", idx);
     b->norm_q_weight = mmap_get_f32(files, num_files, name);
     snprintf(name, sizeof(name), "single_transformer_blocks.%d.attn.norm_k.weight", idx);
     b->norm_k_weight = mmap_get_f32(files, num_files, name);
+
+    if (compact) return 0; /* Compact projections are resolved from the mmap. */
 
     /* Fused QKV+MLP input projection - skip f32 if bf16 available */
     snprintf(name, sizeof(name), "single_transformer_blocks.%d.attn.to_qkv_mlp_proj.weight", idx);
@@ -722,10 +728,12 @@ static void free_single_block_weights(single_block_t *b) {
  * Called after denoising completes to release memory held across steps. */
 void iris_transformer_free_mmap_cache_flux(iris_transformer_flux_t *tf) {
     if (!tf || !tf->use_mmap) return;
-    for (int i = 0; i < tf->num_double_layers; i++)
-        free_double_block_weights(&tf->double_blocks[i]);
-    for (int i = 0; i < tf->num_single_layers; i++)
-        free_single_block_weights(&tf->single_blocks[i]);
+    if (tf->double_blocks)
+        for (int i = 0; i < tf->num_double_layers; i++)
+            free_double_block_weights(&tf->double_blocks[i]);
+    if (tf->single_blocks)
+        for (int i = 0; i < tf->num_single_layers; i++)
+            free_single_block_weights(&tf->single_blocks[i]);
 }
 
 #ifdef USE_METAL
@@ -751,7 +759,7 @@ static void warmup_mmap_bf16_buffers(iris_transformer_flux_t *tf) {
 
     /* Double blocks */
     for (int i = 0; i < tf->num_double_layers; i++) {
-        load_double_block_weights(&tf->double_blocks[i], tf->sf_files, tf->num_sf_files, i, h, mlp, 1);
+        load_double_block_weights(&tf->double_blocks[i], tf->sf_files, tf->num_sf_files, i, h, mlp, 1, 0);
         double_block_t *b = &tf->double_blocks[i];
 
         if (b->img_q_weight_bf16)
@@ -789,7 +797,7 @@ static void warmup_mmap_bf16_buffers(iris_transformer_flux_t *tf) {
 
     /* Single blocks */
     for (int i = 0; i < tf->num_single_layers; i++) {
-        load_single_block_weights(&tf->single_blocks[i], tf->sf_files, tf->num_sf_files, i, h, mlp, 1);
+        load_single_block_weights(&tf->single_blocks[i], tf->sf_files, tf->num_sf_files, i, 1, 0);
         single_block_t *b = &tf->single_blocks[i];
 
         if (b->qkv_mlp_weight_bf16)
@@ -2104,12 +2112,10 @@ cleanup:
  * SwiGLU FFN
  * ======================================================================== */
 
-#ifdef USE_CUDA_OFFLOAD
 static int int8_projection(const iris_transformer_flux_t *tf, const char *name, float *out,
                             const float *x, int seq, int in_dim, int out_dim,
                             int first_row, int weight_rows, int qkv_cols,
                             iris_cuda_int8_projection_t role);
-#endif
 
 /* SwiGLU FFN with optional bf16 weights - uses pre-allocated buffers from tf */
 static void swiglu_ffn_bf16(float *out, const float *x,
@@ -2127,20 +2133,13 @@ static void swiglu_ffn_bf16(float *out, const float *x,
 
     /* Gate and up projections - these are independent, batch them */
     iris_gpu_begin_batch();
-#ifdef USE_CUDA_OFFLOAD
     char name[256];
     snprintf(name, sizeof(name), "transformer_blocks.%td.%s.linear_in.weight", block_index, stream_name);
     if (!int8_projection(tf, name, gate, x, seq, hidden, mlp_hidden,
                          0, 2 * mlp_hidden, 0, IRIS_CUDA_INT8_GENERIC))
-#else
-    (void)block_index;
-    (void)stream_name;
-#endif
         LINEAR_BF16_OR_F32(gate, x, gate_weight, gate_weight_bf16, seq, hidden, mlp_hidden);
-#ifdef USE_CUDA_OFFLOAD
     if (!int8_projection(tf, name, up, x, seq, hidden, mlp_hidden,
                          mlp_hidden, 2 * mlp_hidden, 0, IRIS_CUDA_INT8_GENERIC))
-#endif
         LINEAR_BF16_OR_F32(up, x, up_weight, up_weight_bf16, seq, hidden, mlp_hidden);
     iris_gpu_end_batch();
 
@@ -2148,11 +2147,9 @@ static void swiglu_ffn_bf16(float *out, const float *x,
     iris_silu_mul(gate, up, seq * mlp_hidden);
 
     /* Down projection */
-#ifdef USE_CUDA_OFFLOAD
     snprintf(name, sizeof(name), "transformer_blocks.%td.%s.linear_out.weight", block_index, stream_name);
     if (!int8_projection(tf, name, out, gate, seq, mlp_hidden, hidden,
                          0, hidden, 0, IRIS_CUDA_INT8_GENERIC))
-#endif
         LINEAR_BF16_OR_F32(out, gate, down_weight, down_weight_bf16, seq, mlp_hidden, hidden);
 
     /* No free - using pre-allocated buffers */
@@ -2198,7 +2195,7 @@ static int double_block_resident(float *img_hidden, float *txt_hidden,
     };
     ptrdiff_t index = block - tf->double_blocks;
     int hidden = tf->hidden_size, mlp = tf->mlp_hidden;
-    if (tf->int8_weights) {
+    if (tf->compact_weights || tf->int8_weights) {
         if (!read_double_block_mlp(tf, index, "ff", &image, hidden, mlp) ||
             !read_double_block_mlp(tf, index, "ff_context", &text, hidden, mlp))
             return 0;
@@ -3280,7 +3277,7 @@ static float *iris_transformer_forward_bf16_flux(iris_transformer_flux_t *tf,
     for (int i = 0; i < tf->num_double_layers; i++) {
         if (tf->use_mmap) {
             load_double_block_weights(&tf->double_blocks[i], tf->sf_files, tf->num_sf_files, i,
-                                      tf->hidden_size, tf->mlp_hidden, tf->use_bf16);
+                                      tf->hidden_size, tf->mlp_hidden, tf->use_bf16, tf->compact_weights != NULL);
         }
         if (!double_block_forward_bf16(img_hidden, txt_hidden,
                                        &tf->double_blocks[i],
@@ -3308,8 +3305,7 @@ static float *iris_transformer_forward_bf16_flux(iris_transformer_flux_t *tf,
     /* Single-stream blocks */
     for (int i = 0; i < tf->num_single_layers; i++) {
         if (tf->use_mmap) {
-            load_single_block_weights(&tf->single_blocks[i], tf->sf_files, tf->num_sf_files, i,
-                                      tf->hidden_size, tf->mlp_hidden, tf->use_bf16);
+            load_single_block_weights(&tf->single_blocks[i], tf->sf_files, tf->num_sf_files, i, tf->use_bf16, tf->compact_weights != NULL);
         }
 
         iris_gpu_tensor_t norm_q = bf16_tensor_from_f32(tf->single_blocks[i].norm_q_weight, head_dim);
@@ -3461,11 +3457,13 @@ static safetensors_file_t *open_int8_weights(const iris_transformer_flux_t *tf,
     safetensors_close(weights);
     return NULL;
 }
+#endif
+
+enum { compact_projection_rows = 256 };
 
 static int single_block_int8(iris_transformer_flux_t *tf, const single_block_t *block,
                               iris_cuda_int8_projection_t role, float *out, const float *x,
                               int seq, int in_dim, int out_dim, int qkv_cols) {
-    if (!tf->int8_weights) return 0;
     char name[256];
     snprintf(name, sizeof(name), "single_transformer_blocks.%td.attn.%s.weight",
              block - tf->single_blocks,
@@ -3476,7 +3474,10 @@ static int single_block_int8(iris_transformer_flux_t *tf, const single_block_t *
 static int read_int8_projection(const iris_transformer_flux_t *tf, const char *name,
                                int in_dim, int weight_rows,
                                const int8_t **packed, const float **scales) {
-    const safetensors_file_t *weights = tf->int8_weights;
+    const safetensors_file_t *weights = tf->compact_weights;
+#ifdef USE_CUDA_OFFLOAD
+    if (!weights) weights = tf->int8_weights;
+#endif
     if (!weights) return 0;
     const safetensor_t *q = safetensors_find(weights, name);
     if (!q || q->dtype != DTYPE_I8 || q->ndim != 2 || q->shape[0] != weight_rows ||
@@ -3497,11 +3498,41 @@ static int int8_projection(const iris_transformer_flux_t *tf, const char *name, 
                             iris_cuda_int8_projection_t role) {
     const int8_t *packed;
     const float *scales;
-    return read_int8_projection(tf, name, in_dim, weight_rows, &packed, &scales) &&
-           iris_cuda_offload_linear_int8(out, x, packed + (size_t)first_row * in_dim,
-                                        scales + first_row, seq, in_dim, out_dim, qkv_cols, role);
+    if (!read_int8_projection(tf, name, in_dim, weight_rows, &packed, &scales)) return 0;
+    packed += (size_t)first_row * in_dim;
+    scales += first_row;
+#ifdef USE_CUDA_OFFLOAD
+    if (iris_cuda_offload_linear_int8(out, x, packed, scales, seq, in_dim, out_dim, qkv_cols, role))
+        return 1;
+#else
+    (void)role;
+#endif
+    if (!tf->compact_weights || qkv_cols) return 0;
+
+    /* Expand only an output tile into the reusable workspace. */
+    float *tile = tf->compact_projection_scratch;
+    for (int first = 0; first < out_dim; first += compact_projection_rows) {
+        int rows = out_dim - first;
+        if (rows > compact_projection_rows) rows = compact_projection_rows;
+        for (int row = 0; row < rows; row++) {
+            const int8_t *q = packed + (size_t)(first + row) * in_dim;
+            float scale = scales[first + row];
+            float *w = tile + (size_t)row * in_dim;
+            for (int col = 0; col < in_dim; col++) w[col] = q[col] * scale;
+        }
+#ifdef USE_BLAS
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, seq, rows, in_dim,
+                    1.0f, x, in_dim, tile, in_dim, 0.0f, out + first, out_dim);
+#else
+        for (int s = 0; s < seq; s++)
+            iris_linear_nobias(out + (size_t)s * out_dim + first,
+                               x + (size_t)s * in_dim, tile, 1, in_dim, rows);
+#endif
+    }
+    return 1;
 }
 
+#ifdef USE_CUDA_OFFLOAD
 static int single_block_cuda(iris_transformer_flux_t *tf, const single_block_t *block,
                              float *out, const float *activation,
                              const float *txt_cos, const float *txt_sin,
@@ -3524,7 +3555,7 @@ static int single_block_cuda(iris_transformer_flux_t *tf, const single_block_t *
         .mlp = mlp,
         .eps = eps,
     };
-    if (!tf->int8_weights) {
+    if (!tf->compact_weights && !tf->int8_weights) {
         req.input_bf16 = block->qkv_mlp_weight_bf16;
         req.output_bf16 = block->proj_mlp_weight_bf16;
         return iris_cuda_offload_single_block(out, &req);
@@ -3559,7 +3590,7 @@ static int single_blocks_cuda(float *state, const float *t_emb,
     for (int i = 0; i < tf->num_single_layers; i++) {
         single_block_t *block = &tf->single_blocks[i];
         if (tf->use_mmap && !block->qkv_mlp_weight && !block->qkv_mlp_weight_bf16)
-            load_single_block_weights(block, tf->sf_files, tf->num_sf_files, i, hidden, mlp, tf->use_bf16);
+            load_single_block_weights(block, tf->sf_files, tf->num_sf_files, i, tf->use_bf16, tf->compact_weights != NULL);
         const iris_cuda_single_chain_t chain = { mod, i == 0, i == tf->num_single_layers - 1 };
         int ok = single_block_cuda(tf, block, tf->work1, state, txt_cos, txt_sin, img_cos, img_sin,
                                    seq, txt_seq, 1e-6f, &chain);
@@ -3648,10 +3679,10 @@ static void single_block_forward(float *hidden, const single_block_t *block,
 #ifdef USE_CUDA_OFFLOAD
     fused_swiglu = single_block_int8(tf, block, IRIS_CUDA_INT8_SINGLE_INPUT, fused_out, norm,
                                     seq, h_size, fused_dim, 3 * h_size);
+#endif
     if (!fused_swiglu &&
         !single_block_int8(tf, block, IRIS_CUDA_INT8_SINGLE_INPUT, fused_out, norm,
                            seq, h_size, fused_dim, 0))
-#endif
         LINEAR_BF16_OR_F32(fused_out, norm, block->qkv_mlp_weight, block->qkv_mlp_weight_bf16,
                            seq, h_size, fused_dim);
     double _t2 = prof_get_time();
@@ -3733,10 +3764,8 @@ static void single_block_forward(float *hidden, const single_block_t *block,
     }
 
     float *proj_out = tf->work1;
-#ifdef USE_CUDA_OFFLOAD
     if (!single_block_int8(tf, block, IRIS_CUDA_INT8_SINGLE_OUTPUT, proj_out, concat,
                            seq, h_size + mlp_hidden, h_size, 0))
-#endif
         LINEAR_BF16_OR_F32(proj_out, concat, block->proj_mlp_weight, block->proj_mlp_weight_bf16,
                            seq, h_size + mlp_hidden, h_size);
 
@@ -3767,10 +3796,9 @@ static void single_blocks_forward(float *state, const float *t_emb,
     for (int i = 0; i < tf->num_single_layers; i++) {
         single_block_t *block = &tf->single_blocks[i];
         if (tf->use_mmap && !block->qkv_mlp_weight && !block->qkv_mlp_weight_bf16)
-            load_single_block_weights(block, tf->sf_files, tf->num_sf_files, i,
-                                      tf->hidden_size, tf->mlp_hidden, tf->use_bf16);
+            load_single_block_weights(block, tf->sf_files, tf->num_sf_files, i, tf->use_bf16, tf->compact_weights != NULL);
 #ifdef USE_METAL
-        if (with_references ||
+        if (tf->compact_weights || with_references ||
             !single_block_forward_gpu(state, block, t_emb, tf->adaln_single_weight,
                                       img_cos, img_sin, txt_cos, txt_sin, seq, txt_seq, tf))
 #endif
@@ -3939,7 +3967,7 @@ static int dev_load_double_flux(iris_transformer_flux_t *tf, int i) {
     struct dev_flux *d = tf->dev;
     size_t dim = tf->hidden_size, mlp = tf->mlp_hidden;
     double_block_t b = {0};
-    load_double_block_weights(&b, tf->sf_files, tf->num_sf_files, i, dim, mlp, 1);
+    load_double_block_weights(&b, tf->sf_files, tf->num_sf_files, i, dim, mlp, 1, 0);
     int ok = dev_load_stream_flux(&d->streams[2*i],
         b.txt_q_weight_bf16, b.txt_k_weight_bf16, b.txt_v_weight_bf16,
         b.txt_proj_weight_bf16, b.txt_mlp_gate_weight_bf16, b.txt_mlp_up_weight_bf16,
@@ -3958,7 +3986,7 @@ static int dev_load_single_flux(iris_transformer_flux_t *tf, int i) {
     struct dev_flux *d = tf->dev;
     size_t dim = tf->hidden_size, mlp = tf->mlp_hidden;
     single_block_t b = {0};
-    load_single_block_weights(&b, tf->sf_files, tf->num_sf_files, i, dim, mlp, 1);
+    load_single_block_weights(&b, tf->sf_files, tf->num_sf_files, i, 1, 0);
     dev_single_flux_t *s = &d->single[i];
     const uint16_t *in = b.qkv_mlp_weight_bf16, *out = b.proj_mlp_weight_bf16;
     size_t ni = (3 * dim + 2 * mlp) * dim, no = dim * (dim + mlp);
@@ -4356,7 +4384,7 @@ static float *flux_forward_internal(iris_transformer_flux_t *tf,
         if (tf->use_mmap && tf->double_blocks[i].img_q_weight == NULL
                          && tf->double_blocks[i].img_q_weight_bf16 == NULL) {
             load_double_block_weights(&tf->double_blocks[i], tf->sf_files, tf->num_sf_files, i,
-                                      tf->hidden_size, tf->mlp_hidden, tf->use_bf16);
+                                      tf->hidden_size, tf->mlp_hidden, tf->use_bf16, tf->compact_weights != NULL);
         }
         double_block_forward(img_hidden, txt_hidden,
                              &tf->double_blocks[i],
@@ -4730,6 +4758,7 @@ error:
 
 void iris_transformer_free_flux(iris_transformer_flux_t *tf) {
     if (!tf) return;
+    free(tf->compact_projection_scratch);
 #ifdef USE_CUDA_OFFLOAD
     if (tf->int8_weights) safetensors_close(tf->int8_weights);
 #endif
@@ -4969,9 +4998,59 @@ static void warmup_bf16_weights(iris_transformer_flux_t *tf) {
 }
 #endif /* USE_METAL */
 
-#ifdef IRIS_DEV
 iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char *model_dir);
-#endif
+
+static const safetensors_file_t *find_compact_weights(safetensors_file_t **files, int count) {
+    for (int i = 0; i < count; i++)
+        if (safetensors_find(files[i], IRIS_COMPACT_INT8_TENSOR)) return files[i];
+    return NULL;
+}
+
+static int validate_compact_projection(const iris_transformer_flux_t *tf, const char *name,
+                                       int in, int out) {
+    const int8_t *packed;
+    const float *scales;
+    if (read_int8_projection(tf, name, in, out, &packed, &scales)) return 1;
+    fprintf(stderr, "Invalid compact INT8 projection or scales: %s\n", name);
+    return 0;
+}
+
+static int init_compact_weights(iris_transformer_flux_t *tf) {
+    const safetensors_file_t *weights = tf->compact_weights;
+    const safetensor_t *marker = safetensors_find(weights, IRIS_COMPACT_INT8_TENSOR);
+    if (tf->num_sf_files != 1 || marker->dtype != DTYPE_I8 || marker->ndim != 1 ||
+        marker->shape[0] != 1 || marker->data_size != 1 ||
+        *(const int8_t *)safetensors_data(weights, marker) != 1) {
+        fprintf(stderr, "Invalid compact INT8 checkpoint\n");
+        return 0;
+    }
+
+    int h = tf->hidden_size, mlp = tf->mlp_hidden;
+    if (h <= 0 || mlp <= 0 || 3 * (int64_t)h + 2 * (int64_t)mlp > INT_MAX) return 0;
+    char name[256];
+    for (int i = 0; i < tf->num_single_layers; i++) {
+        snprintf(name, sizeof(name), "single_transformer_blocks.%d.attn.to_qkv_mlp_proj.weight", i);
+        if (!validate_compact_projection(tf, name, h, 3 * h + 2 * mlp)) return 0;
+        snprintf(name, sizeof(name), "single_transformer_blocks.%d.attn.to_out.weight", i);
+        if (!validate_compact_projection(tf, name, h + mlp, h)) return 0;
+    }
+    const char *streams[] = {"ff", "ff_context"};
+    for (int i = 0; i < tf->num_double_layers; i++) {
+        for (int stream = 0; stream < 2; stream++) {
+            snprintf(name, sizeof(name), "transformer_blocks.%d.%s.linear_in.weight", i, streams[stream]);
+            if (!validate_compact_projection(tf, name, h, 2 * mlp)) return 0;
+            snprintf(name, sizeof(name), "transformer_blocks.%d.%s.linear_out.weight", i, streams[stream]);
+            if (!validate_compact_projection(tf, name, mlp, h)) return 0;
+        }
+    }
+    tf->compact_projection_scratch = malloc((size_t)compact_projection_rows * (h + mlp) * sizeof(float));
+    if (!tf->compact_projection_scratch) {
+        fprintf(stderr, "Could not allocate compact INT8 projection workspace\n");
+        return 0;
+    }
+    if (iris_verbose) fprintf(stderr, "Using compact INT8 transformer weights\n");
+    return 1;
+}
 
 iris_transformer_flux_t *iris_transformer_load_safetensors_flux(const char *model_dir) {
 #ifdef IRIS_DEV
@@ -5006,6 +5085,11 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_flux(const char *mode
         fprintf(stderr, "iris_transformer_load: failed to open safetensors files\n");
         free(tf);
         return NULL;
+    }
+    if (find_compact_weights(files, num_files)) {
+        for (int i = 0; i < num_files; i++) safetensors_close(files[i]);
+        free(tf);
+        return iris_transformer_load_safetensors_mmap_flux(model_dir);
     }
 
     /* Enable bf16 mode if Metal GPU is available */
@@ -5259,10 +5343,15 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char 
         free(tf);
         return NULL;
     }
+    tf->compact_weights = find_compact_weights(tf->sf_files, tf->num_sf_files);
+    if (tf->compact_weights && !init_compact_weights(tf)) {
+        iris_transformer_free_flux(tf);
+        return NULL;
+    }
 
     /* Keep compact weights for device projections in mmap mode. */
 #ifdef USE_METAL
-    tf->use_bf16 = iris_metal_available();
+    tf->use_bf16 = !tf->compact_weights && iris_metal_available();
     if (tf->use_bf16) {
         if (iris_verbose)
             fprintf(stderr, "Using bf16 weights for GPU acceleration (mmap mode)\n");
@@ -5270,7 +5359,7 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char 
 #elif defined(USE_CUDA_OFFLOAD)
     tf->use_bf16 = iris_cuda_offload_available();
     const char *int8_path = getenv("IRIS_CUDA_INT8_WEIGHTS");
-    if (tf->use_bf16 && int8_path && *int8_path)
+    if (!tf->compact_weights && tf->use_bf16 && int8_path && *int8_path)
         tf->int8_weights = open_int8_weights(tf, int8_path);
 #else
     tf->use_bf16 = 0;
@@ -5366,7 +5455,7 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char 
     }
 
 #ifdef IRIS_DEV
-    if (iris_dev_available()) dev_load_flux(tf);
+    if (!tf->compact_weights && iris_dev_available()) dev_load_flux(tf);
 #endif
 
 #ifdef USE_METAL

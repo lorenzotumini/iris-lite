@@ -1,4 +1,4 @@
-/* Write a local INT8 sidecar for FLUX.2 projections. */
+/* Write an INT8 sidecar or compact checkpoint for FLUX.2 projections. */
 #include "iris_safetensors.h"
 #include <limits.h>
 #include <math.h>
@@ -69,25 +69,54 @@ static int write_projection(FILE *out, const projection *p) {
     return ok;
 }
 
-static int write_sidecar(FILE *out, safetensors_file_t **files, int file_count,
-                         const projection *weights, size_t count) {
+static const char *storage_dtype(safetensor_dtype_t dtype) {
+    switch (dtype) {
+    case DTYPE_F32: return "F32";
+    case DTYPE_F16: return "F16";
+    case DTYPE_BF16: return "BF16";
+    case DTYPE_I32: return "I32";
+    case DTYPE_I64: return "I64";
+    case DTYPE_BOOL: return "BOOL";
+    default: return NULL;
+    }
+}
+
+static int write_weights(FILE *out, safetensors_file_t **files, int file_count,
+                         const projection *weights, size_t count,
+                         const projection *originals, size_t original_count, int compact) {
     char *header = NULL;
     size_t size = 0;
     FILE *json = open_memstream(&header, &size);
     if (!json) return 0;
-    size_t offset = (size_t)file_count * sizeof(files[0]->file_id);
-    fprintf(json, "{\"%s\":{\"dtype\":\"I64\",\"shape\":[%d,%d],\"data_offsets\":[0,%zu]}",
-            IRIS_INT8_SOURCE_TENSOR, file_count, SAFETENSORS_FILE_ID_WORDS, offset);
+    size_t offset = compact ? 0 : (size_t)file_count * sizeof(files[0]->file_id);
+    const char *separator = compact ? "" : ",";
+    fputc('{', json);
+    if (!compact)
+        fprintf(json, "\"%s\":{\"dtype\":\"I64\",\"shape\":[%d,%d],\"data_offsets\":[0,%zu]}",
+                IRIS_INT8_SOURCE_TENSOR, file_count, SAFETENSORS_FILE_ID_WORDS, offset);
     for (size_t i = 0; i < count; i++) {
         const safetensor_t *t = weights[i].tensor;
         size_t rows = t->shape[0], cols = t->shape[1];
         size_t end = offset + rows * cols;
-        fprintf(json, ",\"%s\":{\"dtype\":\"I8\",\"shape\":[%zu,%zu],\"data_offsets\":[%zu,%zu]}"
+        fprintf(json, "%s\"%s\":{\"dtype\":\"I8\",\"shape\":[%zu,%zu],\"data_offsets\":[%zu,%zu]}"
                       ",\"%s.scale\":{\"dtype\":\"F32\",\"shape\":[%zu],\"data_offsets\":[%zu,%zu]}",
-                t->name, rows, cols, offset, end,
+                separator, t->name, rows, cols, offset, end,
                 t->name, rows, end, end + rows * sizeof(float));
+        separator = ",";
         offset = end + rows * sizeof(float);
     }
+    for (size_t i = 0; i < original_count; i++) {
+        const safetensor_t *t = originals[i].tensor;
+        size_t end = offset + t->data_size;
+        fprintf(json, ",\"%s\":{\"dtype\":\"%s\",\"shape\":[", t->name, storage_dtype(t->dtype));
+        for (int j = 0; j < t->ndim; j++)
+            fprintf(json, "%s%lld", j ? "," : "", (long long)t->shape[j]);
+        fprintf(json, "],\"data_offsets\":[%zu,%zu]}", offset, end);
+        offset = end;
+    }
+    if (compact)
+        fprintf(json, ",\"%s\":{\"dtype\":\"I8\",\"shape\":[1],\"data_offsets\":[%zu,%zu]}",
+                IRIS_COMPACT_INT8_TENSOR, offset, offset + 1);
     fputc('}', json);
     int ok = !ferror(json);
     if (fclose(json) != 0) ok = 0;
@@ -98,19 +127,25 @@ static int write_sidecar(FILE *out, safetensors_file_t **files, int file_count,
              fwrite(header, 1, size, out) == size &&
              fwrite("        ", 1, padding, out) == padding;
     free(header);
-    for (int i = 0; ok && i < file_count; i++)
+    for (int i = 0; ok && !compact && i < file_count; i++)
         ok = fwrite(files[i]->file_id, sizeof(files[i]->file_id), 1, out) == 1;
     for (size_t i = 0; ok && i < count; i++)
         ok = write_projection(out, &weights[i]);
+    for (size_t i = 0; ok && i < original_count; i++) {
+        size_t bytes = originals[i].tensor->data_size;
+        ok = fwrite(originals[i].data, 1, bytes, out) == bytes;
+    }
+    if (ok && compact) ok = fputc(1, out) != EOF;
     return ok;
 }
 
 int main(int argc, char **argv) {
     const char *command = argv[0];
-    int double_mlp = argc > 1 && strcmp(argv[1], "--double-mlp") == 0;
+    int compact = argc > 1 && strcmp(argv[1], "--compact") == 0;
+    int double_mlp = compact || (argc > 1 && strcmp(argv[1], "--double-mlp") == 0);
     if (double_mlp) { argv++; argc--; }
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s [--double-mlp] OUTPUT.safetensors TRANSFORMER.safetensors [MORE_SHARDS...]\n",
+        fprintf(stderr, "Usage: %s [--double-mlp | --compact] OUTPUT.safetensors TRANSFORMER.safetensors [MORE_SHARDS...]\n",
                 command);
         return 2;
     }
@@ -122,14 +157,40 @@ int main(int argc, char **argv) {
     safetensors_file_t **files = calloc((size_t)file_count, sizeof(*files));
     if (!files) return 1;
     projection weights[(SAFETENSORS_MAX_TENSORS - 1) / 2];
-    size_t count = 0;
+    projection originals[SAFETENSORS_MAX_TENSORS];
+    size_t count = 0, original_count = 0;
     int ok = 1;
     for (int i = 0; ok && i < file_count; i++) {
         files[i] = safetensors_open(argv[i + 2]);
         if (!files[i]) { ok = 0; break; }
         for (int j = 0; j < files[i]->num_tensors; j++) {
             const safetensor_t *t = &files[i]->tensors[j];
-            if (!selected_projection(t->name, double_mlp)) continue;
+            if (compact) {
+                for (int f = 0; f < i; f++) {
+                    if (safetensors_find(files[f], t->name)) {
+                        fprintf(stderr, "Duplicate tensor across shards: %s\n", t->name);
+                        ok = 0;
+                        break;
+                    }
+                }
+                if (!ok) break;
+                if (strpbrk(t->name, "\"\\\r\n\t") || strcmp(t->name, IRIS_COMPACT_INT8_TENSOR) == 0) {
+                    fprintf(stderr, "Unsupported tensor name: %s\n", t->name);
+                    ok = 0;
+                    break;
+                }
+            }
+            if (!selected_projection(t->name, double_mlp)) {
+                if (compact) {
+                    if (!storage_dtype(t->dtype) || original_count == SAFETENSORS_MAX_TENSORS) {
+                        fprintf(stderr, "Unsupported tensor in compact checkpoint: %s\n", t->name);
+                        ok = 0;
+                        break;
+                    }
+                    originals[original_count++] = (projection){t, safetensors_data(files[i], t)};
+                }
+                continue;
+            }
             const void *data = safetensors_data(files[i], t);
             if (!data || t->dtype != DTYPE_BF16 || t->ndim != 2 ||
                 t->shape[0] <= 0 || t->shape[0] > INT_MAX ||
@@ -147,6 +208,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "No matching FLUX.2 projections found.\n");
         ok = 0;
     }
+    if (ok && compact && 1 + 2 * count + original_count > SAFETENSORS_MAX_TENSORS) {
+        fprintf(stderr, "Too many tensors for a single compact checkpoint\n");
+        ok = 0;
+    }
     if (ok) {
         char *temp = malloc(strlen(argv[1]) + sizeof(".tmp.XXXXXX"));
         if (!temp) ok = 0;
@@ -154,17 +219,18 @@ int main(int argc, char **argv) {
             sprintf(temp, "%s.tmp.XXXXXX", argv[1]);
             int fd = mkstemp(temp);
             FILE *out = fd >= 0 ? fdopen(fd, "wb") : NULL;
-            ok = out && write_sidecar(out, files, file_count, weights, count);
+            ok = out && write_weights(out, files, file_count, weights, count,
+                                      originals, original_count, compact);
             if (out) {
                 if (fclose(out) != 0) ok = 0;
             } else if (fd >= 0) close(fd);
             if (ok && link(temp, argv[1]) != 0) {
-                perror("publish INT8 sidecar");
+                perror("publish quantized weights");
                 ok = 0;
             }
             if (fd >= 0) unlink(temp);
             free(temp);
-            if (!ok) fprintf(stderr, "Could not write sidecar: %s\n", argv[1]);
+            if (!ok) fprintf(stderr, "Could not write quantized weights: %s\n", argv[1]);
         }
     }
     for (int i = 0; i < file_count; i++)

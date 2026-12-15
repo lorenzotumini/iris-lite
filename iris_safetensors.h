@@ -17,6 +17,7 @@
 #define SAFETENSORS_MAX_TENSORS 512
 #define SAFETENSORS_FILE_ID_WORDS 5
 #define IRIS_INT8_SOURCE_TENSOR "iris_int8_source_v1"
+#define IRIS_COMPACT_INT8_TENSOR "iris_compact_int8_v1"
 
 /* Tensor data types */
 typedef enum {

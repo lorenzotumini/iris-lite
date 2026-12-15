@@ -307,6 +307,31 @@ The hybrid build keeps activations on the GPU across consecutive single blocks b
 
 ### Quantization
 
+The compact INT8 checkpoint stores quantized projections and their scales
+alongside the remaining BF16 weights in the transformer Safetensors file.
+It loads through the usual `iris -d` command with the memory-mapped
+transformer loader. The hybrid CUDA build uses the same INT8 projections
+as the expanded sidecar. CPU fallback expands one output tile at a time
+for FP32 matrix multiplication.
+
+To prepare a standalone Klein 4B model directory locally, copy the existing
+model metadata, text encoder, tokenizer, VAE, and transformer config. Run
+the packer with the original transformer file or all of its shards.
+
+```bash
+make iris-quantize
+source_model=./flux-klein-4b
+model=./flux-klein-4b-int8
+mkdir -p "$model/transformer"
+cp -a "$source_model"/{model_index.json,text_encoder,tokenizer,vae} "$model/"
+cp "$source_model/transformer/config.json" "$model/transformer/"
+./iris-quantize --compact "$model/transformer/diffusion_pytorch_model.safetensors" \
+  "$source_model"/transformer/diffusion_pytorch_model*.safetensors
+./iris -d "$model" -p "A red apple on a wooden table" -W 512 -H 512 -o output.png
+```
+
+#### Experimental INT8 sidecars
+
 The hybrid build supports opt-in INT8 weights for FLUX.2 single-block projections. INT8 can improve speed and change image details. Keep the original BF16 checkpoint for the rest of the model and for fallback, and leave the memory-mapped loader enabled.
 
 With the INT8 sidecar selected, CUDA keeps eligible single-block intermediates on the GPU through attention, SwiGLU, and the output projection. If the resident block is unavailable, Iris Lite uses separate projections with GPU SwiGLU where possible. An expanded sidecar made with `--double-mlp` also enables GPU-resident double blocks when the workspace fits. GPU rounding can change same-seed image details.
