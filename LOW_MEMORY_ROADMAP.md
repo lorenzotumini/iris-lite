@@ -50,16 +50,16 @@ allow them.
 
 ## Current bottlenecks on the MX330 baseline
 
-The hybrid engine keeps activations on CUDA within double blocks and across consecutive single blocks in both generation routes. The double blocks still return their state to the host. A monitored 512×512 four-step expanded INT8 pair with four OpenBLAS threads and saved embeddings measured **33.81 s** denoising with interleaved Q/K and **31.89 s** with head-major Q/K. Decode took **12.2–14.5 s** in this pair. Qwen3 encoding took about **10–16 s** in separate runs. [Attention tuning](docs/block-residency-and-chaining.md#pascal-fp32-attention-tuning)
+The hybrid engine keeps activations on CUDA within double blocks and across consecutive single blocks in both generation routes. The double blocks still return their state to the host. The 512×512 four-step end-to-end benchmark with four OpenBLAS threads averaged **119.23 s** in FP32 and **67.66 s** with the expanded INT8 sidecar. Denoising took **85.38 s** and **33.28 s**, respectively. Fresh prompt encoding averaged **16.4 s** in both modes. Decode averaged **11.3 s** in FP32 and **11.9 s** in INT8. [End-to-end benchmark](docs/mx330-baseline-and-setup.md#end-to-end-baseline-before-compact-checkpoints)
 
 Chaining single blocks removes **2.67 GiB** of host–device activation transfers per 512×512 generation (saving **3.90 s** in denoising and **4.38 s** end-to-end across three monitored INT8 pairs). Extra reference tokens raise workspace requirements.
 
 | Resource | Current status |
 |---|---|
-| **VRAM (2 GiB)** | Not the bottleneck. INT8 denoising peaked at **421 MiB** unchained and **439 MiB** chained; whole-run peak stayed at **599 MiB** (set by VAE decode). |
+| **VRAM (2 GiB)** | At 512×512, FP32 peaked at **603 MiB** during denoising and over the full run. Expanded INT8 peaked at **439 MiB** during denoising and **599 MiB** over the full run, set by VAE decode. |
 | **Transfers and staging** | The profile measured **5.46 s** of weight uploads per image. Host staging varied across fresh processes. Single-block chaining cut activation copy time by **1.17 s** and moved AdaLN and the gated residual from the CPU to CUDA. Those CPU operations took **3.13 s** in the profiled baseline. |
 | **GPU compute** | Main speed limit. Earlier profiles measured **~24 s** of projection GEMMs before the layout changes. Later CUDA-event profiles measured **7.82 s** of tiled attention at 512×512 before Q/K packing, including **4.11 s** for QKᵀ and **2.72 s** for the value multiply. |
-| **Host RAM / disk I/O** | Main usability limit on low-RAM laptops (**7.72–7.73 GiB** peak RSS with BF16 + INT8 sidecar; **6.34 GiB** with input-only `Q4_K`, **5.63 GiB** with both single-block projections `Q4_K`). |
+| **Host RAM / disk I/O** | Main usability limit on low-RAM laptops. The full 512×512 benchmark peaked at **10.63 GiB** RSS in FP32 and **7.93 GiB** with the expanded INT8 sidecar. Earlier saved-embedding `Q4_K` trials reached **6.34 GiB** with input-only `Q4_K` and **5.63 GiB** with both single-block projections in `Q4_K`. |
 
 The remaining quantization targets are the unquantized double-block attention projections, the Qwen3 text encoder, and replacing BF16 weights on disk instead of keeping a separate sidecar.
 

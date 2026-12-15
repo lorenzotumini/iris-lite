@@ -10,6 +10,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [CUDA projection phase breakdown](#cuda-projection-phase-breakdown)
 - [Double-buffered weight upload (Dropped)](#double-buffered-weight-upload-dropped)
 - [Two, three, and four denoising steps](#two-three-and-four-denoising-steps)
+- [End-to-end baseline before compact checkpoints](#end-to-end-baseline-before-compact-checkpoints)
 
 ---
 
@@ -176,7 +177,7 @@ Double buffering saved an average of **2.54 s** in the two projections, swamped 
 
 ## Two, three, and four denoising steps
 
-Tested at 512×512 with 4 OpenBLAS threads, default shifted schedule, and precomputed FP32 embeddings (excluding Qwen3 time), before within-block residency/chaining:
+Tested at 512×512 with 4 OpenBLAS threads, the default shifted schedule, and precomputed FP32 embeddings. FP32 already used resident single blocks, and expanded INT8 used separate projections. Both paths predated double-block residency and across-block chaining.
 
 | Prompt and precision | 4 steps wall / denoise | 3 steps wall / denoise | 2 steps wall / denoise |
 |---|---:|---:|---:|
@@ -188,3 +189,67 @@ Tested at 512×512 with 4 OpenBLAS threads, default shifted schedule, and precom
 Across the three INT8 prompts, mean wall time fell **20.4%** at 3 steps (60.06 s) and **41.3%** at 2 steps (44.32 s), at identical sampled GPU peaks (599 MiB INT8, 655 MiB FP32) and RSS (7.88–8.24 GiB INT8, 10.08–10.94 GiB FP32). Bookshop `OPEN` text stayed legible at all counts; 2 steps softened fine detail and 3 steps is a candidate for faster generation (tested on one seed per prompt).
 
 Archive: `~/iris-lite-laptop/flux2-fewer-steps.oi2vJ5`.
+
+---
+
+## End-to-end baseline before compact checkpoints
+
+Measured on the MX330 with the WSL2 CUDA 12.4 hybrid build at `52938b0`.
+Both modes used FLUX.2 Klein 4B distilled, 512×512, four steps, seed 56,
+four OpenBLAS threads, and the original bookshop prompt.
+
+> A straight-on documentary photograph of a rainy city street at dusk, with a centered green neon sign that says OPEN above the entrance of a small bookshop. Its letters are clear and readable. Warm light, puddle reflections, wet brick, no people.
+
+The full-quality path streamed the original BF16 weights for FP32
+computation. Expanded INT8 used the existing `--double-mlp` sidecar
+for the single-block projections and double-block MLPs. Both modes
+encoded the prompt, denoised, decoded the image, and wrote a PNG in a
+fresh CLI process. After a one-step warm-up per mode, the benchmark ran
+in FP32, INT8, INT8, FP32 order with the default CUDA schedules. The
+verbose traces verified resident single-block chaining and packed
+attention. The INT8 traces also verified both transposed projections.
+
+| 512×512 run | Encode | Denoise | Decode | Wall | Peak process RSS | Sampled VRAM, denoise / full run |
+|---|---:|---:|---:|---:|---:|---:|
+| FP32 1 | 15.7 s | 84.27 s | 11.2 s | 116.89 s | 10.63 GiB | 603 / 603 MiB |
+| Expanded INT8 1 | 16.1 s | 33.34 s | 11.8 s | 67.16 s | 7.93 GiB | 439 / 599 MiB |
+| Expanded INT8 2 | 16.7 s | 33.22 s | 12.0 s | 68.15 s | 7.93 GiB | 439 / 599 MiB |
+| FP32 2 | 17.1 s | 86.49 s | 11.3 s | 121.57 s | 10.39 GiB | 603 / 603 MiB |
+
+FP32 averaged **119.23 s** wall and **85.38 s** denoising. Expanded INT8
+averaged **67.66 s** wall and **33.28 s** denoising, a **43%** wall-time
+reduction and **61%** denoising reduction. The single blocks averaged
+65.37 s in FP32 and 19.82 s in INT8. The images were byte-identical across
+repeats within each precision mode. The INT8 PNG also matched the earlier
+attention benchmark that loaded the saved bookshop embeddings.
+
+Median active GPU clocks were 1,695–1,708 MHz and run median Windows CPU
+activity was 19–27% during denoising. WSL recorded about 122 MiB of
+swap-out during denoising in the second FP32 run. Each of the other
+denoising windows recorded less than 3 MiB of swap-out.
+
+For the same bookshop prompt, the earlier expanded INT8 build measured
+**94.99 s wall** and **67.84 s denoising**. The current build reduced
+those to **67.66 s** and **33.28 s**, reductions of about **29%** and
+**51%**, respectively. The earlier saved-embedding FP32 run took **92.47 s** in
+denoising, compared with **85.38 s** now. [Earlier expanded INT8 run](quantization.md#four-step-flux2-gguf-comparison) · [Earlier FP32 denoising](#two-three-and-four-denoising-steps)
+
+One additional run per mode at 640×640 kept the same prompt and four-step
+schedule. At 2,112 tokens the long-sequence tile and cached softmax were
+active in all 100 attention calls. Both runs chained all four steps.
+
+| 640×640 run | Encode | Denoise | Decode | Wall | Peak process RSS | Sampled VRAM, denoise / full run |
+|---|---:|---:|---:|---:|---:|---:|
+| FP32 | 17.5 s | 105.02 s | 27.6 s | 157.47 s | 10.83 GiB | 677 / 685 MiB |
+| Expanded INT8 | 16.5 s | 47.44 s | 28.0 s | 97.76 s | 7.39 GiB | 557 / 685 MiB |
+
+The 640×640 figures are a spot check. Active GPU clocks had a median of
+1,695 MHz in both runs. The share of denoising samples above 50% GPU
+utilization was 96.6% in FP32 and 84.9% in INT8. WSL recorded about
+50 MiB of swap-out during FP32 denoising and about 1 MiB during INT8
+denoising. Peak process RSS counts resident pages of mapped weights at
+the time of peak usage and can vary with paging.
+
+Commands, logs, resource samples, and PNGs are in
+`~/iris-lite-laptop/flux2-pre-quant-baseline.MvKUqr`. The 640×640 runs are
+in its `long` subdirectory.
