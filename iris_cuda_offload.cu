@@ -25,8 +25,12 @@ struct TransposedInt8Layout {
 static TransposedInt8Layout transposed_fused, transposed_output;
 static size_t attention_calls;
 static size_t joint_attention_calls;
+static size_t packed_attention_calls;
+static size_t cached_softmax_calls;
 static int attention_enabled;
 static int joint_attention_enabled;
+static bool pack_attention_qk_enabled;
+static bool long_attention_enabled;
 static int single_block_enabled;
 static int single_chain_enabled;
 static size_t single_block_calls;
@@ -55,6 +59,10 @@ static void cleanup(void) {
     if (iris_verbose && joint_attention_calls)
         fprintf(stderr, "CUDA offload: %zu tiled FP32 joint attention calls\n",
                 joint_attention_calls);
+    if (iris_verbose && packed_attention_calls)
+        fprintf(stderr, "CUDA offload: %zu attention calls with head-major Q/K\n", packed_attention_calls);
+    if (iris_verbose && cached_softmax_calls)
+        fprintf(stderr, "CUDA offload: %zu attention calls with cached softmax\n", cached_softmax_calls);
     if (iris_verbose && int8_single_block_calls)
         fprintf(stderr, "CUDA offload: %zu INT8 single blocks with GPU-resident intermediates\n",
                 int8_single_block_calls);
@@ -122,8 +130,12 @@ int iris_cuda_offload_available(void) {
     if (properties.major == 6 && properties.minor == 1) {
         const char *fused = getenv("IRIS_CUDA_TRANSPOSED_FUSED");
         const char *output = getenv("IRIS_CUDA_TRANSPOSED_OUTPUT");
+        const char *long_attention = getenv("IRIS_CUDA_LONG_ATTENTION");
+        const char *pack_qk = getenv("IRIS_CUDA_ATTENTION_PACK_QK");
         transposed_fused.enabled = !fused || strcmp(fused, "0") != 0;
         transposed_output.enabled = !output || strcmp(output, "0") != 0;
+        long_attention_enabled = !long_attention || strcmp(long_attention, "0") != 0;
+        pack_attention_qk_enabled = !pack_qk || strcmp(pack_qk, "0") != 0;
     }
     atexit(cleanup);
     available = 1;
@@ -284,6 +296,42 @@ __global__ static void softmax_rows(float *scores, int seq) {
         row[key] *= inv_sum;
 }
 
+// Reuse each lane's scores and exponentials from registers before writing
+// the normalized row. Keep the same FP32 reduction and summation order.
+template<int Items>
+__global__ static void softmax_rows_cached(float *scores, int seq) {
+    __shared__ float scratch[softmax_threads];
+    float *row = scores + (size_t)blockIdx.x * seq;
+    float values[Items];
+    float maximum = -CUDART_INF_F;
+
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        const int key = threadIdx.x + i * softmax_threads;
+        const float value = key < seq ? row[key] : -CUDART_INF_F;
+        values[i] = value;
+        maximum = fmaxf(maximum, value);
+    }
+    maximum = reduce_row(maximum, scratch, true);
+
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        if (threadIdx.x + i * softmax_threads < seq) {
+            const float weight = expf(values[i] - maximum);
+            values[i] = weight;
+            sum += weight;
+        }
+    }
+    const float inv_sum = 1.0f / reduce_row(sum, scratch, false);
+
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        const int key = threadIdx.x + i * softmax_threads;
+        if (key < seq) row[key] = values[i] * inv_sum;
+    }
+}
+
 __global__ static void interleave_heads(float *out, const float *in, int seq,
                                         int heads, int dim, size_t elements) {
     size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -294,35 +342,84 @@ __global__ static void interleave_heads(float *out, const float *in, int seq,
     out[index] = in[(head * seq + token) * dim + index % dim];
 }
 
-static int attention_tile(int seq, size_t score_row_bytes, size_t score_budget) {
+static bool long_attention_shape(int seq, int heads) {
+    return long_attention_enabled && heads == 24 && seq >= 2048 && seq <= 4096;
+}
+
+static int attention_tile(int seq, int heads, size_t score_budget) {
+    const size_t score_row_bytes = (size_t)seq * heads * sizeof(float);
     size_t tile = score_budget / score_row_bytes;
     if (tile > 256) tile = 256;
+    // At these long shapes, cuBLAS scores tiles of 128 rows faster than
+    // the larger unaligned tiles that fit in the score budget.
+    if (long_attention_shape(seq, heads) && seq > 2048 && tile > 128)
+        tile = 128;
     if (tile > (size_t)seq) tile = seq;
     return (int)tile;
 }
 
-static int device_attention(float *result, const float *dq, const float *dk, const float *dv,
-                            float *scores, int seq, int heads, int dim, int tile, float scale) {
+__global__ static void pack_attention_heads(float *dest, const float *source,
+                                           int seq, int heads, int dim, size_t elements) {
+    const size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= elements) return;
+    const size_t position = index / dim;
+    const size_t token = position / heads;
+    const size_t head = position % heads;
+    dest[(head * seq + token) * dim + index % dim] = source[index];
+}
+
+// The caller uses the returned head-major result, which may reuse the
+// original K buffer when the score multiply uses packed Q and K.
+static float *device_attention(float *result, float *dq, float *dk, const float *dv,
+                               float *scores, int seq, int heads, int dim, int tile, float scale) {
     const float one = 1.0f, zero = 0.0f;
     const int hidden = heads * dim;
     const long long head_stride = (long long)seq * dim;
+    const bool cached_softmax = long_attention_shape(seq, heads);
+    const bool pack_qk = pack_attention_qk_enabled && heads == 24 && seq >= 512 && seq <= 4096;
+    const int qk_leading = pack_qk ? dim : hidden;
+    const long long qk_stride = pack_qk ? head_stride : dim;
+    if (pack_qk) {
+        // Pack Q into the idle result buffer, then pack K into the old Q
+        // buffer. Both launches precede reuse of the old K buffer for output.
+        const size_t elements = (size_t)seq * hidden;
+        const unsigned blocks = (unsigned)((elements + 255) / 256);
+        pack_attention_heads<<<blocks, 256, 0, stream>>>(result, dq, seq, heads, dim, elements);
+        pack_attention_heads<<<blocks, 256, 0, stream>>>(dq, dk, seq, heads, dim, elements);
+        if (cudaGetLastError() != cudaSuccess) return nullptr;
+        float *packed_k = dq;
+        dq = result;
+        result = dk;
+        dk = packed_k;
+    }
     for (int start = 0; start < seq; start += tile) {
         int rows = seq - start < tile ? seq - start : tile;
         long long score_stride = (long long)rows * seq;
-        // Q, K and V are interleaved. Each tile writes distinct head-major outputs.
+        // V stays interleaved. Each tile writes distinct head-major outputs.
         if (cublasSgemmStridedBatched(blas, CUBLAS_OP_T, CUBLAS_OP_N, seq, rows, dim, &scale,
-                                     dk, hidden, dim, dq + (size_t)start * hidden, hidden, dim,
+                                     dk, qk_leading, qk_stride,
+                                     dq + (size_t)start * qk_leading, qk_leading, qk_stride,
                                      &zero, scores, seq, score_stride, heads) != CUBLAS_STATUS_SUCCESS)
-            return 0;
-        softmax_rows<<<heads * rows, softmax_threads, 0, stream>>>(scores, seq);
+            return nullptr;
+        const int score_rows = heads * rows;
+        if (!cached_softmax)
+            softmax_rows<<<score_rows, softmax_threads, 0, stream>>>(scores, seq);
+        else if (seq <= 16 * softmax_threads)
+            softmax_rows_cached<16><<<score_rows, softmax_threads, 0, stream>>>(scores, seq);
+        else if (seq <= 24 * softmax_threads)
+            softmax_rows_cached<24><<<score_rows, softmax_threads, 0, stream>>>(scores, seq);
+        else
+            softmax_rows_cached<32><<<score_rows, softmax_threads, 0, stream>>>(scores, seq);
         if (cudaGetLastError() != cudaSuccess ||
             cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, dim, rows, seq, &one,
                                      dv, hidden, dim, scores, seq, score_stride, &zero,
                                      result + (size_t)start * dim, dim, head_stride,
                                      heads) != CUBLAS_STATUS_SUCCESS)
-            return 0;
+            return nullptr;
     }
-    return 1;
+    if (pack_qk) packed_attention_calls++;
+    if (cached_softmax) cached_softmax_calls++;
+    return result;
 }
 
 static int offload_attention(float *first_out, float *second_out,
@@ -343,7 +440,7 @@ static int offload_attention(float *first_out, float *second_out,
     size_t score_budget = workspace_limit - 4 * matrix_bytes;
     if (score_budget > 32 * mib) score_budget = 32 * mib;
     size_t score_row_bytes = positions * sizeof(float);
-    int tile = attention_tile(seq, score_row_bytes, score_budget);
+    int tile = attention_tile(seq, heads, score_budget);
     if (!tile || !prepare(4 * matrix_bytes + tile * score_row_bytes, 0)) return 0;
 
     float *dq = (float *)workspace;
@@ -362,8 +459,8 @@ static int offload_attention(float *first_out, float *second_out,
         cudaMemcpyAsync(dv, v, matrix_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess)
         goto failed;
 
-    if (!device_attention(result, dq, dk, dv, scores, seq, heads, dim, tile, scale))
-        goto failed;
+    result = device_attention(result, dq, dk, dv, scores, seq, heads, dim, tile, scale);
+    if (!result) goto failed;
     // The input Q buffer is now free to hold the final interleaved result.
     interleave_heads<<<(unsigned)((elements + 255) / 256), 256, 0, stream>>>(
         dq, result, seq, heads, dim, elements);
@@ -473,8 +570,8 @@ static int single_block_middle(bool compact, float *combined, const float *fused
     unpack_qkv<<<seq * heads, dim, 0, stream>>>(q, k, v, fused, q_weight, k_weight,
                                                cosine, sine, heads, fused_width, eps);
     if (cudaGetLastError() != cudaSuccess ||
-        !device_attention(result, q, k, v, scores, seq, heads, dim, tile,
-                          1.0f / sqrtf((float)dim)))
+        !(result = device_attention(result, q, k, v, scores, seq, heads, dim, tile,
+                                    1.0f / sqrtf((float)dim))))
         return 0;
     const size_t combined_elements = (size_t)seq * (hidden + mlp);
     assemble_projection<<<(combined_elements + 255) / 256, 256, 0, stream>>>(
@@ -890,7 +987,7 @@ int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *b
     const size_t combined_bytes = align_bytes(combined_elements * sizeof(float));
 
     const size_t score_row = (size_t)heads * seq;
-    const int tile = attention_tile(seq, score_row * sizeof(float), 32 * mib);
+    const int tile = attention_tile(seq, heads, 32 * mib);
     if (!tile) return 0;
     const size_t rope_elements = (size_t)seq * dim;
     const size_t attention_bytes = align_bytes(
@@ -1127,7 +1224,7 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
     const size_t norm_bytes = align_bytes((size_t)rows_max * hidden * sizeof(float));
     const size_t mod_bytes = align_bytes((size_t)12 * hidden * sizeof(float));
     const size_t score_row = (size_t)heads * seq;
-    const int tile = attention_tile(seq, score_row * sizeof(float), 32 * mib);
+    const int tile = attention_tile(seq, heads, 32 * mib);
     if (!tile) return 0;
     const size_t rope_elements = (size_t)seq * dim;
     const size_t attention_bytes = align_bytes(
@@ -1194,8 +1291,8 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
         if (cudaGetLastError() != cudaSuccess) goto failed;
     }
 
-    if (!device_attention(result, q, k, v, scores, seq, heads, dim, tile, 1.0f / sqrtf((float)dim)))
-        goto failed;
+    result = device_attention(result, q, k, v, scores, seq, heads, dim, tile, 1.0f / sqrtf((float)dim));
+    if (!result) goto failed;
     interleave_heads<<<(matrix_elements + 255) / 256, 256, 0, stream>>>(q, result, seq, heads, dim, matrix_elements);
     if (cudaGetLastError() != cudaSuccess) goto failed;
     for (int part = 0; part < 2; part++) {

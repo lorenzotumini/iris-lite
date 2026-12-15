@@ -296,6 +296,8 @@ The hybrid build keeps activations on the GPU across consecutive single blocks b
 | `IRIS_CUDA_OFFLOAD=0` | Runs on OpenBLAS alone. Useful for comparing CPU and hybrid runs with the same binary. |
 | `IRIS_CUDA_ATTENTION=0` | Keeps transformer attention on CPU. |
 | `IRIS_CUDA_JOINT_ATTENTION=0` | Uses separate double-block operations and keeps joint attention on CPU. |
+| `IRIS_CUDA_ATTENTION_PACK_QK=0` | Keeps the original interleaved layout for CUDA attention queries and keys. |
+| `IRIS_CUDA_LONG_ATTENTION=0` | Uses the original query tiles and softmax for long sequences on compute capability 6.1. |
 | `IRIS_CUDA_SINGLE_CHAIN=0` | Uses one resident single block at a time when eligible. |
 | `IRIS_CUDA_SINGLE_BLOCK=0` | Uses separate operations for single blocks, including CPU SwiGLU with an INT8 sidecar. |
 | `IRIS_CUDA_TRANSPOSED_FUSED=0` | Uses the original INT8 weight layout for the fused QKV/MLP input projection. |

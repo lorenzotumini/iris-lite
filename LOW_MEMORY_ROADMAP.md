@@ -41,7 +41,7 @@ allow them.
 | **Double blocks — within-block residency** | Default | Default (INT8 MLP, BF16 attn) | No | Yes | Yes | Enabled when workspace fits · [Double blocks](docs/block-residency-and-chaining.md#within-block-activation-residency--double-blocks) |
 | **Double blocks — across-block chaining** | Scratch | Scratch | — | Scratch | Scratch (INT8) | Median four-step estimates were 0.24 s FP32 and 0.44 s INT8 on the MX330 · [Double-block chaining](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks) |
 | **Double-to-single transition** | Host handoff | Host handoff | — | Yes | Yes | The host concatenates the text and image states before the single blocks. |
-| **Tiled GPU attention & joint attention** | Default | Default (FP32) | FP32 single-block attention in scratch | Yes | Yes | `IRIS_CUDA_ATTENTION=0` / `IRIS_CUDA_JOINT_ATTENTION=0` · [Attention](docs/block-residency-and-chaining.md#tiled-fp32-single-block-attention) |
+| **Tiled GPU attention & joint attention** | Default | Default (FP32) | FP32 single-block attention in scratch | Yes | Yes | Head-major Q/K and long-sequence tuning on SM 6.1 · [Attention](docs/block-residency-and-chaining.md#pascal-fp32-attention-tuning) |
 | **Transformer weight quantization (single in/out + double MLP)** | Baseline | Sidecar (60 matrices, 3.11 GiB) | Scratch single-block only | Yes | Yes | `iris-quantize --double-mlp` · [Quantization](docs/quantization.md) |
 | **Double-block attention projections (Q/K/V/out)** | BF16→FP32 | BF16→FP32 | Not yet | Yes | Yes | Remaining transformer quant target · [Roadmap](#hybrid-cuda-and-cpu-experiments) |
 | **Qwen3 encoder — padding skip** | Default | Default | Same encoder | Yes | Yes | Saved 2.0–2.8 s · [Encoder](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
@@ -50,7 +50,7 @@ allow them.
 
 ## Current bottlenecks on the MX330 baseline
 
-The hybrid engine keeps activations on CUDA within double blocks and across consecutive single blocks in both generation routes. The double blocks still return their state to the host. With both transposed single-block projections enabled, two monitored 512×512 four-step expanded INT8 runs with four OpenBLAS threads and saved embeddings averaged **33.61 s** denoising, including **21.62 s** in single blocks. Decode took **12.7–13.8 s** in those runs. Qwen3 encoding took about **10–16 s** in separate runs. [Transposed weights](docs/block-residency-and-chaining.md#transposed-int8-single-block-output-weights)
+The hybrid engine keeps activations on CUDA within double blocks and across consecutive single blocks in both generation routes. The double blocks still return their state to the host. A monitored 512×512 four-step expanded INT8 pair with four OpenBLAS threads and saved embeddings measured **33.81 s** denoising with interleaved Q/K and **31.89 s** with head-major Q/K. Decode took **12.2–14.5 s** in this pair. Qwen3 encoding took about **10–16 s** in separate runs. [Attention tuning](docs/block-residency-and-chaining.md#pascal-fp32-attention-tuning)
 
 Chaining single blocks removes **2.67 GiB** of host–device activation transfers per 512×512 generation (saving **3.90 s** in denoising and **4.38 s** end-to-end across three monitored INT8 pairs). Extra reference tokens raise workspace requirements.
 
@@ -58,7 +58,7 @@ Chaining single blocks removes **2.67 GiB** of host–device activation transfer
 |---|---|
 | **VRAM (2 GiB)** | Not the bottleneck. INT8 denoising peaked at **421 MiB** unchained and **439 MiB** chained; whole-run peak stayed at **599 MiB** (set by VAE decode). |
 | **Transfers and staging** | The profile measured **5.46 s** of weight uploads per image. Host staging varied across fresh processes. Single-block chaining cut activation copy time by **1.17 s** and moved AdaLN and the gated residual from the CPU to CUDA. Those CPU operations took **3.13 s** in the profiled baseline. |
-| **GPU compute** | Main speed limit. Resident block profiles measured **~24 s** of projection GEMMs and **~7.8 s** of tiled attention before the fused layout change. The fused input GEMMs then took **5.09 s**, with **1.10 s** for transposition, down from **12.21 s** of fused input GEMMs in the original profile. |
+| **GPU compute** | Main speed limit. Earlier profiles measured **~24 s** of projection GEMMs before the layout changes. Later CUDA-event profiles measured **7.82 s** of tiled attention at 512×512 before Q/K packing, including **4.11 s** for QKᵀ and **2.72 s** for the value multiply. |
 | **Host RAM / disk I/O** | Main usability limit on low-RAM laptops (**7.72–7.73 GiB** peak RSS with BF16 + INT8 sidecar; **6.34 GiB** with input-only `Q4_K`, **5.63 GiB** with both single-block projections `Q4_K`). |
 
 The remaining quantization targets are the unquantized double-block attention projections, the Qwen3 text encoder, and replacing BF16 weights on disk instead of keeping a separate sidecar.
@@ -90,7 +90,6 @@ memory activity, and WSL swap I/O. Use CUDA events for kernel timings and
 repeat pairs with host stalls before drawing wall-time conclusions.
 
 - Benchmark transposed INT8 weights on the **double-block MLP projections**, including the cost to transpose streamed weights. Both single-block projections now use transposed INT8 weights at eligible shapes. [Fused input](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights) · [Output projection](docs/block-residency-and-chaining.md#transposed-int8-single-block-output-weights)
-- **Tiled attention:** Measure QKᵀ, softmax, and the value pass separately in the shared FP32 CUDA routine. Compare query tile sizes within the workspace budget before changing the algorithm. Include the longer sequences from reference images and compare outputs with the existing implementation.
 - **Compact INT8 checkpoint (low host RAM / disk):** Prototype replacing BF16 tensors with the existing INT8 weights for eligible projections rather than carrying a sidecar. Tensor payloads suggest **4.15 GiB** for FLUX.2 Klein 4B vs. **7.22 GiB** in BF16. Verify GPU output parity, CPU fallback, and fresh-process peak RSS.
 - **Expand quantization to remaining BF16 layers:** Quantize double-block attention projections and Qwen3 in separate experiments, prioritizing host RAM and disk footprint when quantized weights replace originals. Measure embedding/image quality, peak RSS, and phase timings.
 - **Direct 4-bit (`Q4_K`) in the shared workspace:** Evaluate `Q4_K` and mixed INT8/Q4_K profiles with shared buffers across more prompts and seeds. The scratch adapter used separate graph buffers and reached a 693 MiB whole-run peak in the test with both single-block projections quantized. [Q4_K benchmarks](docs/quantization.md#q4_k-placement-in-within-block-resident-single-blocks)

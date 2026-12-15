@@ -4,6 +4,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 
 - [Tiled FP32 single-block attention](#tiled-fp32-single-block-attention)
 - [Tiled FP32 joint attention](#tiled-fp32-joint-attention)
+- [Pascal FP32 attention tuning](#pascal-fp32-attention-tuning)
 - [Chained INT8 single-block SwiGLU](#chained-int8-single-block-swiglu)
 - [Within-block activation residency — Single blocks](#within-block-activation-residency--single-blocks)
 - [Within-block activation residency — Double blocks](#within-block-activation-residency--double-blocks)
@@ -47,6 +48,132 @@ Tested at 512×512 (apple prompt, seed 123, 4 steps, 4 OpenBLAS threads):
 | CPU | 146.46 s | 115.42 s | 30.70 s | 10.89 s | 599 MiB |
 
 GPU joint attention cut average full generation by **14.6 s** (20 calls, 550.3 MiB explicit workspace, max absolute error `1.5e-7` vs. OpenBLAS at 1,536 tokens, 334/786,432 channels differed by 1/255).
+
+---
+
+## Pascal FP32 attention tuning
+
+At `2565cc7`, CUDA events in the shared FP32 attention routine measured
+the score multiply, softmax, and value multiply separately on the MX330.
+The engine used the expanded INT8 sidecar and the two transposed
+single-block projections in both workloads. The attention inputs and
+mathematics were FP32.
+
+| Workload | Attention calls | QKᵀ | Softmax | Weights × V | Total |
+|---|---:|---:|---:|---:|---:|
+| 512×512 text-to-image, 4 steps | 100 | 4.107 s | 0.992 s | 2.716 s | 7.815 s |
+| 256×256 two-reference edit, 2 steps | 50 | 1.292 s | 0.350 s | 0.929 s | 2.572 s |
+
+### Packing queries and keys by head
+
+The score multiply reads contiguous rows for each head. Two CUDA
+kernels pack Q into the idle attention result buffer and K into the old
+Q buffer. The value multiply reads interleaved V and writes its result
+into the old K buffer. The transforms and result fit in the existing
+scratch space for resident single blocks, joint attention, and separate
+projections.
+The hybrid engine selects this packing on compute capability 6.1 for
+24 heads and 512–4,096 tokens. Set `IRIS_CUDA_ATTENTION_PACK_QK=0` to
+compare with the interleaved layout.
+
+A synthetic sweep timed six alternating full attention pairs per shape,
+including both packing kernels. It compared Q/K packing alone with the
+original tile and softmax, then checked it alongside the long-sequence
+tuning. All outputs in the packing sweep matched the original bit for
+bit. Screening explicit cuBLAS algorithms for the interleaved score and
+value multiplies found no consistent gain.
+
+| Tokens | Original attention | Packed Q/K only | Paired saving | Packed Q/K and long-sequence tuning |
+|---:|---:|---:|---:|---:|
+| 528 | 9.66 ms | 8.32 ms | 1.34 ms | — |
+| 1,280 | 51.42 ms | 38.83 ms | 12.59 ms | — |
+| 1,536 | 77.93 ms | 57.97 ms | 19.96 ms | — |
+| 2,112 | 166.76 ms | 119.13 ms | 47.68 ms | 92.09 ms |
+| 2,240 | 211.64 ms | 153.02 ms | 58.64 ms | 118.78 ms |
+| 2,560 | 295.06 ms | 214.97 ms | 80.01 ms | 150.39 ms |
+| 4,096 | 644.91 ms | 476.50 ms | 168.45 ms | 381.20 ms |
+
+At 512×512, a production A/B with saved bookshop embeddings, seed 56,
+four steps, and four OpenBLAS threads reduced denoising from **33.81 s to
+31.89 s** (**1.93 s**, or **5.7%**). Peak sampled VRAM was 439 MiB in
+denoising and 599 MiB over the whole run in both configurations. WSL
+recorded zero swap I/O during denoising. The PNGs matched byte for byte.
+Decode also varied in this pair, from 14.5 to 12.2 s, so the denoising
+times are the direct comparison for packed attention.
+
+### Long-sequence tiles and softmax
+
+A synthetic sweep used alternating CUDA-event pairs at the original and
+candidate tile sizes, with identical FP32 Q, K, and V for each pair.
+At 1,280 and 1,536 tokens, caching each lane's scores and exponentials in
+registers with the original tile saved at most 0.60 ms per call. A
+128-row tile saved about 4 ms at 1,536 tokens, and the gain depended on
+the sequence length. At longer lengths, both changes made a larger
+difference.
+
+| Tokens | Original query tile | Tested query tile | Original | Tuned | Paired saving |
+|---:|---:|---:|---:|---:|---:|
+| 2,048 | 170 | 170 | 147.88 ms | 140.25 ms | 7.53 ms |
+| 2,112 | 165 | 128 | 167.38 ms | 128.57 ms | 38.77 ms |
+| 2,240 | 156 | 128 | 211.77 ms | 159.40 ms | 52.47 ms |
+| 2,560 | 136 | 128 | 295.46 ms | 201.72 ms | 93.75 ms |
+| 2,736 | 127 | 127 | 265.76 ms | 234.33 ms | 31.46 ms |
+| 3,584 | 97 | 97 | 516.23 ms | 445.84 ms | 70.90 ms |
+| 4,096 | 85 | 85 | 643.95 ms | 547.94 ms | 95.46 ms |
+
+The 2,560-token combined trial also used warp shuffles for part of the
+reduction. At the original tile, the cached variants with and without
+shuffles saved 23.15 and 23.06 ms, respectively.
+
+The long-sequence path caches scores and exponentials in registers at
+2,048–4,096 tokens for 24 heads on compute capability 6.1. Above 2,048
+tokens it caps the query tile at 128 rows, subject to the existing score
+buffer budget. The cached softmax uses the original FP32 arithmetic and
+reduction order. At the same tile size, the sweep reproduced the original
+outputs exactly. Changing tile size led cuBLAS to use a different FP32
+summation order at some shapes. The largest observed absolute difference
+in the long-sequence tile sweep was about `3.1e-7`. Set
+`IRIS_CUDA_LONG_ATTENTION=0` to compare with the original tiles and softmax.
+
+The engine benchmark used saved bookshop embeddings, seed 56, 640×640
+(2,112 tokens), two steps, and four OpenBLAS threads. After a warm-up,
+fresh processes ran in original, tuned, tuned, original order.
+
+| Workload | Denoise, original / tuned | Decode, original / tuned | Wall, original / tuned |
+|---|---:|---:|---:|
+| 640×640, first pair | 25.15 / 23.46 s | 27.7 / 29.6 s | 55.40 / 55.24 s |
+| 640×640, reversed pair | 25.42 / 21.33 s | 28.3 / 30.2 s | 56.85 / 55.25 s |
+
+The pairs saved **2.89 s (11.4%)** on average in denoising and **0.88 s**
+over the whole run, with variation in decode and startup. All four PNGs
+matched byte for byte. Sampled VRAM stayed at **557 MiB** during
+denoising and **685 MiB** for the whole run. WSL recorded zero swap I/O
+during the four measured denoising phases.
+
+The 384×384 two-reference edit used two steps and seed 456. Both
+references were resized to 384×384 for a 2,240-token sequence. With the
+tile and softmax tuning alone, denoising fell from 28.46 to 26.66 s.
+Sampled VRAM peaked at **581 MiB** in both runs, and the two PNGs matched
+byte for byte. Windows CPU activity and GPU clocks were similar during
+denoising. WSL recorded 45 pages of swap-out during the tuned run.
+
+The production build with Q/K packing and long-sequence tuning
+reproduced the 640×640 and two-reference PNGs byte for byte at the same
+sampled VRAM peaks. In these later verification runs, denoising took
+24.29 s for text-to-image and 23.65 s for the edit. The text run spent a
+smaller share of denoising samples above 50% GPU utilization than the
+alternating text pairs (87.6% vs. 95.4–97.4%). The edit recorded zero
+swap I/O during denoising.
+
+The production standalone single and joint CUDA interfaces were checked
+with identical inputs at 12 lengths from 512 to 4,160 tokens. They
+agreed exactly with each other at every length. With the tuning and
+packing enabled, the outputs matched the original at 11 lengths. At
+2,432 tokens they differed by at most `3.0e-7`.
+
+`make test` passed all three FLUX.2 cases with and without the expanded
+INT8 sidecar. Scripts, timings, and resource samples are in
+`~/iris-lite-laptop/flux2-attention-tiles.JtUesN`.
 
 ---
 
