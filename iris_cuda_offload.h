@@ -8,12 +8,19 @@ extern "C" {
 #endif
 
 int iris_cuda_offload_available(void);
+
+typedef enum {
+    IRIS_CUDA_INT8_GENERIC,
+    IRIS_CUDA_INT8_SINGLE_INPUT,
+    IRIS_CUDA_INT8_SINGLE_OUTPUT
+} iris_cuda_int8_projection_t;
+
 /* With qkv_cols > 0, return compact [Q, K, V, SwiGLU(gate, up)] rows.
- * fused_input identifies the QKV/MLP input matrix even with CPU SwiGLU.
+ * The projection role is independent of where SwiGLU runs.
  * Return 0 if the requested path is unavailable. */
 int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weights,
                                   const float *scales, int rows, int in, int out, int qkv_cols,
-                                  int fused_input);
+                                  iris_cuda_int8_projection_t role);
 /* Return 1 after writing the result. Return 0 to use the CPU projection. */
 int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
                              int rows, int in, int out);

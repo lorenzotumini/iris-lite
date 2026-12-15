@@ -11,6 +11,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Across-block chaining — Double blocks](#across-block-chaining--double-blocks)
 - [Single-block INT8 projection split](#single-block-int8-projection-split)
 - [Transposed INT8 fused input weights](#transposed-int8-fused-input-weights)
+- [Transposed INT8 single-block output weights](#transposed-int8-single-block-output-weights)
 - [Dropped and superseded transformer trials](#dropped-and-superseded-transformer-trials)
 
 ---
@@ -364,7 +365,8 @@ The sidecar stores the original INT8 values and scales. The transposition
 reuses the existing device workspace and pinned staging. Set
 `IRIS_CUDA_TRANSPOSED_FUSED=0` to select the original layout. If cuBLAS
 rejects the NN configuration, the routine reloads the weights in their
-original layout and uses TN for subsequent projections in that process.
+original layout and uses TN for subsequent fused input projections in
+that process.
 
 A synthetic sweep on the MX330 reproduced all INT32 accumulators with
 both layouts. For the Klein 4B shape, the median paired GEMM-only saving
@@ -392,6 +394,81 @@ transposed calls with CPU SwiGLU and reproduced their original-layout
 PNG. `make test` passed all three FLUX.2 cases with and without the
 expanded INT8 sidecar. The shape sweep and integration logs are in
 `~/iris-lite-laptop/flux2-fused-merge.m8wNQo`.
+
+## Transposed INT8 single-block output weights
+
+The output projection (`12288 → 3072` in Klein 4B) uses the same tiled
+CUDA transpose and cuBLAS NN multiply as the fused input projection.
+Each streamed chunk uses the idle INT32 accumulator as temporary
+storage. The output accumulator allows 18 MiB per chunk at 1,536 tokens
+and 15 MiB at 1,280 tokens. The original layout streams in chunks up to
+32 MiB. Both paths use the same pinned staging and device workspace.
+
+A scratch benchmark at `814ccb7` used the production upload routine and
+the default cuBLAS algorithm on the MX330. After warm-up, each of two
+processes timed 20 alternating pairs at each shape with deterministic
+INT8 inputs. It compared all INT32 accumulators with the original
+layout. The timings cover host staging, transfer, transposition, and
+GEMM. The table shows medians from the second process.
+
+| Tokens | Original GEMM | Transposed GEMM | Original streamed | Transposed streamed | Median paired saving |
+|---:|---:|---:|---:|---:|---:|
+| 1,536 (512×512 text-to-image) | 72.945 ms | 25.743 ms | 89.909 ms | 50.530 ms | 39.193 ms |
+| 1,280 (256×256 two-reference edit) | 60.578 ms | 21.533 ms | 77.625 ms | 47.230 ms | 30.169 ms |
+
+The first process saved 38.884 and 29.973 ms per projection at the
+respective shapes. A resident GEMM sweep found savings of about 11–12 ms
+with the best explicit algorithm in the original layout and 37–45 ms
+with the default NN algorithm in the transposed layout.
+
+A streamed size sweep measured a 4.165 ms slowdown at
+256 tokens and savings of 6.136 ms at 512, 8.420 ms at 528, 14.459 ms at
+768, 20.436 ms at 1,024, 54.260 ms at 2,048, and 69.907 ms at 2,560.
+The hybrid build selects this layout on compute capability 6.1 at 512 or
+more tokens for the measured shape in both resident and separate CUDA
+projections. Set `IRIS_CUDA_TRANSPOSED_OUTPUT=0` to select the original
+layout. A cuBLAS configuration rejection disables the transposed layout
+for that projection role and retries with the original layout.
+
+The engine benchmark used saved bookshop embeddings, seed 56, 512×512,
+four steps, and four OpenBLAS threads with the fused input transpose
+enabled in both configurations. After a warm-up, fresh processes ran in
+original, transposed, transposed, original order.
+
+| Workload | Single blocks, original / transposed | Denoise, original / transposed | Wall, original / transposed |
+|---|---:|---:|---:|
+| 512×512, first pair | 24.37 / 21.57 s | 36.37 / 33.51 s | 54.07 / 51.52 s |
+| 512×512, reversed pair | 23.84 / 21.67 s | 37.26 / 33.70 s | 54.76 / 53.27 s |
+
+The pairs saved **2.49 s (10.3%)** on average in the single blocks and
+**3.21 s (8.7%)** across denoising. Whole-run timings include variable
+process startup and decode. The four PNGs matched byte for byte.
+Sampled VRAM stayed at **439 MiB** during denoising and **599 MiB** for
+the whole run. WSL recorded zero swap I/O during denoising, Windows CPU
+use ranged from 21.5% to 27.4% by run median, and active GPU clocks had a
+median of 1,708 MHz in each run.
+
+The 256×256 two-reference edit used two steps and seed 456. The two PNGs
+matched byte for byte and sampled VRAM peaked at **387 MiB** in both
+runs. Denoising took 15.13 s with the original layout and 15.44 s with
+the transposed layout. WSL recorded 20,275 pages of swap-out during the
+transposed run. This pair verified parity and memory use.
+
+The edit was checked again in one process. Each step restored the same
+incoming single-block state for a warm-up and four timed passes in
+transposed, original, original, transposed order. All four comparisons
+were faster with the transposed layout, with savings of **0.28–0.78 s**
+per step (mean **0.47 s**). WSL recorded some swap I/O around three
+pairs. The pair with zero sampled swap I/O saved **0.43 s**. The
+single-block sequence outputs and final PNG matched byte for byte.
+
+With `IRIS_CUDA_SINGLE_BLOCK=0`, the separate CUDA path and CPU SwiGLU
+reproduced the previous PNG at 64×64. A test that injected
+`CUBLAS_STATUS_NOT_SUPPORTED` into the first transposed output GEMM
+reproduced the same PNG and still used the transposed fused input path
+for all 40 blocks. `make test` passed all three FLUX.2 cases with and
+without the expanded INT8 sidecar. Scripts, timings, and resource
+samples are in `~/iris-lite-laptop/flux2-output-gemm.g4OXEt`.
 
 ---
 
