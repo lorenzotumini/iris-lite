@@ -45,6 +45,7 @@ allow them.
 | **Transformer weight quantization (single in/out + double MLP)** | Baseline | Compact checkpoint or sidecar (60 matrices) | Scratch single-block only | Yes | Yes | `iris-quantize --compact` · [Compact INT8](docs/quantization.md#compact-int8-checkpoint) |
 | **Double-block attention projections (Q/K/V/out)** | BF16→FP32 | BF16→FP32 | Not yet | Yes | Yes | Remaining transformer quant target · [Roadmap](#hybrid-cuda-and-cpu-experiments) |
 | **Qwen3 encoder — padding skip** | Default | Default | Same encoder | Yes | Yes | Saved 2.0–2.8 s · [Encoder](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
+| **Qwen3 token lookup** | Mapped rows | Mapped rows | Same encoder | Yes | Yes | Default in mmap mode on original and packed encoders. [Memory measurements](docs/encoder-and-vae.md#mapped-token-lookup-and-packed-flux2-encoder) |
 | **CLI exact embeddings (`-e`)** | Supported | Supported | Used in scratch | Yes | — | Saved about 14 s in the apple run · [Encoder](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
 | **VAE decoder — tiled 3×3 GPU convolutions** | Default | Default (FP32) | Same decoder | Yes | Yes | `IRIS_CUDA_VAE=0` disables · [VAE](docs/encoder-and-vae.md#tiled-fp32-vae-decode) |
 
@@ -61,7 +62,28 @@ Chaining single blocks removes **2.67 GiB** of host–device activation transfer
 | **GPU compute** | Main speed limit. Earlier profiles measured **~24 s** of projection GEMMs before the layout changes. Later CUDA-event profiles measured **7.82 s** of tiled attention at 512×512 before Q/K packing, including **4.11 s** for QKᵀ and **2.72 s** for the value multiply. |
 | **Host RAM / disk I/O** | Main usability limit on low-RAM laptops. The full 512×512 benchmark peaked at **10.63 GiB** RSS in FP32 and **7.93 GiB** with the expanded INT8 sidecar. The **4.15 GiB** compact INT8 transformer peaked at **7.92 GiB** RSS in a full run. Earlier saved-embedding `Q4_K` trials reached **6.34 GiB** with input-only `Q4_K` and **5.63 GiB** with both single-block projections in `Q4_K`. |
 
-The remaining quantization targets are the unquantized double-block attention projections, the Qwen3 text encoder, and replacing BF16 weights on disk instead of keeping a separate sidecar.
+The [packed FLUX.2 encoder](docs/encoder-and-vae.md#mapped-token-lookup-and-packed-flux2-encoder)
+brings the standalone INT8 model to 10.12 GiB. Reading only the requested
+embedding rows lowered peak process RSS during prompt encoding from 7.93
+to 5.79 GiB on the original shards. The full-run figures above predate this change.
+
+## FLUX.2 Klein 4B model releases
+
+Ship two self-contained model directories with the same `iris -d` entry
+point. Use the current compact INT8 checkpoint as the comparison baseline
+until the mixed-precision candidates pass evaluation. Retire the experimental
+sidecar workflow when the replacements are ready.
+
+| Planned model | Target download | Starting recipe |
+|---|---:|---|
+| Iris Lite Quality | 6–6.5 GiB | Try Q5_K or Q6_K for gate/up weights, INT8 for attention and output projections inside the blocks, and BF16 for modulation, final image projection and VAE. |
+| Iris Lite Small | 4.5–5 GiB | Try Q4_K across more MLPs and restore precision in sensitive layers. Evaluate on low-RAM laptops and for two- and three-step previews. |
+
+These are size targets. Start with Qwen3 INT8, then test double-block
+attention projections independently. Collect activation statistics for
+representative prompts and reference edits across all four steps. Use
+held-out examples to select precision per projection and compare image
+quality, prompt adherence, speed and memory against the baseline.
 
 ## Topic documentation index
 
@@ -90,8 +112,7 @@ memory activity, and WSL swap I/O. Use CUDA events for kernel timings and
 repeat pairs with host stalls before drawing wall-time conclusions.
 
 - Benchmark transposed INT8 weights on the **double-block MLP projections**, including the cost to transpose streamed weights. Both single-block projections now use transposed INT8 weights at eligible shapes. [Fused input](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights) · [Output projection](docs/block-residency-and-chaining.md#transposed-int8-single-block-output-weights)
-- **Compact INT8 quality preset:** Use the standalone checkpoint as the baseline for distribution. Record its CUDA parity, CPU fallback, disk size, and peak RSS. [Compact checkpoint](docs/quantization.md#compact-int8-checkpoint)
-- **Lower-RAM preset:** Test Qwen3, double-block attention projections, and lower-bit MLPs independently before combining them. Measure prompt encoding and denoising with fresh prompts, and validate both text-to-image and reference editing. Test the VAE decoder separately and measure its decode time and image quality.
+- **Mixed precision:** Compare the [planned models](#flux2-klein-4b-model-releases) with the [compact INT8 baseline](docs/quantization.md#compact-int8-checkpoint). Test the VAE decoder separately for decode speed and image quality.
 - **Preview generation:** Measure lower-bit recipes with the existing two- and three-step schedules. Compare time to the first image, peak RAM, and how well the preview predicts the composition of a four-step result.
 - **Direct 4-bit (`Q4_K`) in the shared workspace:** Evaluate `Q4_K` and mixed INT8/Q4_K profiles with shared buffers across more prompts and seeds. The scratch adapter used separate graph buffers and reached a 693 MiB whole-run peak in the test with both single-block projections quantized. [Q4_K benchmarks](docs/quantization.md#q4_k-placement-in-within-block-resident-single-blocks)
 - **Offload cutoff:** Profile smaller projections separately when tuning offload cutoffs, including Intel Iris Plus / DirectML. Across-double-block chaining saved about **0.24–0.44 s** over four steps on the MX330 and remains a scratch experiment. [Double-block chaining](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks)
@@ -107,5 +128,10 @@ repeat pairs with host stalls before drawing wall-time conclusions.
 | **Try TAEF2 for previews** | Decode existing latents with the tiny autoencoder for fast previews or CPU-only runs (changes final pixels, leaves denoising untouched). [TAEF2 model card](https://huggingface.co/madebyollin/taef2) |
 
 ## Validation
+
+Use the smallest check that measures the change on the laptop. For lossless
+encoder work, compare exported FP32 embeddings byte for byte. Reserve
+additional full image comparisons for changes that affect image quality
+or require end-to-end measurements.
 
 Full-checkpoint FLUX.3 inference and runtime testing of Metal and ROCm remain open. Record the model, memory budget, and fallback behavior when those configurations can be tested.

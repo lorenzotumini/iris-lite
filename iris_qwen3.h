@@ -86,7 +86,7 @@ int qwen3_get_id(qwen3_tokenizer_t *tok, const char *token);
 
 /*
  * Load Qwen3 model weights from HuggingFace model directory.
- * Directory should contain model-00001-of-00002.safetensors, etc.
+ * Directory should contain model.safetensors or a set of model shards.
  * Also accepts the text model of a Qwen3-VL checkpoint (Flux3), whose
  * tensors live under "model.language_model.".
  */

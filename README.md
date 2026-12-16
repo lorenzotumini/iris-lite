@@ -314,21 +314,28 @@ transformer loader. The hybrid CUDA build uses the same INT8 projections
 as the expanded sidecar. CPU fallback expands one output tile at a time
 for FP32 matrix multiplication.
 
-To prepare a standalone Klein 4B model directory locally, copy the existing
-model metadata, text encoder, tokenizer, VAE, and transformer config. Run
-the packer with the original transformer file or all of its shards.
+To prepare a standalone Klein 4B model locally, pack the first 27 Qwen3
+layers and the compact INT8 transformer. FLUX.2 uses the outputs of
+layers 9, 18 and 27 (counting from one). The encoder packer copies the
+required BF16 weights exactly and uses only the Python standard library.
+The complete model takes about 10.12 GiB. Use a new destination directory.
 
 ```bash
 make iris-quantize
 source_model=./flux-klein-4b
 model=./flux-klein-4b-int8
 mkdir -p "$model/transformer"
-cp -a "$source_model"/{model_index.json,text_encoder,tokenizer,vae} "$model/"
+cp -RL "$source_model"/{model_index.json,tokenizer,vae} "$model/"
 cp "$source_model/transformer/config.json" "$model/transformer/"
+python3 pack_flux2_encoder.py "$source_model/text_encoder" "$model/text_encoder"
 ./iris-quantize --compact "$model/transformer/diffusion_pytorch_model.safetensors" \
   "$source_model"/transformer/diffusion_pytorch_model*.safetensors
 ./iris -d "$model" -p "A red apple on a wooden table" -W 512 -H 512 -o output.png
 ```
+
+The packed encoder is specific to FLUX.2 Klein. Iris Lite also reads the
+original Qwen3 shards. With memory mapping enabled, both layouts convert
+only the vocabulary rows selected by the prompt to FP32.
 
 #### Experimental INT8 sidecars
 

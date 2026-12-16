@@ -65,6 +65,9 @@ const safetensor_t *safetensors_find(const safetensors_file_t *sf, const char *n
 /* Get raw pointer to tensor data (within mmap'd region) */
 const void *safetensors_data(const safetensors_file_t *sf, const safetensor_t *t);
 
+/* Convert a contiguous span of F32/F16/BF16 values into caller storage. */
+int safetensors_copy_f32(float *out, const void *data, safetensor_dtype_t dtype, size_t count);
+
 /* Get tensor data as float32 array (allocates, caller must free)
  * Handles conversion from F16/BF16 */
 float *safetensors_get_f32(const safetensors_file_t *sf, const safetensor_t *t);

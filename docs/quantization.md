@@ -74,8 +74,10 @@ when loaded through the eager-loading entry point as well.
 | Original BF16 plus expanded INT8 sidecar | 10.30 GiB |
 | Compact INT8 transformer | 4.15 GiB |
 
-The complete compact model directory is about 12 GiB, including the
-original Qwen3 encoder and VAE. The compact model reproduced the expanded
+The complete compact model directory is 11.81 GiB with the original
+Qwen3 encoder and VAE, or 10.12 GiB with the
+[packed 27-layer encoder](encoder-and-vae.md#mapped-token-lookup-and-packed-flux2-encoder).
+The following comparisons used the original encoder. The compact model reproduced the expanded
 sidecar's 512×512 four-step bookshop PNG and 256×256 two-reference edit PNG
 byte for byte. CUDA ran 280 INT8 projections and four resident single-block
 chains in the bookshop comparison.

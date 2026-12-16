@@ -373,25 +373,15 @@ static float f16_to_f32(uint16_t f16) {
     return result;
 }
 
-/* Return a tensor's data as a newly allocated f32 array. Handles dtype
- * conversion: f32 is memcpy'd directly, bf16 and f16 are converted
- * element-wise. The caller owns the returned buffer. This is the main
- * entry point for loading individual weights during model initialization. */
-float *safetensors_get_f32(const safetensors_file_t *sf, const safetensor_t *t) {
-    int64_t n = safetensor_numel(t);
-    float *out = malloc(n * sizeof(float));
-    if (!out) return NULL;
-
-    const void *data = safetensors_data(sf, t);
-
-    switch (t->dtype) {
+int safetensors_copy_f32(float *out, const void *data, safetensor_dtype_t dtype, size_t count) {
+    switch (dtype) {
         case DTYPE_F32:
-            memcpy(out, data, n * sizeof(float));
+            memcpy(out, data, count * sizeof(float));
             break;
 
         case DTYPE_F16: {
             const uint16_t *src = (const uint16_t *)data;
-            for (int64_t i = 0; i < n; i++) {
+            for (size_t i = 0; i < count; i++) {
                 out[i] = f16_to_f32(src[i]);
             }
             break;
@@ -399,18 +389,27 @@ float *safetensors_get_f32(const safetensors_file_t *sf, const safetensor_t *t) 
 
         case DTYPE_BF16: {
             const uint16_t *src = (const uint16_t *)data;
-            for (int64_t i = 0; i < n; i++) {
+            for (size_t i = 0; i < count; i++) {
                 out[i] = bf16_to_f32(src[i]);
             }
             break;
         }
 
         default:
-            fprintf(stderr, "safetensors_get_f32: unsupported dtype\n");
-            free(out);
-            return NULL;
+            return -1;
     }
+    return 0;
+}
 
+float *safetensors_get_f32(const safetensors_file_t *sf, const safetensor_t *t) {
+    int64_t n = safetensor_numel(t);
+    float *out = malloc(n * sizeof(float));
+    if (!out) return NULL;
+    if (safetensors_copy_f32(out, safetensors_data(sf, t), t->dtype, n) != 0) {
+        fprintf(stderr, "safetensors_get_f32: unsupported dtype\n");
+        free(out);
+        return NULL;
+    }
     return out;
 }
 

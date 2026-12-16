@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <unistd.h>
 
 /* Use BLAS for matrix operations when enabled via Makefile */
 #ifdef USE_BLAS
@@ -104,7 +105,9 @@ struct qwen3_model {
     char prefix[32];          /* Tensor names: "model." or "model.language_model." */
 
     /* Embedding layer */
-    float *embed_tokens;      /* [vocab_size, hidden] */
+    const unsigned char *embed_tokens; /* mapped rows or an owned eager FP32 table */
+    size_t embed_stride;
+    safetensor_dtype_t embed_dtype;
 
     /* Transformer layers */
     qwen3_layer_t *layers;    /* [num_layers] */
@@ -1129,15 +1132,20 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
     float *output;
 
     if (seq_len > model->max_seq_len) return NULL;
+    if (last_layer < 0 || last_layer >= model->num_layers) {
+        fprintf(stderr, "Qwen3: extraction requires layer %d, encoder has %d layers\n",
+                last_layer, model->num_layers);
+        return NULL;
+    }
     qwen3_set_rope_positions(model, attention_mask, seq_len);
 
     /* Embedding lookup */
     for (int s = 0; s < seq_len; s++) {
         int token_id = input_ids[s];
         if (token_id >= 0 && token_id < model->vocab_size) {
-            memcpy(model->hidden_state + s * hidden,
-                   model->embed_tokens + token_id * hidden,
-                   hidden * sizeof(float));
+            const void *row = model->embed_tokens + token_id * model->embed_stride;
+            if (safetensors_copy_f32(model->hidden_state + s * hidden, row,
+                                     model->embed_dtype, hidden) != 0) return NULL;
         } else {
             /* Unknown token - use zeros */
             memset(model->hidden_state + s * hidden, 0, hidden * sizeof(float));
@@ -1815,6 +1823,13 @@ static int open_safetensors_shards(const char *model_dir,
         }
     }
 
+    /* A packed FLUX.2 encoder fits in one file without an index. */
+    snprintf(path, sizeof(path), "%s/model.safetensors", model_dir);
+    if (access(path, F_OK) == 0) {
+        files[0] = safetensors_open(path);
+        return files[0] ? 1 : 0;
+    }
+
     /* Fallback: try model-00001-of-00002.safetensors pattern */
     char path1[512], path2[512];
     snprintf(path1, sizeof(path1), "%s/model-00001-of-00002.safetensors", model_dir);
@@ -1844,13 +1859,32 @@ static void qwen3_detect_variant(qwen3_model_t *model,
     }
 }
 
-/* Load the token embeddings and the final norm, which every mode keeps
- * resident. Returns 0 on success, -1 on failure. */
+/* Keep the vocabulary mapped for the lifetime of the encoder. Only rows
+ * selected by the tokenizer need to be widened into the hidden state. */
 static int qwen3_load_globals(qwen3_model_t *model,
                               safetensors_file_t **files, int num_files) {
     char name[256];
     snprintf(name, sizeof(name), "%sembed_tokens.weight", model->prefix);
-    model->embed_tokens = load_tensor(files, num_files, name);
+    for (int i = 0; i < num_files; i++) {
+        const safetensor_t *t = safetensors_find(files[i], name);
+        if (!t) continue;
+        if (t->ndim != 2 || t->shape[0] < model->vocab_size ||
+            t->shape[1] != model->hidden_size ||
+            (t->dtype != DTYPE_F32 && t->dtype != DTYPE_F16 && t->dtype != DTYPE_BF16))
+            return -1;
+        size_t stride = model->hidden_size * (t->dtype == DTYPE_F32 ? sizeof(float) : sizeof(uint16_t));
+        if (t->data_size / stride != (size_t)t->shape[0] || t->data_size % stride) return -1;
+        if (model->use_mmap) {
+            model->embed_tokens = safetensors_data(files[i], t);
+            model->embed_stride = stride;
+            model->embed_dtype = t->dtype;
+        } else {
+            model->embed_tokens = (const unsigned char *)safetensors_get_f32(files[i], t);
+            model->embed_stride = model->hidden_size * sizeof(float);
+            model->embed_dtype = DTYPE_F32;
+        }
+        break;
+    }
     snprintf(name, sizeof(name), "%snorm.weight", model->prefix);
     model->norm_weight = load_tensor(files, num_files, name);
     return (model->embed_tokens && model->norm_weight) ? 0 : -1;
@@ -1947,13 +1981,8 @@ error:
     return NULL;
 }
 
-/* Load model in mmap mode - keeps safetensors files open and loads layer weights
- * on-demand during forward pass. Reduces peak memory from ~16GB to ~2GB. */
-/* Memory-mapped loading: keeps safetensors files open and loads layer weights
- * on demand during forward pass. Only embeddings, final norm, and RoPE tables
- * are resident. Dramatically reduces startup time and peak memory (~2GB vs
- * ~16GB). For GPU: also loads bf16 weight pointers for zero-copy GPU upload
- * directly from the mmap region. */
+/* Memory-mapped loading keeps the shards open for token lookups and
+ * on-demand layer reads, including direct BF16 uploads to the GPU. */
 qwen3_model_t *qwen3_model_load_mmap(const char *model_dir) {
     qwen3_model_t *model = calloc(1, sizeof(qwen3_model_t));
     if (!model) return NULL;
@@ -2011,7 +2040,7 @@ error:
 void qwen3_model_free(qwen3_model_t *model) {
     if (!model) return;
 
-    free(model->embed_tokens);
+    if (!model->use_mmap) free((void *)model->embed_tokens);
     free(model->norm_weight);
     free(model->rope_cos);
     free(model->rope_sin);

@@ -3,6 +3,7 @@
 This document covers the MX330 experiments outside the FLUX.2 transformer denoiser: Qwen3 prompt encoding and FP32 VAE decoding.
 
 - [Qwen3 padding skip and exact embedding reuse](#qwen3-padding-skip-and-exact-embedding-reuse)
+- [Mapped token lookup and packed FLUX.2 encoder](#mapped-token-lookup-and-packed-flux2-encoder)
 - [Qwen3 projection profile (MLP chaining dropped)](#qwen3-projection-profile-mlp-chaining-dropped)
 - [Tiled FP32 VAE decode](#tiled-fp32-vae-decode)
 - [Chained FP32 VAE residual blocks (Dropped)](#chained-fp32-vae-residual-blocks-dropped)
@@ -34,6 +35,52 @@ Paired savings ranged from 2.18–4.91 s (apple) and 1.51–2.84 s (workshop).
 
 The CLI loads saved embeddings with `-e` for text-to-image. Reference-image
 generation encodes its prompt and uses the same Qwen3 padding skip.
+
+---
+
+## Mapped token lookup and packed FLUX.2 encoder
+
+The Qwen3 mmap loader now converts only the requested token rows into
+the FP32 hidden state. This avoids allocating a 1,483.75 MiB FP32 table
+and touching all 741.875 MiB of BF16 source data. The same lookup feeds
+the CPU and GPU paths before the first block. Eager loading still owns
+an FP32 table.
+
+Compared `ddf8224` with the mapped lookup on the original 36-layer Qwen3
+shards, using the compact INT8 Klein 4B model, MX330 hybrid CUDA, four
+OpenBLAS threads and the bookshop prompt. Each fresh process saved a
+512 × 7680 FP32 tensor using `--save-embeddings`. After warming both builds,
+the pair order was old/new, new/old, old/new.
+
+| Lookup | Qwen3 load (s) | Encode-only command wall (s) | Peak process RSS | Sampled peak VRAM |
+|---|---|---|---:|---:|
+| Entire FP32 table | 2.8 / 2.3 / 2.1 | 17.31 / 16.15 / 14.47 | 7.93 GiB | 199 MiB |
+| Mapped rows | 0.3 / 0.2 / 0.1 | 16.64 / 11.45 / 13.59 | 5.79 GiB | 199 MiB |
+
+Peak RSS during prompt encoding fell by **2.14 GiB**. Median Qwen3 load
+time fell from 2.3 to 0.2 s. The command includes VAE initialization,
+prompt encoding and saving the embeddings. Windows CPU samples ranged
+from 17% to 100%, and forward times varied from 10.6 to 15.7 s. The
+timings describe these runs only. All six files matched byte for byte.
+
+FLUX.2 reads the outputs of zero-based layers 8, 17 and 26. The original
+forward pass already stops there. [The encoder packer](../pack_flux2_encoder.py)
+copies those first 27 layers, the token table and final norm to one BF16
+Safetensors file and updates the encoder config. This saves **1.69 GiB
+on disk** independently of the lookup change. The encoder directory
+shrank from 7.49 to 5.80 GiB and the full compact INT8 model from
+11.81 to 10.12 GiB. All 299 retained tensors matched their original
+payloads byte for byte, and the packed encoder produced identical
+embeddings. Z-Image and FLUX.3 use different output layers and require
+their own encoders.
+
+All three `make test` cases passed with the packed model. The suite
+peaked at 7.62 GiB RSS across its child processes. The edit test incurred
+over 360,000 major page faults while reading the checkpoint. Use the
+paired encoder runs above for the lookup comparison.
+
+Local model, scripts, exported embeddings, and logs are in
+`~/iris-lite-laptop/flux2-qwen-lossless.KMG0Fp`.
 
 ---
 
