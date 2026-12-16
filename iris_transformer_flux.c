@@ -3459,8 +3459,6 @@ static safetensors_file_t *open_int8_weights(const iris_transformer_flux_t *tf,
 }
 #endif
 
-enum { compact_projection_rows = 256 };
-
 static int single_block_int8(iris_transformer_flux_t *tf, const single_block_t *block,
                               iris_cuda_int8_projection_t role, float *out, const float *x,
                               int seq, int in_dim, int out_dim, int qkv_cols) {
@@ -3478,18 +3476,7 @@ static int read_int8_projection(const iris_transformer_flux_t *tf, const char *n
 #ifdef USE_CUDA_OFFLOAD
     if (!weights) weights = tf->int8_weights;
 #endif
-    if (!weights) return 0;
-    const safetensor_t *q = safetensors_find(weights, name);
-    if (!q || q->dtype != DTYPE_I8 || q->ndim != 2 || q->shape[0] != weight_rows ||
-        q->shape[1] != in_dim || q->data_size != (size_t)in_dim * weight_rows) return 0;
-    char scale_name[256];
-    snprintf(scale_name, sizeof(scale_name), "%s.scale", name);
-    const safetensor_t *s = safetensors_find(weights, scale_name);
-    if (!s || s->dtype != DTYPE_F32 || s->ndim != 1 || s->shape[0] != weight_rows ||
-        s->data_size != (size_t)weight_rows * sizeof(float)) return 0;
-    *packed = safetensors_data(weights, q);
-    *scales = safetensors_data(weights, s);
-    return *packed && *scales;
+    return safetensors_read_int8(weights, name, in_dim, weight_rows, packed, scales);
 }
 
 static int int8_projection(const iris_transformer_flux_t *tf, const char *name, float *out,
@@ -3509,26 +3496,7 @@ static int int8_projection(const iris_transformer_flux_t *tf, const char *name, 
 #endif
     if (!tf->compact_weights || qkv_cols) return 0;
 
-    /* Expand only an output tile into the reusable workspace. */
-    float *tile = tf->compact_projection_scratch;
-    for (int first = 0; first < out_dim; first += compact_projection_rows) {
-        int rows = out_dim - first;
-        if (rows > compact_projection_rows) rows = compact_projection_rows;
-        for (int row = 0; row < rows; row++) {
-            const int8_t *q = packed + (size_t)(first + row) * in_dim;
-            float scale = scales[first + row];
-            float *w = tile + (size_t)row * in_dim;
-            for (int col = 0; col < in_dim; col++) w[col] = q[col] * scale;
-        }
-#ifdef USE_BLAS
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, seq, rows, in_dim,
-                    1.0f, x, in_dim, tile, in_dim, 0.0f, out + first, out_dim);
-#else
-        for (int s = 0; s < seq; s++)
-            iris_linear_nobias(out + (size_t)s * out_dim + first,
-                               x + (size_t)s * in_dim, tile, 1, in_dim, rows);
-#endif
-    }
+    iris_linear_int8_cpu(out, x, packed, scales, seq, in_dim, out_dim, tf->compact_projection_scratch);
     return 1;
 }
 
@@ -5017,10 +4985,7 @@ static int validate_compact_projection(const iris_transformer_flux_t *tf, const 
 
 static int init_compact_weights(iris_transformer_flux_t *tf) {
     const safetensors_file_t *weights = tf->compact_weights;
-    const safetensor_t *marker = safetensors_find(weights, IRIS_COMPACT_INT8_TENSOR);
-    if (tf->num_sf_files != 1 || marker->dtype != DTYPE_I8 || marker->ndim != 1 ||
-        marker->shape[0] != 1 || marker->data_size != 1 ||
-        *(const int8_t *)safetensors_data(weights, marker) != 1) {
+    if (tf->num_sf_files != 1 || !safetensors_compact_int8_valid(weights)) {
         fprintf(stderr, "Invalid compact INT8 checkpoint\n");
         return 0;
     }
@@ -5043,7 +5008,7 @@ static int init_compact_weights(iris_transformer_flux_t *tf) {
             if (!validate_compact_projection(tf, name, mlp, h)) return 0;
         }
     }
-    tf->compact_projection_scratch = malloc((size_t)compact_projection_rows * (h + mlp) * sizeof(float));
+    tf->compact_projection_scratch = malloc((size_t)IRIS_INT8_TILE_ROWS * (h + mlp) * sizeof(float));
     if (!tf->compact_projection_scratch) {
         fprintf(stderr, "Could not allocate compact INT8 projection workspace\n");
         return 0;

@@ -337,6 +337,24 @@ The packed encoder is specific to FLUX.2 Klein. Iris Lite also reads the
 original Qwen3 shards. With memory mapping enabled, both layouts convert
 only the vocabulary rows selected by the prompt to FP32.
 
+#### Optional INT8 Qwen3 encoder
+
+For a 7.22 GiB Klein 4B model, use this encoder command in the recipe
+above in place of the lossless packing step. Build `iris-quantize` first.
+The packer needs 5.80 GiB of temporary disk space alongside the 2.90 GiB
+encoder and creates a new `text_encoder` directory.
+
+```bash
+python3 pack_flux2_encoder.py --int8 "$source_model/text_encoder" "$model/text_encoder"
+```
+
+Iris Lite detects the encoder from its weights. The token table and attention
+and MLP matrices use INT8 storage. Hybrid CUDA expands the weights on the
+GPU and computes the projections in FP32. CPU fallback expands 256 output
+rows at a time. Compact weights stay mapped even with `--no-mmap`.
+Quantization can change the image. Regenerate saved prompt embeddings when
+switching encoder precision. [Encoder measurements](docs/encoder-and-vae.md#int8-qwen3-weights)
+
 #### Experimental INT8 sidecars
 
 The hybrid build supports opt-in INT8 weights for FLUX.2 single-block projections. INT8 can improve speed and change image details. Keep the original BF16 checkpoint for the rest of the model and for fallback, and leave the memory-mapped loader enabled.

@@ -68,6 +68,11 @@ const void *safetensors_data(const safetensors_file_t *sf, const safetensor_t *t
 /* Convert a contiguous span of F32/F16/BF16 values into caller storage. */
 int safetensors_copy_f32(float *out, const void *data, safetensor_dtype_t dtype, size_t count);
 
+/* Validate compact INT8 storage and borrow its mapped weight and scale arrays. */
+int safetensors_compact_int8_valid(const safetensors_file_t *sf);
+int safetensors_read_int8(const safetensors_file_t *sf, const char *name,
+                          int cols, int rows, const int8_t **packed, const float **scales);
+
 /* Get tensor data as float32 array (allocates, caller must free)
  * Handles conversion from F16/BF16 */
 float *safetensors_get_f32(const safetensors_file_t *sf, const safetensor_t *t);

@@ -1,4 +1,4 @@
-/* CPU inference with selective FP32 CUDA projections and BF16 weight uploads. */
+/* CPU inference with selective CUDA projections and streamed BF16 or INT8 weights. */
 #include "iris_cuda_offload.h"
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -171,17 +171,31 @@ __global__ static void widen_cuda(float *dest, const uint16_t *src, size_t count
     if (i < count) dest[i] = __uint_as_float((uint32_t)src[i] << 16);
 }
 
-static int upload_weights(float *dest, uint16_t *packed, const uint16_t *src,
-                          size_t count, size_t chunk_bytes) {
-    size_t capacity = chunk_bytes / sizeof(uint16_t);
+__global__ static void widen_int8_cuda(float *dest, const int8_t *src, unsigned count,
+                                       const float *scales, unsigned cols, unsigned offset) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) dest[i] = src[i] * scales[(offset + i) / cols];
+}
+
+/* A scale array selects row-scaled INT8 storage. Chunk boundaries can
+ * fall inside a row, so scale indexing uses the full matrix offset. */
+static int upload_weights(float *dest, void *packed, const void *src,
+                          size_t count, size_t chunk_bytes,
+                          const float *scales = nullptr, int cols = 0) {
+    size_t element_bytes = scales ? sizeof(int8_t) : sizeof(uint16_t);
+    size_t capacity = chunk_bytes / element_bytes;
     for (size_t offset = 0; offset < count; offset += capacity) {
         size_t length = count - offset < capacity ? count - offset : capacity;
-        size_t bytes = length * sizeof(uint16_t);
-        memcpy(staging, src + offset, bytes);
+        size_t bytes = length * element_bytes;
+        memcpy(staging, (const char *)src + offset * element_bytes, bytes);
         if (cudaMemcpyAsync(packed, staging, bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess)
             return 0;
-        widen_cuda<<<(unsigned)((length + 255) / 256), 256, 0, stream>>>(dest + offset,
-                                                                       packed, length);
+        unsigned blocks = (unsigned)((length + 255) / 256);
+        if (scales)
+            widen_int8_cuda<<<blocks, 256, 0, stream>>>(dest + offset, (const int8_t *)packed,
+                                                       length, scales, cols, offset);
+        else
+            widen_cuda<<<blocks, 256, 0, stream>>>(dest + offset, (const uint16_t *)packed, length);
         if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess)
             return 0;
     }
@@ -218,8 +232,8 @@ static int upload_f32(float *out, const float *input, size_t bytes) {
     return !bytes || cudaMemcpyAsync(out, input, bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess;
 }
 
-int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
-                             int rows, int in, int out) {
+static int linear_f32(float *y, const float *x, const void *weights, const float *scales,
+                      int rows, int in, int out) {
     // Keep latency-sensitive and low-arithmetic-intensity projections on CPU.
     if (!projection_eligible(rows, in, out) || !iris_cuda_offload_available()) return 0;
     size_t count = (size_t)in * out;
@@ -228,9 +242,10 @@ int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
     size_t y_bytes = (size_t)rows * out * sizeof(float);
     if (x_bytes > workspace_limit || y_bytes > workspace_limit) return 0;
     size_t w_bytes = count * sizeof(float);
-    size_t packed_bytes = capped_staging_bytes(count * sizeof(uint16_t));
+    size_t packed_bytes = capped_staging_bytes(count * (scales ? sizeof(int8_t) : sizeof(uint16_t)));
+    size_t scale_bytes = scales ? out * sizeof(float) : 0;
     size_t bytes = align_bytes(x_bytes) + align_bytes(y_bytes) +
-                   align_bytes(w_bytes) + packed_bytes;
+                   align_bytes(w_bytes) + align_bytes(scale_bytes) + packed_bytes;
     if (bytes > workspace_limit) return 0;
 
     if (prepare(bytes, packed_bytes)) {
@@ -238,9 +253,11 @@ int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
         float *dx = (float *)base;
         float *dy = (float *)(base + align_bytes(x_bytes));
         float *dw = (float *)((char *)dy + align_bytes(y_bytes));
-        uint16_t *packed = (uint16_t *)((char *)dw + align_bytes(w_bytes));
+        float *ds = (float *)((char *)dw + align_bytes(w_bytes));
+        void *packed = (char *)ds + align_bytes(scale_bytes);
         if (upload_f32(dx, x, x_bytes) &&
-            upload_weights(dw, packed, weights, count, packed_bytes) &&
+            upload_f32(ds, scales, scale_bytes) &&
+            upload_weights(dw, packed, weights, count, packed_bytes, scales ? ds : nullptr, in) &&
             project_f32(dy, dx, dw, rows, in, out) &&
             cudaMemcpyAsync(y, dy, y_bytes, cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
             cudaStreamSynchronize(stream) == cudaSuccess) {
@@ -256,6 +273,16 @@ int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
         fputs("CUDA offload: GPU projection failed, using OpenBLAS for this operation\n", stderr);
     }
     return 0;
+}
+
+int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
+                             int rows, int in, int out) {
+    return linear_f32(y, x, weights, nullptr, rows, in, out);
+}
+
+int iris_cuda_offload_linear_int8_weights(float *y, const float *x, const int8_t *weights,
+                                          const float *scales, int rows, int in, int out) {
+    return linear_f32(y, x, weights, scales, rows, in, out);
 }
 
 static const int attention_head_dim = 128;

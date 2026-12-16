@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -83,7 +84,7 @@ def pack_weights(source, output, config):
                     count -= len(chunk)
 
 
-def pack_encoder(source, destination):
+def pack_encoder(source, destination, int8=False):
     if destination.exists():
         raise FileExistsError(f"Output already exists: {destination}")
     config = json.loads((source / "config.json").read_text(encoding="utf-8"))
@@ -98,7 +99,16 @@ def pack_encoder(source, destination):
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         directory = Path(temp) / "text_encoder"
         directory.mkdir()
-        pack_weights(source, directory / "model.safetensors", config)
+        output = directory / "model.safetensors"
+        if int8:
+            quantizer = Path(__file__).resolve().with_name("iris-quantize")
+            if not quantizer.is_file():
+                raise FileNotFoundError("Run 'make iris-quantize' before packing with --int8")
+            original = Path(temp) / "encoder-bf16.safetensors"
+            pack_weights(source, original, config)
+            subprocess.run([quantizer, "--qwen3", output, original], check=True)
+        else:
+            pack_weights(source, output, config)
         (directory / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         if (source / "generation_config.json").is_file():
             shutil.copyfile(source / "generation_config.json", directory / "generation_config.json")
@@ -107,10 +117,11 @@ def pack_encoder(source, destination):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--int8", action="store_true", help="Quantize the token table and projections")
     parser.add_argument("source", type=Path, help="Original BF16 text_encoder directory")
     parser.add_argument("destination", type=Path, help="New FLUX.2 text_encoder directory")
     args = parser.parse_args()
     try:
-        pack_encoder(args.source, args.destination)
-    except (OSError, KeyError, ValueError, TypeError) as error:
+        pack_encoder(args.source, args.destination, args.int8)
+    except (OSError, KeyError, ValueError, TypeError, subprocess.CalledProcessError) as error:
         parser.error(str(error))

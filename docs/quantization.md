@@ -5,6 +5,7 @@ This document covers weight quantization experiments on the MX330 laptop for FLU
 - [INT8 single-block projections](#int8-single-block-projections)
 - [INT8 double-block MLP projections (`--double-mlp`)](#int8-double-block-mlp-projections)
 - [Compact INT8 checkpoint](#compact-int8-checkpoint)
+- [INT8 Qwen3 weights and activation precision](encoder-and-vae.md#int8-qwen3-weights)
 - [Four-step FLUX.2 GGUF comparison (`stable-diffusion.cpp`)](#four-step-flux2-gguf-comparison)
 - [Fixed-precision VRAM controls (residency vs. lower-bit weights)](#fixed-precision-vram-controls)
 - [Full-size 4-bit MLP projection microbenchmark](#full-size-4-bit-mlp-projection-microbenchmark)
@@ -77,6 +78,8 @@ when loaded through the eager-loading entry point as well.
 The complete compact model directory is 11.81 GiB with the original
 Qwen3 encoder and VAE, or 10.12 GiB with the
 [packed 27-layer encoder](encoder-and-vae.md#mapped-token-lookup-and-packed-flux2-encoder).
+Quantizing the [Qwen3 weights](encoder-and-vae.md#int8-qwen3-weights) brings
+the complete model to 7.22 GiB.
 The following comparisons used the original encoder. The compact model reproduced the expanded
 sidecar's 512×512 four-step bookshop PNG and 256×256 two-reference edit PNG
 byte for byte. CUDA ran 280 INT8 projections and four resident single-block

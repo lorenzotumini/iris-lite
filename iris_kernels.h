@@ -25,9 +25,9 @@ static inline float fast_expf(float x) {
     float r = x - n * 0.6931471805599453f;
     float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f +
               r * (0.04166667f + r * 0.00833333f))));
-    union { float f; int32_t i; } v;
+    union { float f; uint32_t i; } v;
     v.f = p;
-    v.i += (int32_t)n << 23;
+    v.i += (uint32_t)(int32_t)n << 23;
     return v.f;
 }
 
@@ -82,6 +82,11 @@ void iris_linear_nobias(float *y, const float *x, const float *W,
  */
 void iris_linear_nobias_bf16(float *y, const float *x, const uint16_t *W_bf16,
                              int seq_len, int in_dim, int out_dim);
+
+/* CPU fallback. The caller provides IRIS_INT8_TILE_ROWS * in_dim floats. */
+enum { IRIS_INT8_TILE_ROWS = 256 };
+void iris_linear_int8_cpu(float *out, const float *x, const int8_t *packed,
+                          const float *scales, int seq, int in_dim, int out_dim, float *tile);
 
 /* ========================================================================
  * GPU Batch Operations

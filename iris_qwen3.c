@@ -55,30 +55,22 @@
  * Data Structures
  * ======================================================================== */
 
+/* One owned FP32 matrix or mapped BF16/INT8 weights. */
 typedef struct {
-    float *q_proj_weight;     /* [num_heads * head_dim, hidden] = [4096, 2560] */
-    float *k_proj_weight;     /* [num_kv_heads * head_dim, hidden] = [1024, 2560] */
-    float *v_proj_weight;     /* [num_kv_heads * head_dim, hidden] = [1024, 2560] */
-    float *o_proj_weight;     /* [hidden, num_heads * head_dim] = [2560, 4096] */
-    float *q_norm_weight;     /* [head_dim] = [128] */
-    float *k_norm_weight;     /* [head_dim] = [128] */
-    /* BF16 weight pointers (for GPU path) */
-    uint16_t *q_proj_weight_bf16;
-    uint16_t *k_proj_weight_bf16;
-    uint16_t *v_proj_weight_bf16;
-    uint16_t *o_proj_weight_bf16;
-    uint16_t *q_norm_weight_bf16;  /* [head_dim] = [128] */
-    uint16_t *k_norm_weight_bf16;  /* [head_dim] = [128] */
+    float *f32;
+    uint16_t *bf16;
+    const int8_t *int8;
+    const float *scales;
+} qwen3_projection_t;
+
+typedef struct {
+    qwen3_projection_t q_proj, k_proj, v_proj, o_proj;
+    float *q_norm_weight, *k_norm_weight;
+    uint16_t *q_norm_weight_bf16, *k_norm_weight_bf16;
 } qwen3_attention_t;
 
 typedef struct {
-    float *gate_proj_weight;  /* [intermediate, hidden] = [9728, 2560] */
-    float *up_proj_weight;    /* [intermediate, hidden] = [9728, 2560] */
-    float *down_proj_weight;  /* [hidden, intermediate] = [2560, 9728] */
-    /* BF16 weight pointers (for GPU path) */
-    uint16_t *gate_proj_weight_bf16;
-    uint16_t *up_proj_weight_bf16;
-    uint16_t *down_proj_weight_bf16;
+    qwen3_projection_t gate_proj, up_proj, down_proj;
 } qwen3_mlp_t;
 
 typedef struct {
@@ -108,6 +100,8 @@ struct qwen3_model {
     const unsigned char *embed_tokens; /* mapped rows or an owned eager FP32 table */
     size_t embed_stride;
     safetensor_dtype_t embed_dtype;
+    const float *embed_scales;  /* per-token scales for compact INT8 */
+    float *int8_scratch;        /* one CPU projection tile */
 
     /* Transformer layers */
     qwen3_layer_t *layers;    /* [num_layers] */
@@ -154,8 +148,7 @@ struct qwen3_model {
 };
 
 /* Forward declarations for mmap streaming mode */
-static int load_layer_weights(qwen3_layer_t *layer, safetensors_file_t **files,
-                              int num_files, const char *prefix, int layer_idx, int map_bf16);
+static int load_layer_weights(qwen3_model_t *model, int layer_idx, int map_bf16);
 #ifdef USE_METAL
 static int load_layer_weights_small_f32(qwen3_layer_t *layer, safetensors_file_t **files,
                                         int num_files, const char *prefix, int layer_idx);
@@ -209,10 +202,21 @@ static void qwen3_linear(float *y, const float *x, const float *W,
 #endif
 }
 
-static void qwen3_project(float *y, const float *x, const float *weight,
-                           const uint16_t *bf16, int rows, int in, int out) {
-    if (bf16) iris_linear_nobias_bf16(y, x, bf16, rows, in, out);
-    else qwen3_linear(y, x, weight, rows, in, out);
+static void qwen3_project(qwen3_model_t *model, float *y, const float *x,
+                           const qwen3_projection_t *weight, int rows, int in, int out) {
+    if (weight->int8) {
+#ifdef USE_CUDA_OFFLOAD
+        /* Row-wise activation quantization loses Qwen3 outliers. */
+        if (iris_cuda_offload_linear_int8_weights(y, x, weight->int8, weight->scales,
+                                                  rows, in, out)) return;
+#endif
+        iris_linear_int8_cpu(y, x, weight->int8, weight->scales, rows, in, out,
+                             model->int8_scratch);
+    } else if (weight->bf16) {
+        iris_linear_nobias_bf16(y, x, weight->bf16, rows, in, out);
+    } else {
+        qwen3_linear(y, x, weight->f32, rows, in, out);
+    }
 }
 
 
@@ -402,12 +406,12 @@ static void qwen3_attention_forward(qwen3_model_t *model, qwen3_layer_t *layer,
 #endif
 
     /* Q, K, V projections */
-    qwen3_project(model->q_buf, model->norm_buf, layer->attn.q_proj_weight,
-                  layer->attn.q_proj_weight_bf16, seq_len, hidden, q_dim);
-    qwen3_project(model->k_buf, model->norm_buf, layer->attn.k_proj_weight,
-                  layer->attn.k_proj_weight_bf16, key_len, hidden, kv_dim);
-    qwen3_project(model->v_buf, model->norm_buf, layer->attn.v_proj_weight,
-                  layer->attn.v_proj_weight_bf16, key_len, hidden, kv_dim);
+    qwen3_project(model, model->q_buf, model->norm_buf, &layer->attn.q_proj,
+                  seq_len, hidden, q_dim);
+    qwen3_project(model, model->k_buf, model->norm_buf, &layer->attn.k_proj,
+                  key_len, hidden, kv_dim);
+    qwen3_project(model, model->v_buf, model->norm_buf, &layer->attn.v_proj,
+                  key_len, hidden, kv_dim);
 
     /* Q/K RMS normalization (per-head) */
     qwen3_head_rms_norm(model->q_buf, model->q_buf, layer->attn.q_norm_weight,
@@ -519,8 +523,8 @@ static void qwen3_attention_forward(qwen3_model_t *model, qwen3_layer_t *layer,
 output_proj:
 #endif
     /* Output projection */
-    qwen3_project(model->hidden_state, model->attn_out, layer->attn.o_proj_weight,
-                  layer->attn.o_proj_weight_bf16, seq_len, q_dim, hidden);
+    qwen3_project(model, model->hidden_state, model->attn_out, &layer->attn.o_proj,
+                  seq_len, q_dim, hidden);
 }
 
 /* ========================================================================
@@ -535,17 +539,17 @@ static void qwen3_mlp_forward(qwen3_model_t *model, qwen3_layer_t *layer, int se
     int intermediate = model->intermediate_size;
 
     /* Gate and Up projections */
-    qwen3_project(model->mlp_gate, model->norm_buf, layer->mlp.gate_proj_weight,
-                  layer->mlp.gate_proj_weight_bf16, seq_len, hidden, intermediate);
-    qwen3_project(model->mlp_up, model->norm_buf, layer->mlp.up_proj_weight,
-                  layer->mlp.up_proj_weight_bf16, seq_len, hidden, intermediate);
+    qwen3_project(model, model->mlp_gate, model->norm_buf, &layer->mlp.gate_proj,
+                  seq_len, hidden, intermediate);
+    qwen3_project(model, model->mlp_up, model->norm_buf, &layer->mlp.up_proj,
+                  seq_len, hidden, intermediate);
 
     /* SwiGLU: silu(gate) * up - fused for better performance */
     iris_silu_mul(model->mlp_gate, model->mlp_up, seq_len * intermediate);
 
     /* Down projection */
-    qwen3_project(model->mlp_out, model->mlp_gate, layer->mlp.down_proj_weight,
-                  layer->mlp.down_proj_weight_bf16, seq_len, intermediate, hidden);
+    qwen3_project(model, model->mlp_out, model->mlp_gate, &layer->mlp.down_proj,
+                  seq_len, intermediate, hidden);
 }
 
 /* ========================================================================
@@ -650,9 +654,9 @@ static void qwen3_mlp_forward_bf16(qwen3_model_t *model, qwen3_layer_t *layer, i
     }
 
     /* Gate and Up projections on GPU */
-    iris_gpu_tensor_t gate = iris_gpu_linear_bf16_native(x, layer->mlp.gate_proj_weight_bf16,
+    iris_gpu_tensor_t gate = iris_gpu_linear_bf16_native(x, layer->mlp.gate_proj.bf16,
                                                           seq_len, hidden, intermediate);
-    iris_gpu_tensor_t up = iris_gpu_linear_bf16_native(x, layer->mlp.up_proj_weight_bf16,
+    iris_gpu_tensor_t up = iris_gpu_linear_bf16_native(x, layer->mlp.up_proj.bf16,
                                                         seq_len, hidden, intermediate);
     iris_gpu_tensor_free(x);
 
@@ -668,7 +672,7 @@ static void qwen3_mlp_forward_bf16(qwen3_model_t *model, qwen3_layer_t *layer, i
     iris_gpu_tensor_free(up);
 
     /* Down projection on GPU */
-    iris_gpu_tensor_t out = iris_gpu_linear_bf16_native(gate, layer->mlp.down_proj_weight_bf16,
+    iris_gpu_tensor_t out = iris_gpu_linear_bf16_native(gate, layer->mlp.down_proj.bf16,
                                                          seq_len, intermediate, hidden);
     iris_gpu_tensor_free(gate);
 
@@ -701,11 +705,11 @@ static void qwen3_attention_forward_bf16(qwen3_model_t *model, qwen3_layer_t *la
     }
 
     /* Q, K, V projections on GPU */
-    iris_gpu_tensor_t q = iris_gpu_linear_bf16_native(x, layer->attn.q_proj_weight_bf16,
+    iris_gpu_tensor_t q = iris_gpu_linear_bf16_native(x, layer->attn.q_proj.bf16,
                                                        seq_len, hidden, q_dim);
-    iris_gpu_tensor_t k = iris_gpu_linear_bf16_native(x, layer->attn.k_proj_weight_bf16,
+    iris_gpu_tensor_t k = iris_gpu_linear_bf16_native(x, layer->attn.k_proj.bf16,
                                                        seq_len, hidden, kv_dim);
-    iris_gpu_tensor_t v = iris_gpu_linear_bf16_native(x, layer->attn.v_proj_weight_bf16,
+    iris_gpu_tensor_t v = iris_gpu_linear_bf16_native(x, layer->attn.v_proj.bf16,
                                                        seq_len, hidden, kv_dim);
     iris_gpu_tensor_free(x);
 
@@ -747,7 +751,7 @@ static void qwen3_attention_forward_bf16(qwen3_model_t *model, qwen3_layer_t *la
                     iris_gpu_tensor_free(v);
 
                     /* Output projection on GPU - input already bf16 */
-                    iris_gpu_tensor_t out = iris_gpu_linear_bf16_native(attn_out, layer->attn.o_proj_weight_bf16,
+                    iris_gpu_tensor_t out = iris_gpu_linear_bf16_native(attn_out, layer->attn.o_proj.bf16,
                                                                          seq_len, q_dim, hidden);
                     iris_gpu_tensor_free(attn_out);
 
@@ -804,17 +808,17 @@ static void qwen3_attention_forward_bf16(qwen3_model_t *model, qwen3_layer_t *la
     /* Output projection on GPU */
     iris_gpu_tensor_t attn = f32_to_bf16_tensor(model->attn_out, seq_len * q_dim);
     if (!attn) {
-        qwen3_linear(model->hidden_state, model->attn_out, layer->attn.o_proj_weight,
+        qwen3_linear(model->hidden_state, model->attn_out, layer->attn.o_proj.f32,
                      seq_len, q_dim, hidden);
         return;
     }
 
-    iris_gpu_tensor_t out = iris_gpu_linear_bf16_native(attn, layer->attn.o_proj_weight_bf16,
+    iris_gpu_tensor_t out = iris_gpu_linear_bf16_native(attn, layer->attn.o_proj.bf16,
                                                          seq_len, q_dim, hidden);
     iris_gpu_tensor_free(attn);
 
     if (!out) {
-        qwen3_linear(model->hidden_state, model->attn_out, layer->attn.o_proj_weight,
+        qwen3_linear(model->hidden_state, model->attn_out, layer->attn.o_proj.f32,
                      seq_len, q_dim, hidden);
         return;
     }
@@ -829,7 +833,7 @@ static void qwen3_layer_forward_bf16(qwen3_model_t *model, qwen3_layer_t *layer,
     int hidden = model->hidden_size;
 
     /* Check if we have bf16 weights */
-    if (!layer->attn.q_proj_weight_bf16 || !layer->mlp.gate_proj_weight_bf16) {
+    if (!layer->attn.q_proj.bf16 || !layer->mlp.gate_proj.bf16) {
         qwen3_layer_forward(model, layer, seq_len, attention_mask);
         return;
     }
@@ -889,11 +893,11 @@ static iris_gpu_tensor_t qwen3_attention_gpu(qwen3_model_t *model,
     float scale = 1.0f / sqrtf((float)head_dim);
 
     /* Q, K, V projections (bf16 → bf16) */
-    iris_gpu_tensor_t q = iris_gpu_linear_bf16_native(norm_out, layer->attn.q_proj_weight_bf16,
+    iris_gpu_tensor_t q = iris_gpu_linear_bf16_native(norm_out, layer->attn.q_proj.bf16,
                                                        seq_len, hidden, q_dim);
-    iris_gpu_tensor_t k = iris_gpu_linear_bf16_native(norm_out, layer->attn.k_proj_weight_bf16,
+    iris_gpu_tensor_t k = iris_gpu_linear_bf16_native(norm_out, layer->attn.k_proj.bf16,
                                                        seq_len, hidden, kv_dim);
-    iris_gpu_tensor_t v = iris_gpu_linear_bf16_native(norm_out, layer->attn.v_proj_weight_bf16,
+    iris_gpu_tensor_t v = iris_gpu_linear_bf16_native(norm_out, layer->attn.v_proj.bf16,
                                                        seq_len, hidden, kv_dim);
     if (!q || !k || !v) goto fail_qkv;
 
@@ -930,7 +934,7 @@ static iris_gpu_tensor_t qwen3_attention_gpu(qwen3_model_t *model,
     iris_gpu_tensor_free(v);
 
     /* O projection */
-    iris_gpu_tensor_t out = iris_gpu_linear_bf16_native(attn_out, layer->attn.o_proj_weight_bf16,
+    iris_gpu_tensor_t out = iris_gpu_linear_bf16_native(attn_out, layer->attn.o_proj.bf16,
                                                          seq_len, q_dim, hidden);
     iris_gpu_tensor_free(attn_out);
     return out;
@@ -950,9 +954,9 @@ static iris_gpu_tensor_t qwen3_mlp_gpu(qwen3_model_t *model, qwen3_layer_t *laye
     int hidden = model->hidden_size;
     int intermediate = model->intermediate_size;
 
-    iris_gpu_tensor_t gate = iris_gpu_linear_bf16_native(norm_out, layer->mlp.gate_proj_weight_bf16,
+    iris_gpu_tensor_t gate = iris_gpu_linear_bf16_native(norm_out, layer->mlp.gate_proj.bf16,
                                                           seq_len, hidden, intermediate);
-    iris_gpu_tensor_t up = iris_gpu_linear_bf16_native(norm_out, layer->mlp.up_proj_weight_bf16,
+    iris_gpu_tensor_t up = iris_gpu_linear_bf16_native(norm_out, layer->mlp.up_proj.bf16,
                                                         seq_len, hidden, intermediate);
     if (!gate || !up) {
         if (gate) iris_gpu_tensor_free(gate);
@@ -963,7 +967,7 @@ static iris_gpu_tensor_t qwen3_mlp_gpu(qwen3_model_t *model, qwen3_layer_t *laye
     iris_gpu_silu_mul_bf16(gate, up, seq_len * intermediate);
     iris_gpu_tensor_free(up);
 
-    iris_gpu_tensor_t out = iris_gpu_linear_bf16_native(gate, layer->mlp.down_proj_weight_bf16,
+    iris_gpu_tensor_t out = iris_gpu_linear_bf16_native(gate, layer->mlp.down_proj.bf16,
                                                          seq_len, intermediate, hidden);
     iris_gpu_tensor_free(gate);
     return out;
@@ -1018,7 +1022,7 @@ static int qwen3_forward_gpu(qwen3_model_t *model, int seq_len, const int *atten
             load_layer_weights_bf16(layer, model->sf_files, model->num_sf_files, model->prefix, layer_idx);
         }
 
-        if (!layer->attn.q_proj_weight_bf16 || !layer->mlp.gate_proj_weight_bf16) {
+        if (!layer->attn.q_proj.bf16 || !layer->mlp.gate_proj.bf16) {
             ok = 0; break;
         }
 
@@ -1144,8 +1148,14 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
         int token_id = input_ids[s];
         if (token_id >= 0 && token_id < model->vocab_size) {
             const void *row = model->embed_tokens + token_id * model->embed_stride;
-            if (safetensors_copy_f32(model->hidden_state + s * hidden, row,
-                                     model->embed_dtype, hidden) != 0) return NULL;
+            float *dst = model->hidden_state + s * hidden;
+            if (model->embed_scales) {
+                const int8_t *values = row;
+                float scale = model->embed_scales[token_id];
+                for (int j = 0; j < hidden; j++) dst[j] = values[j] * scale;
+            } else if (safetensors_copy_f32(dst, row, model->embed_dtype, hidden) != 0) {
+                return NULL;
+            }
         } else {
             /* Unknown token - use zeros */
             memset(model->hidden_state + s * hidden, 0, hidden * sizeof(float));
@@ -1155,7 +1165,7 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
     /* Run through transformer layers */
 #ifdef QWEN3_DEV
     /* CUDA / ROCm: whole forward pass on the GPU, weights from the mmap */
-    if (iris_dev_available() && model->use_mmap &&
+    if (iris_dev_available() && model->use_mmap && !model->int8_scratch &&
         qwen3_forward_dev(model, seq_len, attention_mask, out_layers, num_out))
         goto concatenate;
 #endif
@@ -1175,14 +1185,14 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
     }
 #endif
 
+    int load_on_demand = model->use_mmap && !model->int8_scratch;
     int map_bf16 = 0;
 #ifdef USE_CUDA_OFFLOAD
-    map_bf16 = model->use_mmap && iris_cuda_offload_available();
+    map_bf16 = load_on_demand && iris_cuda_offload_available();
 #endif
 
     for (int layer_idx = 0; layer_idx <= last_layer; layer_idx++) {
-        /* In mmap mode, load layer weights on-demand */
-        if (model->use_mmap) {
+        if (load_on_demand) {
 #ifdef USE_METAL
             if (model->use_bf16) {
                 /* Load only small f32 weights (layer norms) + bf16 projection weights */
@@ -1197,7 +1207,7 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
             } else
 #endif
             {
-                if (load_layer_weights(&model->layers[layer_idx], model->sf_files, model->num_sf_files, model->prefix, layer_idx, map_bf16) != 0) {
+                if (load_layer_weights(model, layer_idx, map_bf16) != 0) {
                     free_layer_weights(&model->layers[layer_idx]);
                     fprintf(stderr, "Failed to load layer %d weights\n", layer_idx);
                     return NULL;
@@ -1214,8 +1224,7 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
             qwen3_layer_forward(model, &model->layers[layer_idx], seq_len, attention_mask);
         }
 
-        /* In mmap mode, free layer weights after use */
-        if (model->use_mmap) {
+        if (load_on_demand) {
             free_layer_weights(&model->layers[layer_idx]);
         }
 
@@ -1312,23 +1321,34 @@ static int load_layer_weights_small_f32(qwen3_layer_t *layer, safetensors_file_t
 }
 #endif
 
-static int load_projection(safetensors_file_t **files, int num_files, const char *name,
-                            int map_bf16, float **f32, uint16_t **bf16) {
+static int load_projection(qwen3_model_t *model, const char *name, int map_bf16,
+                           qwen3_projection_t *weight, int in, int out) {
+    if (model->int8_scratch) {
+        if (safetensors_read_int8(model->sf_files[0], name, in, out,
+                                  &weight->int8, &weight->scales)) return 1;
+        fprintf(stderr, "Invalid Qwen3 INT8 projection or scales: %s\n", name);
+        return 0;
+    }
 #ifdef USE_CUDA_OFFLOAD
     if (map_bf16) {
-        *bf16 = load_tensor_bf16(files, num_files, name);
-        if (*bf16) return 1;
+        weight->bf16 = load_tensor_bf16(model->sf_files, model->num_sf_files, name);
+        if (weight->bf16) return 1;
     }
 #else
     (void)map_bf16;
-    (void)bf16;
 #endif
-    *f32 = load_tensor(files, num_files, name);
-    return *f32 != NULL;
+    weight->f32 = load_tensor(model->sf_files, model->num_sf_files, name);
+    return weight->f32 != NULL;
 }
 
-static int load_layer_weights(qwen3_layer_t *layer, safetensors_file_t **files,
-                              int num_files, const char *prefix, int layer_idx, int map_bf16) {
+static int load_layer_weights(qwen3_model_t *model, int layer_idx, int map_bf16) {
+    qwen3_layer_t *layer = &model->layers[layer_idx];
+    safetensors_file_t **files = model->sf_files;
+    int num_files = model->num_sf_files;
+    const char *prefix = model->prefix;
+    int hidden = model->hidden_size, intermediate = model->intermediate_size;
+    int q_dim = model->num_heads * model->head_dim;
+    int kv_dim = model->num_kv_heads * model->head_dim;
     char name[256];
 
     /* Input layernorm */
@@ -1341,20 +1361,16 @@ static int load_layer_weights(qwen3_layer_t *layer, safetensors_file_t **files,
 
     /* Attention weights */
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.q_proj.weight", prefix, layer_idx);
-    if (!load_projection(files, num_files, name, map_bf16, &layer->attn.q_proj_weight,
-                         &layer->attn.q_proj_weight_bf16)) return -1;
+    if (!load_projection(model, name, map_bf16, &layer->attn.q_proj, hidden, q_dim)) return -1;
 
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.k_proj.weight", prefix, layer_idx);
-    if (!load_projection(files, num_files, name, map_bf16, &layer->attn.k_proj_weight,
-                         &layer->attn.k_proj_weight_bf16)) return -1;
+    if (!load_projection(model, name, map_bf16, &layer->attn.k_proj, hidden, kv_dim)) return -1;
 
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.v_proj.weight", prefix, layer_idx);
-    if (!load_projection(files, num_files, name, map_bf16, &layer->attn.v_proj_weight,
-                         &layer->attn.v_proj_weight_bf16)) return -1;
+    if (!load_projection(model, name, map_bf16, &layer->attn.v_proj, hidden, kv_dim)) return -1;
 
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.o_proj.weight", prefix, layer_idx);
-    if (!load_projection(files, num_files, name, map_bf16, &layer->attn.o_proj_weight,
-                         &layer->attn.o_proj_weight_bf16)) return -1;
+    if (!load_projection(model, name, map_bf16, &layer->attn.o_proj, q_dim, hidden)) return -1;
 
     /* Q/K norm */
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.q_norm.weight", prefix, layer_idx);
@@ -1365,16 +1381,13 @@ static int load_layer_weights(qwen3_layer_t *layer, safetensors_file_t **files,
 
     /* MLP weights */
     snprintf(name, sizeof(name), "%slayers.%d.mlp.gate_proj.weight", prefix, layer_idx);
-    if (!load_projection(files, num_files, name, map_bf16, &layer->mlp.gate_proj_weight,
-                         &layer->mlp.gate_proj_weight_bf16)) return -1;
+    if (!load_projection(model, name, map_bf16, &layer->mlp.gate_proj, hidden, intermediate)) return -1;
 
     snprintf(name, sizeof(name), "%slayers.%d.mlp.up_proj.weight", prefix, layer_idx);
-    if (!load_projection(files, num_files, name, map_bf16, &layer->mlp.up_proj_weight,
-                         &layer->mlp.up_proj_weight_bf16)) return -1;
+    if (!load_projection(model, name, map_bf16, &layer->mlp.up_proj, hidden, intermediate)) return -1;
 
     snprintf(name, sizeof(name), "%slayers.%d.mlp.down_proj.weight", prefix, layer_idx);
-    if (!load_projection(files, num_files, name, map_bf16, &layer->mlp.down_proj_weight,
-                         &layer->mlp.down_proj_weight_bf16)) return -1;
+    if (!load_projection(model, name, map_bf16, &layer->mlp.down_proj, intermediate, hidden)) return -1;
 
     return layer->input_layernorm_weight && layer->post_attention_layernorm_weight &&
            layer->attn.q_norm_weight && layer->attn.k_norm_weight ? 0 : -1;
@@ -1390,16 +1403,16 @@ static int load_layer_weights_bf16(qwen3_layer_t *layer, safetensors_file_t **fi
 
     /* Attention weights */
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.q_proj.weight", prefix, layer_idx);
-    layer->attn.q_proj_weight_bf16 = load_tensor_bf16(files, num_files, name);
+    layer->attn.q_proj.bf16 = load_tensor_bf16(files, num_files, name);
 
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.k_proj.weight", prefix, layer_idx);
-    layer->attn.k_proj_weight_bf16 = load_tensor_bf16(files, num_files, name);
+    layer->attn.k_proj.bf16 = load_tensor_bf16(files, num_files, name);
 
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.v_proj.weight", prefix, layer_idx);
-    layer->attn.v_proj_weight_bf16 = load_tensor_bf16(files, num_files, name);
+    layer->attn.v_proj.bf16 = load_tensor_bf16(files, num_files, name);
 
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.o_proj.weight", prefix, layer_idx);
-    layer->attn.o_proj_weight_bf16 = load_tensor_bf16(files, num_files, name);
+    layer->attn.o_proj.bf16 = load_tensor_bf16(files, num_files, name);
 
     /* Q/K norm weights (small but needed for GPU path) */
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.q_norm.weight", prefix, layer_idx);
@@ -1410,19 +1423,19 @@ static int load_layer_weights_bf16(qwen3_layer_t *layer, safetensors_file_t **fi
 
     /* MLP weights */
     snprintf(name, sizeof(name), "%slayers.%d.mlp.gate_proj.weight", prefix, layer_idx);
-    layer->mlp.gate_proj_weight_bf16 = load_tensor_bf16(files, num_files, name);
+    layer->mlp.gate_proj.bf16 = load_tensor_bf16(files, num_files, name);
 
     snprintf(name, sizeof(name), "%slayers.%d.mlp.up_proj.weight", prefix, layer_idx);
-    layer->mlp.up_proj_weight_bf16 = load_tensor_bf16(files, num_files, name);
+    layer->mlp.up_proj.bf16 = load_tensor_bf16(files, num_files, name);
 
     snprintf(name, sizeof(name), "%slayers.%d.mlp.down_proj.weight", prefix, layer_idx);
-    layer->mlp.down_proj_weight_bf16 = load_tensor_bf16(files, num_files, name);
+    layer->mlp.down_proj.bf16 = load_tensor_bf16(files, num_files, name);
 
     /* Check if all large weights loaded as bf16 */
-    return (layer->attn.q_proj_weight_bf16 && layer->attn.k_proj_weight_bf16 &&
-            layer->attn.v_proj_weight_bf16 && layer->attn.o_proj_weight_bf16 &&
-            layer->mlp.gate_proj_weight_bf16 && layer->mlp.up_proj_weight_bf16 &&
-            layer->mlp.down_proj_weight_bf16);
+    return (layer->attn.q_proj.bf16 && layer->attn.k_proj.bf16 &&
+            layer->attn.v_proj.bf16 && layer->attn.o_proj.bf16 &&
+            layer->mlp.gate_proj.bf16 && layer->mlp.up_proj.bf16 &&
+            layer->mlp.down_proj.bf16);
 }
 #endif
 
@@ -1430,15 +1443,15 @@ static int load_layer_weights_bf16(qwen3_layer_t *layer, safetensors_file_t **fi
 static void free_layer_weights(qwen3_layer_t *layer) {
     free(layer->input_layernorm_weight);
     free(layer->post_attention_layernorm_weight);
-    free(layer->attn.q_proj_weight);
-    free(layer->attn.k_proj_weight);
-    free(layer->attn.v_proj_weight);
-    free(layer->attn.o_proj_weight);
+    free(layer->attn.q_proj.f32);
+    free(layer->attn.k_proj.f32);
+    free(layer->attn.v_proj.f32);
+    free(layer->attn.o_proj.f32);
     free(layer->attn.q_norm_weight);
     free(layer->attn.k_norm_weight);
-    free(layer->mlp.gate_proj_weight);
-    free(layer->mlp.up_proj_weight);
-    free(layer->mlp.down_proj_weight);
+    free(layer->mlp.gate_proj.f32);
+    free(layer->mlp.up_proj.f32);
+    free(layer->mlp.down_proj.f32);
     /* Note: bf16 pointers are direct to mmap region, don't free them */
     memset(layer, 0, sizeof(*layer));
 }
@@ -1868,6 +1881,14 @@ static int qwen3_load_globals(qwen3_model_t *model,
     for (int i = 0; i < num_files; i++) {
         const safetensor_t *t = safetensors_find(files[i], name);
         if (!t) continue;
+        if (model->int8_scratch) {
+            const int8_t *table;
+            if (!safetensors_read_int8(files[i], name, model->hidden_size, model->vocab_size,
+                                       &table, &model->embed_scales)) return -1;
+            model->embed_tokens = (const unsigned char *)table;
+            model->embed_stride = model->hidden_size;
+            break;
+        }
         if (t->ndim != 2 || t->shape[0] < model->vocab_size ||
             t->shape[1] != model->hidden_size ||
             (t->dtype != DTYPE_F32 && t->dtype != DTYPE_F16 && t->dtype != DTYPE_BF16))
@@ -1924,142 +1945,88 @@ static void qwen3_alloc_work_buffers(qwen3_model_t *model) {
     model->rope_sin = malloc(seq_len * half_dim * sizeof(float));
 }
 
-/* Eager-mode model loading: reads all weights into RAM upfront. Parses
- * config.json for architecture parameters (hidden size, head counts, etc.),
- * loads all layer weights from safetensors shards, and precomputes RoPE
- * frequency tables. Uses ~16GB RAM for 4B model. Prefer mmap mode for
- * lower memory usage unless weights need repeated random access. */
-qwen3_model_t *qwen3_model_load(const char *model_dir) {
+/* Compact INT8 matrices borrow their storage from the checkpoint even when
+ * the caller requested eager loading. Only the CPU fallback needs a tile. */
+static qwen3_model_t *qwen3_load(const char *model_dir, int use_mmap) {
     qwen3_model_t *model = calloc(1, sizeof(qwen3_model_t));
     if (!model) return NULL;
-
-    /* Parse config, fall back to defaults */
-    if (parse_qwen3_config(model_dir, model) != 0) {
-        qwen3_set_defaults(model);
-    }
-
+    if (parse_qwen3_config(model_dir, model) != 0) qwen3_set_defaults(model);
     model->layers = calloc(model->num_layers, sizeof(qwen3_layer_t));
-    if (!model->layers) {
-        free(model);
-        return NULL;
-    }
+    if (!model->layers) goto error;
 
-    /* Open safetensors shards dynamically */
-    safetensors_file_t *files[QWEN3_MAX_SHARDS];
-    int num_files = open_safetensors_shards(model_dir, files, QWEN3_MAX_SHARDS);
-    if (num_files == 0) {
-        fprintf(stderr, "qwen3_model_load: failed to open safetensors files\n");
-        free(model->layers);
-        free(model);
-        return NULL;
-    }
-
-    qwen3_detect_variant(model, files, num_files);
-    if (qwen3_load_globals(model, files, num_files) != 0) {
-        fprintf(stderr, "qwen3_model_load: failed to load embeddings/final norm\n");
+    model->num_sf_files = open_safetensors_shards(model_dir, model->sf_files, QWEN3_MAX_SHARDS);
+    if (!model->num_sf_files) {
+        fprintf(stderr, "Qwen3: failed to open safetensors files\n");
         goto error;
     }
-
-    /* Load layer weights */
-    for (int i = 0; i < model->num_layers; i++) {
-        if (load_layer_weights(&model->layers[i], files, num_files, model->prefix, i, 0) != 0) {
-            fprintf(stderr, "qwen3_model_load: failed to load layer %d\n", i);
+    qwen3_detect_variant(model, model->sf_files, model->num_sf_files);
+    model->use_mmap = use_mmap;
+    if (safetensors_find(model->sf_files[0], IRIS_COMPACT_INT8_TENSOR)) {
+        if (model->num_sf_files != 1 || !safetensors_compact_int8_valid(model->sf_files[0])) {
+            fprintf(stderr, "Invalid compact INT8 encoder\n");
             goto error;
         }
+        size_t width = (size_t)model->num_heads * model->head_dim;
+        if (width < (size_t)model->hidden_size) width = model->hidden_size;
+        if (width < (size_t)model->intermediate_size) width = model->intermediate_size;
+        model->int8_scratch = malloc(width * IRIS_INT8_TILE_ROWS * sizeof(float));
+        if (!model->int8_scratch) goto error;
+        model->use_mmap = 1;
+        if (iris_verbose) fprintf(stderr, "Using compact INT8 Qwen3 encoder\n");
     }
-
-    for (int i = 0; i < num_files; i++) safetensors_close(files[i]);
-
-    /* Allocate working memory */
+#ifdef USE_METAL
+    model->use_bf16 = model->use_mmap && !model->int8_scratch &&
+                      iris_metal_available() && !getenv("IRIS_QWEN3_NO_BF16");
+    if (model->use_bf16 && iris_verbose)
+        fprintf(stderr, "Qwen3: bf16 GPU acceleration enabled\n");
+#endif
+    if (qwen3_load_globals(model, model->sf_files, model->num_sf_files) != 0) {
+        fprintf(stderr, "Qwen3: failed to load embeddings/final norm\n");
+        goto error;
+    }
+    if (!model->use_mmap || model->int8_scratch) {
+        /* Validate every packed matrix and scale before the first forward. */
+        for (int i = 0; i < model->num_layers; i++) {
+            if (load_layer_weights(model, i, 0) != 0) {
+                fprintf(stderr, "Qwen3: failed to load layer %d\n", i);
+                goto error;
+            }
+        }
+        if (!model->use_mmap) {
+            for (int i = 0; i < model->num_sf_files; i++) safetensors_close(model->sf_files[i]);
+            model->num_sf_files = 0;
+        }
+    } else if (iris_verbose) {
+        fprintf(stderr, "Mmap mode: layer weights will be loaded on-demand\n");
+    }
     qwen3_alloc_work_buffers(model);
-
     return model;
 
 error:
-    for (int i = 0; i < num_files; i++) safetensors_close(files[i]);
     qwen3_model_free(model);
     return NULL;
 }
 
-/* Memory-mapped loading keeps the shards open for token lookups and
- * on-demand layer reads, including direct BF16 uploads to the GPU. */
+qwen3_model_t *qwen3_model_load(const char *model_dir) {
+    return qwen3_load(model_dir, 0);
+}
+
 qwen3_model_t *qwen3_model_load_mmap(const char *model_dir) {
-    qwen3_model_t *model = calloc(1, sizeof(qwen3_model_t));
-    if (!model) return NULL;
-
-    model->use_mmap = 1;
-
-    /* Parse config, fall back to defaults */
-    if (parse_qwen3_config(model_dir, model) != 0) {
-        qwen3_set_defaults(model);
-    }
-
-#ifdef USE_METAL
-    /* Enable bf16 GPU acceleration when Metal is available.
-     * Set IRIS_QWEN3_NO_BF16=1 to disable for debugging. */
-    model->use_bf16 = (iris_metal_available() && !getenv("IRIS_QWEN3_NO_BF16")) ? 1 : 0;
-    if (model->use_bf16) {
-        if (iris_verbose)
-            fprintf(stderr, "Qwen3: bf16 GPU acceleration enabled\n");
-    }
-#endif
-    model->layers = calloc(model->num_layers, sizeof(qwen3_layer_t));
-    if (!model->layers) {
-        free(model);
-        return NULL;
-    }
-
-    /* Open safetensors shards dynamically and keep them open */
-    model->num_sf_files = open_safetensors_shards(model_dir, model->sf_files, QWEN3_MAX_SHARDS);
-    if (model->num_sf_files == 0) {
-        fprintf(stderr, "qwen3_model_load_mmap: failed to open safetensors files\n");
-        goto error;
-    }
-
-    /* Load only embeddings and final norm, layers are loaded on demand */
-    qwen3_detect_variant(model, model->sf_files, model->num_sf_files);
-    if (qwen3_load_globals(model, model->sf_files, model->num_sf_files) != 0) {
-        fprintf(stderr, "qwen3_model_load_mmap: failed to load embeddings/final norm\n");
-        goto error;
-    }
-
-    /* DON'T load layer weights - they'll be loaded on-demand in forward pass */
-    if (iris_verbose)
-        fprintf(stderr, "Mmap mode: layer weights will be loaded on-demand\n");
-
-    /* Allocate working memory */
-    qwen3_alloc_work_buffers(model);
-
-    return model;
-
-error:
-    qwen3_model_free(model);
-    return NULL;
+    return qwen3_load(model_dir, 1);
 }
 
 void qwen3_model_free(qwen3_model_t *model) {
     if (!model) return;
 
     if (!model->use_mmap) free((void *)model->embed_tokens);
+    free(model->int8_scratch);
     free(model->norm_weight);
     free(model->rope_cos);
     free(model->rope_sin);
 
     if (model->layers) {
-        for (int i = 0; i < model->num_layers; i++) {
-            qwen3_layer_t *layer = &model->layers[i];
-            free(layer->input_layernorm_weight);
-            free(layer->post_attention_layernorm_weight);
-            free(layer->attn.q_proj_weight);
-            free(layer->attn.k_proj_weight);
-            free(layer->attn.v_proj_weight);
-            free(layer->attn.o_proj_weight);
-            free(layer->attn.q_norm_weight);
-            free(layer->attn.k_norm_weight);
-            free(layer->mlp.gate_proj_weight);
-            free(layer->mlp.up_proj_weight);
-            free(layer->mlp.down_proj_weight);
-        }
+        for (int i = 0; i < model->num_layers; i++)
+            free_layer_weights(&model->layers[i]);
         free(model->layers);
     }
 

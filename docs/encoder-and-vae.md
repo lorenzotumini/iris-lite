@@ -4,6 +4,7 @@ This document covers the MX330 experiments outside the FLUX.2 transformer denois
 
 - [Qwen3 padding skip and exact embedding reuse](#qwen3-padding-skip-and-exact-embedding-reuse)
 - [Mapped token lookup and packed FLUX.2 encoder](#mapped-token-lookup-and-packed-flux2-encoder)
+- [INT8 Qwen3 weights](#int8-qwen3-weights)
 - [Qwen3 projection profile (MLP chaining dropped)](#qwen3-projection-profile-mlp-chaining-dropped)
 - [Tiled FP32 VAE decode](#tiled-fp32-vae-decode)
 - [Chained FP32 VAE residual blocks (Dropped)](#chained-fp32-vae-residual-blocks-dropped)
@@ -81,6 +82,82 @@ paired encoder runs above for the lookup comparison.
 
 Local model, scripts, exported embeddings, and logs are in
 `~/iris-lite-laptop/flux2-qwen-lossless.KMG0Fp`.
+
+---
+
+## INT8 Qwen3 weights
+
+`pack_flux2_encoder.py --int8` passes the validated 27-layer BF16 encoder
+to `iris-quantize --qwen3`. Each token embedding and each row of the 189
+attention and MLP matrices uses symmetric signed INT8 with one FP32 scale.
+The 109 normalization tensors retain their original BF16 data. Packing
+took 48.28 s and peaked at 5.80 GiB process RSS on the laptop.
+
+| Disk footprint (Klein 4B) | Packed BF16 encoder | INT8 encoder |
+|---|---:|---:|
+| Encoder directory | 5.80 GiB | 2.90 GiB |
+| Complete model with compact INT8 transformer | 10.12 GiB | 7.22 GiB |
+
+### Activation precision
+
+The initial GPU trial reused the denoiser's row-wise activation
+quantization and INT32 accumulation. With the bookshop prompt, the norm
+of the first token at the first extraction layer fell from 16,814 to
+8,604. This token dominates the full tensor norm. To also measure changes
+elsewhere, we computed cosine similarity separately for each of the 512
+positions and three 2,560-element layer outputs and averaged those scores.
+
+| Bookshop encoder, compared with BF16 weights | Relative L2 error | Mean cosine |
+|---|---:|---:|
+| INT8 weights and row-quantized activations | 48.95% | 0.8537 |
+| INT8 weights and FP32 activations | 2.28% | 0.9878 |
+
+The hybrid CUDA encoder therefore streams INT8 weights and scales, expands
+them on the GPU and uses FP32 GEMMs. Each prompt ran 135 CUDA projections,
+with the 54 shorter key/value projections on CPU. CPU fallback shares the
+transformer's 256-row dequantization code with a 9.5 MiB tile for Qwen3.
+The CPU and hybrid INT8 bookshop embeddings differed by 0.00033% relative
+L2. Dedicated device and Metal BF16 projection paths use CPU projection
+fallback for compact Qwen3. Native device and Metal builds received syntax
+checks only.
+
+### Prompt encoding on the MX330
+
+Paired fresh processes after warmup, four OpenBLAS threads, CUDA 12.4
+and the same compact INT8 transformer. Each command exported the FP32
+embeddings with `--save-embeddings`. The table uses the encoder forward
+times. The violin maker pair ran INT8 first and the other two ran BF16
+first. Errors use the matching BF16 prompt as reference.
+
+| Prompt | BF16 | INT8 | Relative L2 error | Mean cosine |
+|---|---:|---:|---:|---:|
+| Bookshop sign | 12.5 s | 8.7 s | 2.28% | 0.9878 |
+| Violin maker | 13.9 s | 12.2 s | 2.49% | 0.9859 |
+| Still life | 11.8 s | 8.3 s | 2.00% | 0.9896 |
+
+Peak process RSS during prompt encoding fell from **5.76 to 3.21 GiB**,
+and sampled peak VRAM from 199 to 191 MiB. The mean forward time fell from
+12.73 to 9.73 s. Windows CPU samples ranged from 20% to 100% across these
+pairs, median GPU clocks were 1,708–1,721 MHz and WSL recorded no swap I/O.
+The three pairs give an initial speed estimate. Cached prompt embeddings
+skip this stage.
+
+All three `make test` cases passed with the compact INT8 encoder and
+transformer. Mean absolute differences from the repository references
+were 7.11/255 for the 64×64 cat, 6.66/255 for the 512×512 apple and
+11.61/255 for the 256×256 reference edit. The suite peaked at **7.72 GiB**
+process RSS. The earlier BF16 encoder suite reached 7.62 GiB under
+different paging conditions. The large encoder savings therefore apply
+to the prompt phase, and full generation still needs separate work.
+
+On a small fixture, the generic and OpenBLAS paths matched an independently
+dequantized FP32 encoder within 1e-5, including a partial final tile,
+repeated prompts and both loader entry points. The sanitizer check exposed
+a signed shift of negative exponents in `fast_expf`. The function now uses
+unsigned exponent arithmetic.
+
+The model, measurements, exported embeddings, and tests are in
+`~/iris-lite-laptop/flux2-qwen-int8.nUrpc0`.
 
 ---
 

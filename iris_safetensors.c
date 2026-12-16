@@ -325,6 +325,30 @@ const void *safetensors_data(const safetensors_file_t *sf, const safetensor_t *t
     return (const char *)sf->data + offset;
 }
 
+int safetensors_compact_int8_valid(const safetensors_file_t *sf) {
+    const safetensor_t *marker = safetensors_find(sf, IRIS_COMPACT_INT8_TENSOR);
+    return marker && marker->dtype == DTYPE_I8 && marker->ndim == 1 &&
+           marker->shape[0] == 1 && marker->data_size == 1 &&
+           *(const int8_t *)safetensors_data(sf, marker) == 1;
+}
+
+int safetensors_read_int8(const safetensors_file_t *weights, const char *name,
+                          int in_dim, int weight_rows,
+                          const int8_t **packed, const float **scales) {
+    if (!weights) return 0;
+    const safetensor_t *q = safetensors_find(weights, name);
+    if (!q || q->dtype != DTYPE_I8 || q->ndim != 2 || q->shape[0] != weight_rows ||
+        q->shape[1] != in_dim || q->data_size != (size_t)in_dim * weight_rows) return 0;
+    char scale_name[sizeof(q->name) + sizeof(".scale")];
+    snprintf(scale_name, sizeof(scale_name), "%s.scale", name);
+    const safetensor_t *s = safetensors_find(weights, scale_name);
+    if (!s || s->dtype != DTYPE_F32 || s->ndim != 1 || s->shape[0] != weight_rows ||
+        s->data_size != (size_t)weight_rows * sizeof(float)) return 0;
+    *packed = safetensors_data(weights, q);
+    *scales = safetensors_data(weights, s);
+    return (uintptr_t)*scales % _Alignof(float) == 0;
+}
+
 int64_t safetensor_numel(const safetensor_t *t) {
     int64_t n = 1;
     for (int i = 0; i < t->ndim; i++) {

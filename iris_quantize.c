@@ -1,4 +1,4 @@
-/* Write an INT8 sidecar or compact checkpoint for FLUX.2 projections. */
+/* Write INT8 weights for the FLUX.2 transformer or its packed Qwen3 encoder. */
 #include "iris_safetensors.h"
 #include <limits.h>
 #include <math.h>
@@ -141,12 +141,15 @@ static int write_weights(FILE *out, safetensors_file_t **files, int file_count,
 
 int main(int argc, char **argv) {
     const char *command = argv[0];
-    int compact = argc > 1 && strcmp(argv[1], "--compact") == 0;
-    int double_mlp = compact || (argc > 1 && strcmp(argv[1], "--double-mlp") == 0);
-    if (double_mlp) { argv++; argc--; }
-    if (argc < 3) {
-        fprintf(stderr, "Usage: %s [--double-mlp | --compact] OUTPUT.safetensors TRANSFORMER.safetensors [MORE_SHARDS...]\n",
-                command);
+    int qwen3 = argc > 1 && strcmp(argv[1], "--qwen3") == 0;
+    int transformer = argc > 1 && strcmp(argv[1], "--compact") == 0;
+    int compact = qwen3 || transformer;
+    int double_mlp = transformer || (argc > 1 && strcmp(argv[1], "--double-mlp") == 0);
+    if (qwen3 || double_mlp) { argv++; argc--; }
+    if (argc < 3 || (qwen3 && argc != 3)) {
+        fprintf(stderr, "Usage: %s [--double-mlp | --compact] OUTPUT.safetensors TRANSFORMER.safetensors [MORE_SHARDS...]\n"
+                        "       %s --qwen3 OUTPUT.safetensors PACKED_ENCODER.safetensors\n",
+                command, command);
         return 2;
     }
     if (access(argv[1], F_OK) == 0) {
@@ -163,6 +166,11 @@ int main(int argc, char **argv) {
     for (int i = 0; ok && i < file_count; i++) {
         files[i] = safetensors_open(argv[i + 2]);
         if (!files[i]) { ok = 0; break; }
+        if (qwen3 && !safetensors_find(files[i], "model.embed_tokens.weight")) {
+            fprintf(stderr, "Expected a packed Qwen3 encoder\n");
+            ok = 0;
+            break;
+        }
         for (int j = 0; j < files[i]->num_tensors; j++) {
             const safetensor_t *t = &files[i]->tensors[j];
             if (compact) {
@@ -180,7 +188,10 @@ int main(int argc, char **argv) {
                     break;
                 }
             }
-            if (!selected_projection(t->name, double_mlp)) {
+            /* The packed encoder contains only the token table, projection
+             * matrices and one-dimensional normalization weights. */
+            int quantize = qwen3 ? t->ndim == 2 : selected_projection(t->name, double_mlp);
+            if (!quantize) {
                 if (compact) {
                     if (!storage_dtype(t->dtype) || original_count == SAFETENSORS_MAX_TENSORS) {
                         fprintf(stderr, "Unsupported tensor in compact checkpoint: %s\n", t->name);

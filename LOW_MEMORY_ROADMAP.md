@@ -46,6 +46,7 @@ allow them.
 | **Double-block attention projections (Q/K/V/out)** | BF16→FP32 | BF16→FP32 | Not yet | Yes | Yes | Remaining transformer quant target · [Roadmap](#hybrid-cuda-and-cpu-experiments) |
 | **Qwen3 encoder — padding skip** | Default | Default | Same encoder | Yes | Yes | Saved 2.0–2.8 s · [Encoder](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
 | **Qwen3 token lookup** | Mapped rows | Mapped rows | Same encoder | Yes | Yes | Default in mmap mode on original and packed encoders. [Memory measurements](docs/encoder-and-vae.md#mapped-token-lookup-and-packed-flux2-encoder) |
+| **Qwen3 INT8 weights** | Optional | Optional | Independent | Yes | Yes | `pack_flux2_encoder.py --int8` quantizes the token table and 189 projections. Hybrid CUDA uses FP32 activations and GEMMs. [Encoder measurements](docs/encoder-and-vae.md#int8-qwen3-weights) |
 | **CLI exact embeddings (`-e`)** | Supported | Supported | Used in scratch | Yes | — | Saved about 14 s in the apple run · [Encoder](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
 | **VAE decoder — tiled 3×3 GPU convolutions** | Default | Default (FP32) | Same decoder | Yes | Yes | `IRIS_CUDA_VAE=0` disables · [VAE](docs/encoder-and-vae.md#tiled-fp32-vae-decode) |
 
@@ -65,7 +66,10 @@ Chaining single blocks removes **2.67 GiB** of host–device activation transfer
 The [packed FLUX.2 encoder](docs/encoder-and-vae.md#mapped-token-lookup-and-packed-flux2-encoder)
 brings the standalone INT8 model to 10.12 GiB. Reading only the requested
 embedding rows lowered peak process RSS during prompt encoding from 7.93
-to 5.79 GiB on the original shards. The full-run figures above predate this change.
+to 5.79 GiB on the original shards. [INT8 Qwen3](docs/encoder-and-vae.md#int8-qwen3-weights)
+brings the complete model to 7.22 GiB and encoder peak RSS to about
+3.21 GiB. The three image tests still peaked at 7.72 GiB process RSS.
+Profile memory during denoising and decode before estimating minimum system RAM.
 
 ## FLUX.2 Klein 4B model releases
 
@@ -79,8 +83,9 @@ sidecar workflow when the replacements are ready.
 | Iris Lite Quality | 6–6.5 GiB | Try Q5_K or Q6_K for gate/up weights, INT8 for attention and output projections inside the blocks, and BF16 for modulation, final image projection and VAE. |
 | Iris Lite Small | 4.5–5 GiB | Try Q4_K across more MLPs and restore precision in sensitive layers. Evaluate on low-RAM laptops and for two- and three-step previews. |
 
-These are size targets. Start with Qwen3 INT8, then test double-block
-attention projections independently. Collect activation statistics for
+These are size targets. Use the packed INT8 encoder with FP32 activations
+as a candidate for both models. Next, test double-block attention
+projections independently. Collect activation statistics for
 representative prompts and reference edits across all four steps. Use
 held-out examples to select precision per projection and compare image
 quality, prompt adherence, speed and memory against the baseline.

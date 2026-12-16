@@ -291,6 +291,29 @@ void iris_linear_nobias(float *y, const float *x, const float *W,
     iris_linear(y, x, W, NULL, seq_len, in_dim, out_dim);
 }
 
+void iris_linear_int8_cpu(float *out, const float *x, const int8_t *packed,
+                          const float *scales, int seq, int in_dim, int out_dim, float *tile) {
+    /* Expand only an output tile into the reusable workspace. */
+    for (int first = 0; first < out_dim; first += IRIS_INT8_TILE_ROWS) {
+        int rows = out_dim - first;
+        if (rows > IRIS_INT8_TILE_ROWS) rows = IRIS_INT8_TILE_ROWS;
+        for (int row = 0; row < rows; row++) {
+            const int8_t *q = packed + (size_t)(first + row) * in_dim;
+            float scale = scales[first + row];
+            float *w = tile + (size_t)row * in_dim;
+            for (int col = 0; col < in_dim; col++) w[col] = q[col] * scale;
+        }
+#ifdef USE_BLAS
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, seq, rows, in_dim,
+                    1.0f, x, in_dim, tile, in_dim, 0.0f, out + first, out_dim);
+#else
+        for (int s = 0; s < seq; s++)
+            iris_linear_nobias(out + (size_t)s * out_dim + first,
+                               x + (size_t)s * in_dim, tile, 1, in_dim, rows);
+#endif
+    }
+}
+
 void iris_linear_nobias_bf16(float *y, const float *x, const uint16_t *W_bf16,
                              int seq_len, int in_dim, int out_dim) {
     /* y[seq, out] = x[seq, in] @ W[out, in]^T */
