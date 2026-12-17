@@ -5,6 +5,7 @@ This document covers the MX330 experiments outside the FLUX.2 transformer denois
 - [Qwen3 padding skip and exact embedding reuse](#qwen3-padding-skip-and-exact-embedding-reuse)
 - [Mapped token lookup and packed FLUX.2 encoder](#mapped-token-lookup-and-packed-flux2-encoder)
 - [INT8 Qwen3 weights](#int8-qwen3-weights)
+- [Q6_K gate and up weights in Qwen3](#q6_k-gate-and-up-weights-in-qwen3)
 - [Qwen3 projection profile (MLP chaining dropped)](#qwen3-projection-profile-mlp-chaining-dropped)
 - [Tiled FP32 VAE decode](#tiled-fp32-vae-decode)
 - [Chained FP32 VAE residual blocks (Dropped)](#chained-fp32-vae-residual-blocks-dropped)
@@ -158,6 +159,59 @@ unsigned exponent arithmetic.
 
 The model, measurements, exported embeddings, and tests are in
 `~/iris-lite-laptop/flux2-qwen-int8.nUrpc0`.
+
+---
+
+## Q6_K gate and up weights in Qwen3
+
+The alternative Quality experiment on `ba31259` kept the 27-layer
+INT8 encoder and replaced the 54 gate and up matrices with Q6_K.
+Each matrix is 9,728 × 2,560. The packer started from the BF16 encoder
+and used the mean squared input per channel across 512 positions of the
+bookshop prompt as ggml importance weights. The violin maker and still
+life were held out. The 54 packed matrices total 1,103,155,200 bytes,
+saving **232.45 MiB** including the displaced INT8 scales.
+
+The FP32 path expands the Q6_K blocks on the GPU and retains the existing
+SGEMMs. A full unpacked gate matrix matched the ggml CPU reference byte
+for byte. The other encoder projections and the token table retained
+their INT8 weights. The baseline reproduced the archived FP32 embeddings.
+
+### Embedding comparison
+
+Each column compares against the corresponding BF16 embedding. Relative
+L2 uses the whole tensor. Cosine is averaged over 512 positions and
+three extracted layers.
+
+| Prompt | INT8 L2 | Q6_K FP32 L2 | Q6_K direct L2 | INT8 cosine | Q6_K FP32 cosine | Q6_K direct cosine |
+|---|---:|---:|---:|---:|---:|---:|
+| Bookshop | 2.28% | 2.61% | 2.76% | 0.9878 | 0.9846 | 0.9824 |
+| Violin maker | 2.49% | 2.99% | 3.59% | 0.9859 | 0.9803 | 0.9763 |
+| Still life | 2.00% | 2.31% | 2.62% | 0.9896 | 0.9858 | 0.9830 |
+
+The direct kernel uses ggml Q6_K multiplication with temporary Q8_1
+activations for gate and up only. All other encoder projections retain
+FP32 math. This limited use of quantized activations produced much
+smaller deviations than the earlier full-encoder row-wise INT8 trial.
+All three direct runs still diverged more from BF16 than the FP32 path.
+
+### Encoder speed and memory
+
+| Held-out prompt | INT8 forward | Q6_K FP32 forward | Q6_K direct forward |
+|---|---:|---:|---:|
+| Violin maker | 10.2 s | 8.1 s | 7.4 s |
+| Still life | 8.6 s | 8.4 s | 7.5 s |
+
+These are single observations per cell with four OpenBLAS threads.
+No WSL swap activity was recorded for these encoder-only runs.
+Summed CUDA event times for the 54 gate/up calls, including transfers,
+were 5.34 / 3.34 / 2.11 s on the violin maker and 3.45 / 3.23 / 2.10 s
+on the still life. The high INT8 violin time did not repeat in the
+full generation. Direct multiplication saved about 1.2 s on these calls
+versus the FP32 Q6_K path. Encoding peak RSS was 3.21 GiB for INT8 and
+about 2.99 GiB for both Q6_K paths. Sampled VRAM peaked at 191 MiB.
+
+See the [combined image and wall-time comparison](quantization.md#fused-int8-single-blocks-with-q5_k-double-blocks-and-q6_k-qwen3).
 
 ---
 

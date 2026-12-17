@@ -8,6 +8,7 @@ This document covers weight quantization experiments on the MX330 laptop for FLU
 - [INT8 double-block attention weights](#int8-double-block-attention-weights)
 - [Calibrated Q5_K and Q6_K MLP weights](#calibrated-q5_k-and-q6_k-mlp-weights)
 - [Shared CUDA workspace for mixed MLP projections](#shared-cuda-workspace-for-mixed-mlp-projections)
+- [Fused INT8 single blocks with Q5_K double blocks and Q6_K Qwen3](#fused-int8-single-blocks-with-q5_k-double-blocks-and-q6_k-qwen3)
 - [INT8 Qwen3 weights and activation precision](encoder-and-vae.md#int8-qwen3-weights)
 - [Four-step FLUX.2 GGUF comparison (`stable-diffusion.cpp`)](#four-step-flux2-gguf-comparison)
 - [Fixed-precision VRAM controls (residency vs. lower-bit weights)](#fixed-precision-vram-controls)
@@ -338,6 +339,93 @@ double-block result supports testing Q5_K there independently. No
 production kernel or model format change was made. Source probes,
 build scripts, images and timing logs are in
 `~/iris-lite-laptop/flux2-mlp-shared.RORNOt`.
+
+---
+
+## Fused INT8 single blocks with Q5_K double blocks and Q6_K Qwen3
+
+The alternative recipe preserves the entire INT8 single-block input
+matrix. Only the ten image and text gate/up pairs in the double blocks
+use Q5_K. That saves **169.45 MiB** and puts the model at an estimated
+**6.70 GiB**. Using [Q6_K for Qwen3 gate/up](encoder-and-vae.md#q6_k-gate-and-up-weights-in-qwen3)
+saves another **232.45 MiB**, for **6.48 GiB** before metadata changes.
+These are payload estimates. The scratch build maps the new weights
+alongside the baseline checkpoint.
+
+### Isolating double-block Q5_K
+
+Two processes used the same saved INT8 bookshop embedding and stopped
+before decode. Both retained four GPU-resident single-block chains,
+80 transposed fused INT8 inputs, and 20 resident double blocks.
+
+| Double MLP inputs | Denoise | Gate/up CUDA events | Peak RSS | Sampled peak VRAM |
+|---|---:|---:|---:|---:|
+| INT8 | 31.39 s | 2.92 s | 5.49 GiB | 439 MiB |
+| Q5_K | 31.37 s | 2.87 s | 5.35 GiB | 439 MiB |
+
+Median GPU clock was 1708 MHz in both runs. The 0.02 s difference is
+within run variation. Final latent relative L2 difference was 19.97%.
+This measures divergence over four steps and does not score image quality.
+
+### Full generation checks
+
+Fresh processes ran FLUX.2 Klein 4B on the MX330 with four OpenBLAS
+threads, 512×512 and four denoising steps. Wall time includes model
+loading, fresh prompt encoding, denoising, VAE decode and PNG export.
+
+| Prompt and recipe, in run order | Encode | Denoise | Decode | Wall | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Violin maker 914, Q5_K + Q6_K FP32 | 8.0 s | 28.26 s | 14.2 s | 56.90 s | 7.99 GiB |
+| Violin maker 914, INT8 | 11.9 s | 31.45 s | 11.2 s | 60.79 s | 7.37 GiB |
+| Bookshop 56, INT8 | 9.1 s | 31.37 s | 12.0 s | 55.54 s | 7.37 GiB |
+| Bookshop 56, Q5_K + Q6_K FP32 | 10.8 s | 28.17 s | 13.9 s | 58.71 s | 7.74 GiB |
+| Violin maker 914, Q5_K only | 11.5 s | 31.49 s | 11.3 s | 56.71 s | 6.85 GiB |
+| Violin maker 914, Q5_K + Q6_K direct | 13.8 s | 31.70 s | 11.6 s | 61.73 s | 8.24 GiB |
+| Violin maker 914, Q6_K FP32 only | 11.0 s | 31.79 s | 13.8 s | 60.37 s | 8.40 GiB |
+
+Q6_K FP32 expands the packed encoder matrices for FP32 computation.
+The direct variant uses Q8_1 activations for those projections. All
+seven runs peaked at **599 MiB sampled VRAM**. The prototype kept the
+additional 1.03 GiB Q6_K mapping open after encoding. The encoder alone
+used less RAM, but the complete prototype had higher peak RSS with
+Q6_K.
+
+The first two pairs averaged **57.81 s** with the combined FP32 recipe
+and **58.17 s** with INT8. The faster recipe changed with the prompt.
+WSL memory and GPU samples show recurring gaps of about three seconds
+every 35 seconds. The gaps fell inside denoising on both INT8 runs
+and outside denoising on both combined runs. The phase differences
+therefore need caution. These are unadjusted times. Across the four
+runs, median GPU clocks were 1695–1708 MHz, peak temperature was 73 °C,
+Windows CPU samples reached 87% and WSL swap activity was light.
+There is no clear wall-time win or guarantee of sub-minute generation.
+
+The combined FP32 recipe kept the OPEN sign legible. Mean absolute RGB
+differences from INT8 were 10.18/255 for the bookshop and 23.08/255
+for the portrait. The instrument changed substantially. The baseline
+showed a continuous neck and fingerboard while the combined FP32
+version showed a detached scroll. The Q5_K-only portrait obscured
+the neck, the Q6_K-only image showed a second narrow shaft, and the
+direct variant gave a more coherent instrument. A single seed is
+insufficient to rank these recipes for quality.
+
+### Releasing the Q6_K mapping
+
+A follow-up scratch build unmapped the Q6_K file after the final
+encoder upload. The bookshop PNG matched the earlier combined FP32
+run byte for byte. Peak RSS was **7.21 GiB** versus 7.74 GiB with
+the mapping retained and 7.37 GiB for INT8. Sampled VRAM stayed at
+599 MiB. This check took 68.35 s wall time (14.1 s encoding, 35.83 s
+denoising, 12.8 s decoding). GPU sampling continued after the Windows
+and WSL memory monitors stopped. The trace showed no three-second
+sampling gaps in this run. One unpaired observation cannot establish
+the timing impact of releasing the mapping.
+
+Keep the INT8 baseline available. Check complex shapes and prompt
+adherence on held-out examples before choosing a default. The local
+scratch build, weights, images and logs are in
+`~/iris-lite-laptop/flux2-quality-alt.m6Uxdk`. The shipped engine and
+packer are unchanged.
 
 ---
 

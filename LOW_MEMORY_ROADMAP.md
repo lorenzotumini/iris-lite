@@ -83,18 +83,22 @@ sidecar workflow when the replacements are ready.
 
 | Planned model | Target download | Starting recipe |
 |---|---:|---|
-| Iris Lite Quality | 6–6.5 GiB | Keep fused INT8 single-block inputs on the MX330. Test Q5_K for double-block gate/up and Q6_K for Qwen3 gate/up. Estimated 6.48 GiB before metadata. |
+| Iris Lite Quality | Flexible | Keep fused INT8 single blocks. Compare the 6.87 GiB INT8 baseline, 6.70 GiB Q5_K double-block candidate and [6.48 GiB mixed candidate](docs/quantization.md#fused-int8-single-blocks-with-q5_k-double-blocks-and-q6_k-qwen3) on quality, peak RAM and fresh-prompt latency. |
 | Iris Lite Small | 4.5–5 GiB | Try Q4_K across more MLPs and restore precision in sensitive layers. Evaluate on low-RAM laptops and for two- and three-step previews. |
 
 The [first calibrated candidate](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights)
 reached an estimated 6.50 GiB. In the [shared-workspace benchmark](docs/quantization.md#shared-cuda-workspace-for-mixed-mlp-projections),
 splitting the fused INT8 single-block input cost about 3.85 s in projection
 time over four steps. Double-block gate/up timing was nearly unchanged.
-Next, test those double blocks separately (169 MiB potential savings)
-and calibrate the packed encoder's 27 gate/up pairs (232 MiB potential
-savings at Q6_K). Check embedding drift and encoding time with FP32
-activations before testing images. Revisit dynamic INT8 attention
-projections for Small if quality holds up in image tests.
+With fused INT8 single blocks restored, the 6.48 GiB candidate and
+INT8 averaged about 58 s on two fresh prompts each. Consistent
+sub-minute four-step generation at 512×512 is a useful benchmark.
+Treat 6–6.5 GiB as an initial estimate. The mixed prototype showed
+instrument geometry problems on one seed. Releasing the extra encoder
+mapping reduced peak RSS to 7.21 GiB in one check. Keep that change
+in future trials and check quality on held-out examples. Investigate
+recurring WSL timing gaps before attributing small speed differences
+to kernels. [Qwen3 precision and timing](docs/encoder-and-vae.md#q6_k-gate-and-up-weights-in-qwen3)
 
 ## Topic documentation index
 
