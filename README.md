@@ -310,7 +310,7 @@ The hybrid build keeps activations on the GPU across consecutive single blocks b
 The compact INT8 checkpoint stores quantized projections and their scales
 alongside the remaining BF16 weights in the transformer Safetensors file.
 It loads through the usual `iris -d` command with the memory-mapped
-transformer loader. The hybrid CUDA build uses the same INT8 projections
+transformer loader. The `--compact` recipe covers the same 60 projections
 as the expanded sidecar. CPU fallback expands one output tile at a time
 for FP32 matrix multiplication.
 
@@ -354,6 +354,24 @@ GPU and computes the projections in FP32. CPU fallback expands 256 output
 rows at a time. Compact weights stay mapped even with `--no-mmap`.
 Quantization can change the image. Regenerate saved prompt embeddings when
 switching encoder precision. [Encoder measurements](docs/encoder-and-vae.md#int8-qwen3-weights)
+
+#### Optional INT8 double-block attention weights
+
+For a **6.87 GiB** Klein 4B model, use the INT8 encoder above and replace
+the transformer packing command with this one. Start from the original
+BF16 transformer in a fresh destination directory.
+
+```bash
+./iris-quantize --compact-attention "$model/transformer/diffusion_pytorch_model.safetensors" \
+  "$source_model"/transformer/diffusion_pytorch_model*.safetensors
+```
+
+This packs another 40 matrices across the image and text streams. Iris
+Lite detects their precision at load time. Hybrid CUDA expands these
+weights on the GPU and uses FP32 activations and matrix multiplication.
+The [attention measurements](docs/quantization.md#int8-double-block-attention-weights)
+cover the size reduction and changes in output. Peak RAM depends on
+image dimensions, workspace size and how many mapped pages stay resident.
 
 #### Experimental INT8 sidecars
 

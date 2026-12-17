@@ -151,6 +151,9 @@ static inline void gated_add(float *out, const float *gate, const float *proj,
 
 /* Double-stream block (MM-DiT style) */
 typedef struct {
+    /* Borrowed from the compact checkpoint for its entire lifetime. */
+    iris_int8_attention_t img_int8, txt_int8;
+
     /* Image stream - separate Q, K, V weights (f32 and bf16) */
     float *img_q_weight;            /* [hidden, hidden] (f32) */
     float *img_k_weight;            /* [hidden, hidden] (f32) */
@@ -529,6 +532,33 @@ static uint16_t *mmap_get_bf16(safetensors_file_t **files, int num_files, const 
     return NULL;
 }
 
+/* A compact checkpoint may keep attention in the source precision.
+ * Cache the INT8 views once, alongside the block's on-demand weights. */
+static int map_attention_int8(iris_int8_matrix_t *matrix, const safetensors_file_t *file,
+                              const char *name, int hidden) {
+    const safetensor_t *t = safetensors_find(file, name);
+    if (!t || t->ndim != 2 || t->shape[0] != hidden || t->shape[1] != hidden) return 0;
+    if (t->dtype == DTYPE_I8)
+        return safetensors_read_int8(file, name, hidden, hidden, &matrix->weights, &matrix->scales);
+    if (t->dtype != DTYPE_F32 && t->dtype != DTYPE_BF16 && t->dtype != DTYPE_F16) return 0;
+    return t->data_size == (size_t)hidden * hidden * (t->dtype == DTYPE_F32 ? 4 : 2);
+}
+
+static const char *const attention_names[2][4] = {
+    {"to_q", "to_k", "to_v", "to_out.0"},
+    {"add_q_proj", "add_k_proj", "add_v_proj", "to_add_out"}
+};
+
+static void load_attention_weight(float **f32, uint16_t **bf16, const iris_int8_matrix_t *packed,
+                                  safetensors_file_t **files, int num_files, int use_bf16,
+                                  int block, const char *projection) {
+    if (packed->weights) return;
+    char name[256];
+    snprintf(name, sizeof(name), "transformer_blocks.%d.attn.%s.weight", block, projection);
+    if (use_bf16) *bf16 = mmap_get_bf16(files, num_files, name);
+    if (!*bf16) *f32 = mmap_get_f32(files, num_files, name);
+}
+
 /* Load one double block's weights from safetensors files. In mmap mode,
  * returns direct pointers into the memory-mapped file (zero-copy). For the
  * bf16 GPU path, also returns direct bf16 pointers from the safetensors data.
@@ -543,20 +573,14 @@ static int load_double_block_weights(double_block_t *b, safetensors_file_t **fil
     snprintf(name, sizeof(name), "transformer_blocks.%d.attn.norm_k.weight", idx);
     b->img_norm_k_weight = mmap_get_f32(files, num_files, name);
 
-    /* Image Q, K, V projections - skip f32 if bf16 available */
-    snprintf(name, sizeof(name), "transformer_blocks.%d.attn.to_q.weight", idx);
-    if (use_bf16) b->img_q_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!b->img_q_weight_bf16) b->img_q_weight = mmap_get_f32(files, num_files, name);
-    snprintf(name, sizeof(name), "transformer_blocks.%d.attn.to_k.weight", idx);
-    if (use_bf16) b->img_k_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!b->img_k_weight_bf16) b->img_k_weight = mmap_get_f32(files, num_files, name);
-    snprintf(name, sizeof(name), "transformer_blocks.%d.attn.to_v.weight", idx);
-    if (use_bf16) b->img_v_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!b->img_v_weight_bf16) b->img_v_weight = mmap_get_f32(files, num_files, name);
-
-    snprintf(name, sizeof(name), "transformer_blocks.%d.attn.to_out.0.weight", idx);
-    if (use_bf16) b->img_proj_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!b->img_proj_weight_bf16) b->img_proj_weight = mmap_get_f32(files, num_files, name);
+    load_attention_weight(&b->img_q_weight, &b->img_q_weight_bf16, &b->img_int8.q,
+                          files, num_files, use_bf16, idx, attention_names[0][0]);
+    load_attention_weight(&b->img_k_weight, &b->img_k_weight_bf16, &b->img_int8.k,
+                          files, num_files, use_bf16, idx, attention_names[0][1]);
+    load_attention_weight(&b->img_v_weight, &b->img_v_weight_bf16, &b->img_int8.v,
+                          files, num_files, use_bf16, idx, attention_names[0][2]);
+    load_attention_weight(&b->img_proj_weight, &b->img_proj_weight_bf16, &b->img_int8.out,
+                          files, num_files, use_bf16, idx, attention_names[0][3]);
 
     if (!compact) {
         /* Image FFN - linear_in contains gate and up fused - skip f32 if bf16 available */
@@ -591,20 +615,14 @@ static int load_double_block_weights(double_block_t *b, safetensors_file_t **fil
     snprintf(name, sizeof(name), "transformer_blocks.%d.attn.norm_added_k.weight", idx);
     b->txt_norm_k_weight = mmap_get_f32(files, num_files, name);
 
-    /* Text Q, K, V projections - skip f32 if bf16 available */
-    snprintf(name, sizeof(name), "transformer_blocks.%d.attn.add_q_proj.weight", idx);
-    if (use_bf16) b->txt_q_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!b->txt_q_weight_bf16) b->txt_q_weight = mmap_get_f32(files, num_files, name);
-    snprintf(name, sizeof(name), "transformer_blocks.%d.attn.add_k_proj.weight", idx);
-    if (use_bf16) b->txt_k_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!b->txt_k_weight_bf16) b->txt_k_weight = mmap_get_f32(files, num_files, name);
-    snprintf(name, sizeof(name), "transformer_blocks.%d.attn.add_v_proj.weight", idx);
-    if (use_bf16) b->txt_v_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!b->txt_v_weight_bf16) b->txt_v_weight = mmap_get_f32(files, num_files, name);
-
-    snprintf(name, sizeof(name), "transformer_blocks.%d.attn.to_add_out.weight", idx);
-    if (use_bf16) b->txt_proj_weight_bf16 = mmap_get_bf16(files, num_files, name);
-    if (!b->txt_proj_weight_bf16) b->txt_proj_weight = mmap_get_f32(files, num_files, name);
+    load_attention_weight(&b->txt_q_weight, &b->txt_q_weight_bf16, &b->txt_int8.q,
+                          files, num_files, use_bf16, idx, attention_names[1][0]);
+    load_attention_weight(&b->txt_k_weight, &b->txt_k_weight_bf16, &b->txt_int8.k,
+                          files, num_files, use_bf16, idx, attention_names[1][1]);
+    load_attention_weight(&b->txt_v_weight, &b->txt_v_weight_bf16, &b->txt_int8.v,
+                          files, num_files, use_bf16, idx, attention_names[1][2]);
+    load_attention_weight(&b->txt_proj_weight, &b->txt_proj_weight_bf16, &b->txt_int8.out,
+                          files, num_files, use_bf16, idx, attention_names[1][3]);
 
     if (!compact) {
         /* Text FFN - skip f32 if bf16 available */
@@ -2185,13 +2203,15 @@ static int double_block_resident(float *img_hidden, float *txt_hidden,
         .state = img_hidden, .mod = img_mod, .cosine = img_cos, .sine = img_sin,
         .norm_q = block->img_norm_q_weight, .norm_k = block->img_norm_k_weight,
         .q = block->img_q_weight_bf16, .k = block->img_k_weight_bf16, .v = block->img_v_weight_bf16,
-        .attention_out = block->img_proj_weight_bf16, .rows = img_seq,
+        .attention_out = block->img_proj_weight_bf16, .attention_int8 = block->img_int8,
+        .rows = img_seq,
     };
     iris_cuda_double_stream_t text = {
         .state = txt_hidden, .mod = txt_mod, .cosine = txt_cos, .sine = txt_sin,
         .norm_q = block->txt_norm_q_weight, .norm_k = block->txt_norm_k_weight,
         .q = block->txt_q_weight_bf16, .k = block->txt_k_weight_bf16, .v = block->txt_v_weight_bf16,
-        .attention_out = block->txt_proj_weight_bf16, .rows = txt_seq,
+        .attention_out = block->txt_proj_weight_bf16, .attention_int8 = block->txt_int8,
+        .rows = txt_seq,
     };
     ptrdiff_t index = block - tf->double_blocks;
     int hidden = tf->hidden_size, mlp = tf->mlp_hidden;
@@ -2214,6 +2234,22 @@ static int double_block_resident(float *img_hidden, float *txt_hidden,
     return 1;
 }
 #endif
+
+static void double_attention_projection(float *out, const float *x, const float *f32,
+                                        const uint16_t *bf16, const iris_int8_matrix_t *packed,
+                                        int rows, iris_transformer_flux_t *tf) {
+    int hidden = tf->hidden_size;
+    if (!packed->weights) {
+        LINEAR_BF16_OR_F32(out, x, f32, bf16, rows, hidden, hidden);
+        return;
+    }
+#ifdef USE_CUDA_OFFLOAD
+    if (iris_cuda_offload_linear_int8_weights(out, x, packed->weights, packed->scales,
+                                              rows, hidden, hidden)) return;
+#endif
+    iris_linear_int8_cpu(out, x, packed->weights, packed->scales, rows, hidden, hidden,
+                         tf->compact_projection_scratch);
+}
 
 /* One MM-DiT (Multi-Modal DiT) double block. Processes image and text as
  * separate streams with their own Q/K/V projections, but performs joint
@@ -2281,12 +2317,12 @@ static void double_block_forward(float *img_hidden, float *txt_hidden,
     float *img_v = img_k + img_seq * hidden;
 
     iris_gpu_begin_batch();
-    LINEAR_BF16_OR_F32(img_q, img_norm, block->img_q_weight, block->img_q_weight_bf16,
-                       img_seq, hidden, hidden);
-    LINEAR_BF16_OR_F32(img_k, img_norm, block->img_k_weight, block->img_k_weight_bf16,
-                       img_seq, hidden, hidden);
-    LINEAR_BF16_OR_F32(img_v, img_norm, block->img_v_weight, block->img_v_weight_bf16,
-                       img_seq, hidden, hidden);
+    double_attention_projection(img_q, img_norm, block->img_q_weight, block->img_q_weight_bf16,
+                                &block->img_int8.q, img_seq, tf);
+    double_attention_projection(img_k, img_norm, block->img_k_weight, block->img_k_weight_bf16,
+                                &block->img_int8.k, img_seq, tf);
+    double_attention_projection(img_v, img_norm, block->img_v_weight, block->img_v_weight_bf16,
+                                &block->img_int8.v, img_seq, tf);
     iris_gpu_end_batch();
 
     /* Apply QK normalization (per-head RMSNorm) */
@@ -2319,12 +2355,12 @@ static void double_block_forward(float *img_hidden, float *txt_hidden,
     float *txt_v = txt_k + txt_seq * hidden;
 
     iris_gpu_begin_batch();
-    LINEAR_BF16_OR_F32(txt_q, txt_norm, block->txt_q_weight, block->txt_q_weight_bf16,
-                       txt_seq, hidden, hidden);
-    LINEAR_BF16_OR_F32(txt_k, txt_norm, block->txt_k_weight, block->txt_k_weight_bf16,
-                       txt_seq, hidden, hidden);
-    LINEAR_BF16_OR_F32(txt_v, txt_norm, block->txt_v_weight, block->txt_v_weight_bf16,
-                       txt_seq, hidden, hidden);
+    double_attention_projection(txt_q, txt_norm, block->txt_q_weight, block->txt_q_weight_bf16,
+                                &block->txt_int8.q, txt_seq, tf);
+    double_attention_projection(txt_k, txt_norm, block->txt_k_weight, block->txt_k_weight_bf16,
+                                &block->txt_int8.k, txt_seq, tf);
+    double_attention_projection(txt_v, txt_norm, block->txt_v_weight, block->txt_v_weight_bf16,
+                                &block->txt_int8.v, txt_seq, tf);
     iris_gpu_end_batch();
 
     /* Apply QK normalization */
@@ -2360,10 +2396,10 @@ static void double_block_forward(float *img_hidden, float *txt_hidden,
     float *txt_proj = img_proj + img_seq * hidden;
 
     iris_gpu_begin_batch();
-    LINEAR_BF16_OR_F32(img_proj, img_attn_out, block->img_proj_weight, block->img_proj_weight_bf16,
-                       img_seq, hidden, hidden);
-    LINEAR_BF16_OR_F32(txt_proj, txt_attn_out, block->txt_proj_weight, block->txt_proj_weight_bf16,
-                       txt_seq, hidden, hidden);
+    double_attention_projection(img_proj, img_attn_out, block->img_proj_weight, block->img_proj_weight_bf16,
+                                &block->img_int8.out, img_seq, tf);
+    double_attention_projection(txt_proj, txt_attn_out, block->txt_proj_weight, block->txt_proj_weight_bf16,
+                                &block->txt_int8.out, txt_seq, tf);
     iris_gpu_end_batch();
 
 #ifdef DEBUG_DOUBLE_BLOCK
@@ -5002,6 +5038,17 @@ static int init_compact_weights(iris_transformer_flux_t *tf) {
     const char *streams[] = {"ff", "ff_context"};
     for (int i = 0; i < tf->num_double_layers; i++) {
         for (int stream = 0; stream < 2; stream++) {
+            double_block_t *block = &tf->double_blocks[i];
+            iris_int8_attention_t *attn = stream ? &block->txt_int8 : &block->img_int8;
+            iris_int8_matrix_t *matrices[] = {&attn->q, &attn->k, &attn->v, &attn->out};
+            for (int j = 0; j < 4; j++) {
+                snprintf(name, sizeof(name), "transformer_blocks.%d.attn.%s.weight",
+                         i, attention_names[stream][j]);
+                if (!map_attention_int8(matrices[j], weights, name, h)) {
+                    fprintf(stderr, "Invalid compact attention projection or scales: %s\n", name);
+                    return 0;
+                }
+            }
             snprintf(name, sizeof(name), "transformer_blocks.%d.%s.linear_in.weight", i, streams[stream]);
             if (!validate_compact_projection(tf, name, h, 2 * mlp)) return 0;
             snprintf(name, sizeof(name), "transformer_blocks.%d.%s.linear_out.weight", i, streams[stream]);
@@ -5308,6 +5355,11 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char 
         free(tf);
         return NULL;
     }
+    tf->double_blocks = calloc(tf->num_double_layers, sizeof(double_block_t));
+    if (!tf->double_blocks && tf->num_double_layers) {
+        iris_transformer_free_flux(tf);
+        return NULL;
+    }
     tf->compact_weights = find_compact_weights(tf->sf_files, tf->num_sf_files);
     if (tf->compact_weights && !init_compact_weights(tf)) {
         iris_transformer_free_flux(tf);
@@ -5364,8 +5416,7 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char 
             "single_stream_modulation.linear.weight");
     }
 
-    /* Allocate empty block arrays - weights loaded on-demand */
-    tf->double_blocks = calloc(tf->num_double_layers, sizeof(double_block_t));
+    /* Single-block weights are loaded on demand. */
     tf->single_blocks = calloc(tf->num_single_layers, sizeof(single_block_t));
 
     /* Final layer - always load (small) */

@@ -38,12 +38,12 @@ allow them.
 | **Single blocks — fused INT8 SwiGLU epilogue** | N/A | Resident and separate CUDA projections | N/A | Yes | Yes | `IRIS_CUDA_SINGLE_BLOCK=0` selects CPU SwiGLU · [SwiGLU](docs/block-residency-and-chaining.md#chained-int8-single-block-swiglu) |
 | **Fused QKV/MLP input — transposed INT8 weights** | — | Default (SM 6.1, ≥512 tokens) | — | Yes | Yes | Resident and separate CUDA projections · [Transposed weights](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights) |
 | **Single-block output — transposed INT8 weights** | — | Default (SM 6.1, ≥512 tokens) | — | Yes | Yes | Resident and separate CUDA projections · [Transposed weights](docs/block-residency-and-chaining.md#transposed-int8-single-block-output-weights) |
-| **Double blocks — within-block residency** | Default | Default (INT8 MLP, BF16 attn) | No | Yes | Yes | Enabled when workspace fits · [Double blocks](docs/block-residency-and-chaining.md#within-block-activation-residency--double-blocks) |
+| **Double blocks — within-block residency** | Default | Default (INT8 MLP, BF16 or INT8 attention weights) | No | Yes | Yes | Enabled when workspace fits · [Double blocks](docs/block-residency-and-chaining.md#within-block-activation-residency--double-blocks) |
 | **Double blocks — across-block chaining** | Scratch | Scratch | — | Scratch | Scratch (INT8) | Median four-step estimates were 0.24 s FP32 and 0.44 s INT8 on the MX330 · [Double-block chaining](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks) |
 | **Double-to-single transition** | Host handoff | Host handoff | — | Yes | Yes | The host concatenates the text and image states before the single blocks. |
 | **Tiled GPU attention & joint attention** | Default | Default (FP32) | FP32 single-block attention in scratch | Yes | Yes | Head-major Q/K and long-sequence tuning on SM 6.1 · [Attention](docs/block-residency-and-chaining.md#pascal-fp32-attention-tuning) |
 | **Transformer weight quantization (single in/out + double MLP)** | Baseline | Compact checkpoint or sidecar (60 matrices) | Scratch single-block only | Yes | Yes | `iris-quantize --compact` · [Compact INT8](docs/quantization.md#compact-int8-checkpoint) |
-| **Double-block attention projections (Q/K/V/out)** | BF16→FP32 | BF16→FP32 | Not yet | Yes | Yes | Remaining transformer quant target · [Roadmap](#hybrid-cuda-and-cpu-experiments) |
+| **Double-block attention projections (Q/K/V/out)** | BF16→FP32 | Optional INT8→FP32 in compact models | Not yet | Yes | Yes | `iris-quantize --compact-attention` adds 40 matrices · [Measurements](docs/quantization.md#int8-double-block-attention-weights) |
 | **Qwen3 encoder — padding skip** | Default | Default | Same encoder | Yes | Yes | Saved 2.0–2.8 s · [Encoder](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
 | **Qwen3 token lookup** | Mapped rows | Mapped rows | Same encoder | Yes | Yes | Default in mmap mode on original and packed encoders. [Memory measurements](docs/encoder-and-vae.md#mapped-token-lookup-and-packed-flux2-encoder) |
 | **Qwen3 INT8 weights** | Optional | Optional | Independent | Yes | Yes | `pack_flux2_encoder.py --int8` quantizes the token table and 189 projections. Hybrid CUDA uses FP32 activations and GEMMs. [Encoder measurements](docs/encoder-and-vae.md#int8-qwen3-weights) |
@@ -68,7 +68,10 @@ brings the standalone INT8 model to 10.12 GiB. Reading only the requested
 embedding rows lowered peak process RSS during prompt encoding from 7.93
 to 5.79 GiB on the original shards. [INT8 Qwen3](docs/encoder-and-vae.md#int8-qwen3-weights)
 brings the complete model to 7.22 GiB and encoder peak RSS to about
-3.21 GiB. The three image tests still peaked at 7.72 GiB process RSS.
+3.21 GiB. [INT8 double-block attention weights](docs/quantization.md#int8-double-block-attention-weights)
+bring the complete model to 6.87 GiB. The image tests peaked at 6.14 GiB
+RSS with some WSL swap activity, which complicates comparison with the
+previous 7.72 GiB peak.
 Profile memory during denoising and decode before estimating minimum system RAM.
 
 ## FLUX.2 Klein 4B model releases
@@ -83,9 +86,10 @@ sidecar workflow when the replacements are ready.
 | Iris Lite Quality | 6–6.5 GiB | Try Q5_K or Q6_K for gate/up weights, INT8 for attention and output projections inside the blocks, and BF16 for modulation, final image projection and VAE. |
 | Iris Lite Small | 4.5–5 GiB | Try Q4_K across more MLPs and restore precision in sensitive layers. Evaluate on low-RAM laptops and for two- and three-step previews. |
 
-These are size targets. Use the packed INT8 encoder with FP32 activations
-as a candidate for both models. Next, test double-block attention
-projections independently. Collect activation statistics for
+These are size targets. Start calibration with the 6.87 GiB model, keeping
+FP32 activations for the packed INT8 encoder and double-block attention
+projections. Revisit dynamic INT8 attention projections for Small if
+quality holds up in image tests. Next, collect activation statistics for
 representative prompts and reference edits across all four steps. Use
 held-out examples to select precision per projection and compare image
 quality, prompt adherence, speed and memory against the baseline.

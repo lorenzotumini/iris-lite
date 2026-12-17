@@ -12,7 +12,7 @@ typedef struct {
     const unsigned char *data;
 } projection;
 
-static int selected_projection(const char *name, int double_mlp) {
+static int selected_projection(const char *name, int double_mlp, int double_attention) {
     int block, suffix = 0;
     if (sscanf(name, "single_transformer_blocks.%d.attn.%n", &block, &suffix) == 1 &&
         suffix && block >= 0)
@@ -23,6 +23,17 @@ static int selected_projection(const char *name, int double_mlp) {
         sscanf(name, "transformer_blocks.%d.%n", &block, &suffix) != 1 ||
         !suffix || block < 0) return 0;
     const char *layer = name + suffix;
+    if (double_attention && strncmp(layer, "attn.", 5) == 0) {
+        layer += 5;
+        return strcmp(layer, "to_q.weight") == 0 ||
+               strcmp(layer, "to_k.weight") == 0 ||
+               strcmp(layer, "to_v.weight") == 0 ||
+               strcmp(layer, "to_out.0.weight") == 0 ||
+               strcmp(layer, "add_q_proj.weight") == 0 ||
+               strcmp(layer, "add_k_proj.weight") == 0 ||
+               strcmp(layer, "add_v_proj.weight") == 0 ||
+               strcmp(layer, "to_add_out.weight") == 0;
+    }
     return strcmp(layer, "ff.linear_in.weight") == 0 ||
            strcmp(layer, "ff.linear_out.weight") == 0 ||
            strcmp(layer, "ff_context.linear_in.weight") == 0 ||
@@ -142,12 +153,13 @@ static int write_weights(FILE *out, safetensors_file_t **files, int file_count,
 int main(int argc, char **argv) {
     const char *command = argv[0];
     int qwen3 = argc > 1 && strcmp(argv[1], "--qwen3") == 0;
-    int transformer = argc > 1 && strcmp(argv[1], "--compact") == 0;
+    int double_attention = argc > 1 && strcmp(argv[1], "--compact-attention") == 0;
+    int transformer = double_attention || (argc > 1 && strcmp(argv[1], "--compact") == 0);
     int compact = qwen3 || transformer;
     int double_mlp = transformer || (argc > 1 && strcmp(argv[1], "--double-mlp") == 0);
     if (qwen3 || double_mlp) { argv++; argc--; }
     if (argc < 3 || (qwen3 && argc != 3)) {
-        fprintf(stderr, "Usage: %s [--double-mlp | --compact] OUTPUT.safetensors TRANSFORMER.safetensors [MORE_SHARDS...]\n"
+        fprintf(stderr, "Usage: %s [--double-mlp | --compact | --compact-attention] OUTPUT.safetensors TRANSFORMER.safetensors [MORE_SHARDS...]\n"
                         "       %s --qwen3 OUTPUT.safetensors PACKED_ENCODER.safetensors\n",
                 command, command);
         return 2;
@@ -190,7 +202,7 @@ int main(int argc, char **argv) {
             }
             /* The packed encoder contains only the token table, projection
              * matrices and one-dimensional normalization weights. */
-            int quantize = qwen3 ? t->ndim == 2 : selected_projection(t->name, double_mlp);
+            int quantize = qwen3 ? t->ndim == 2 : selected_projection(t->name, double_mlp, double_attention);
             if (!quantize) {
                 if (compact) {
                     if (!storage_dtype(t->dtype) || original_count == SAFETENSORS_MAX_TENSORS) {

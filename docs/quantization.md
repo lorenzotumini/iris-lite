@@ -5,6 +5,7 @@ This document covers weight quantization experiments on the MX330 laptop for FLU
 - [INT8 single-block projections](#int8-single-block-projections)
 - [INT8 double-block MLP projections (`--double-mlp`)](#int8-double-block-mlp-projections)
 - [Compact INT8 checkpoint](#compact-int8-checkpoint)
+- [INT8 double-block attention weights](#int8-double-block-attention-weights)
 - [INT8 Qwen3 weights and activation precision](encoder-and-vae.md#int8-qwen3-weights)
 - [Four-step FLUX.2 GGUF comparison (`stable-diffusion.cpp`)](#four-step-flux2-gguf-comparison)
 - [Fixed-precision VRAM controls (residency vs. lower-bit weights)](#fixed-precision-vram-controls)
@@ -103,6 +104,73 @@ payloads byte for byte.
 
 The local model directory, commands, and logs are in
 `~/iris-lite-laptop/flux2-compact-int8.bSlkpg`.
+
+---
+
+## INT8 double-block attention weights
+
+`iris-quantize --compact-attention` packs Q, K, V and the attention
+output projection in both streams of all five double blocks. These 40
+matrices use signed INT8 weights with one FP32 scale per output row.
+The original 60 compact matrices keep their existing quantization.
+The Klein 4B transformer shrank by **359.5 MiB**, from 4.15 to 3.79 GiB.
+With the same [INT8 Qwen3 encoder](encoder-and-vae.md#int8-qwen3-weights)
+and VAE, the model directory went from **7.22 to 6.87 GiB**.
+
+The loader checks each projection's shape, type and scale layout. The
+resident CUDA path expands the new weights into the shared projection
+workspace and computes in FP32. Separate CUDA projections and tiled
+CPU fallback also use FP32 math. Existing `--compact` models keep BF16
+attention weights. The sidecar recipe is unchanged.
+
+### First-step replay on the MX330
+
+The replay used the saved INT8 Qwen3 bookshop embedding, seed 56,
+512×512 and the first timestep of the four-step schedule. Each process
+restored the same input states before running all five double blocks
+once for warmup and twice for measurement. Relative L2 compares the
+concatenated image and text states after block five against the 7.22 GiB
+model. Only the attention projections varied.
+
+| Attention weights / activations | Warm runs | Median for five blocks | Relative L2 | Peak process RSS during replay |
+|---|---:|---:|---:|---:|
+| BF16 / FP32 | 6 | 2.600 s | Reference | 3.53 GiB |
+| INT8 / FP32 | 6 | 2.586 s | 2.46% | 3.18 GiB |
+| INT8 / dynamic INT8 (experiment) | 4 | 1.967 s | 4.39% | 3.18 GiB |
+
+All three used 201.6 MiB of explicit CUDA workspace and peaked at
+249 MiB sampled VRAM during replay. GPU clocks were 1721–1733 MHz
+during timed passes. WSL swap counters stayed flat. One INT8 / FP32
+pass took 4.70 s during a Windows CPU spike to 99%. The medians include
+that pass and a repeat pair. The small timing difference with FP32
+activations is within run variation. Dynamic INT8 was about 24% faster
+than INT8 / FP32 in this replay, with greater deviation. Keep FP32
+activations for the quality candidate. The replay alone cannot establish
+end-to-end speed or image quality for dynamic INT8.
+
+### Image checks with FP32 attention activations
+
+All three `make test` cases passed. Mean absolute RGB differences use
+the 0–255 scale. The last column compares with archived images from the
+7.22 GiB model using the same seeds and prompts.
+
+| Test | Peak process RSS | Difference vs test reference | Difference vs 7.22 GiB |
+|---|---:|---:|---:|
+| 64×64 cat, 2 steps | 5.54 GiB | 8.24 | 4.25 |
+| 512×512 apple, 4 steps | 6.14 GiB | 6.00 | 1.69 |
+| 256×256 reference edit, 4 steps | 5.96 GiB | 11.96 | 5.78 |
+
+Both four-step cases ran all 20 double blocks and four single-block
+sequences with GPU-resident intermediates. WSL swapped pages during
+the image tests. The observed RSS peak depends on mapped page residency,
+so the previous suite's 7.72 GiB peak is a poor basis for estimating RAM
+savings. With joint CUDA attention disabled, the separate path produced
+finite states within 0.90% relative L2 of the resident replay. CPU tests
+checked two basis vectors and rejection of malformed scale dimensions
+for all 40 matrices.
+
+The local model, replay harness and test logs are in
+`~/iris-lite-laptop/flux2-double-int8.GNQInF`.
 
 ---
 

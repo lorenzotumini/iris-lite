@@ -74,12 +74,22 @@ int iris_cuda_offload_joint_attention(float *first_out, float *second_out,
 int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,
                                const float *bias, int in_ch, int out_ch, int h, int w);
 
+typedef struct {
+    const int8_t *weights;
+    const float *scales;
+} iris_int8_matrix_t;
+
+typedef struct {
+    iris_int8_matrix_t q, k, v, out;
+} iris_int8_attention_t;
+
 /* Keep both double-block streams on CUDA. Result holds text followed by image
  * rows. Return 0 so the caller can retry with the separate operations. */
 typedef struct {
     const float *state, *mod, *cosine, *sine;
     const float *norm_q, *norm_k;
     const uint16_t *q, *k, *v, *attention_out;
+    iris_int8_attention_t attention_int8;
     const uint16_t *mlp_gate_bf16, *mlp_up_bf16, *mlp_down_bf16;
     const int8_t *mlp_input, *mlp_output;
     const float *mlp_input_scales, *mlp_output_scales;

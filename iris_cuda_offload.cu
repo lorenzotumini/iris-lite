@@ -1151,14 +1151,21 @@ __global__ static void double_swiglu(float *gate, const int32_t *up,
     }
 }
 
-static int double_project_bf16(float *out, const float *input, const uint16_t *host_weights,
-                               int rows, int in, int channels, char *scratch) {
+static int double_project_f32(float *out, const float *input, const uint16_t *bf16,
+                              int rows, int in, int channels, char *scratch,
+                              const iris_int8_matrix_t *matrix = nullptr) {
     const size_t count = (size_t)in * channels;
-    const size_t packed_bytes = capped_staging_bytes(count * sizeof(uint16_t));
     float *weights = (float *)scratch;
-    uint16_t *packed = (uint16_t *)(weights + count);
-    return upload_weights(weights, packed, host_weights, count, packed_bytes) &&
-           project_f32(out, input, weights, rows, in, channels);
+    float *scales = weights + count;
+    if (matrix && matrix->weights) {
+        if (!upload_f32(scales, matrix->scales, channels * sizeof(float)) ||
+            !upload_weights(weights, scales + channels, matrix->weights, count,
+                            capped_staging_bytes(count), scales, in)) return 0;
+    } else if (!upload_weights(weights, scales, bf16, count,
+                               capped_staging_bytes(count * sizeof(uint16_t)))) {
+        return 0;
+    }
+    return project_f32(out, input, weights, rows, in, channels);
 }
 
 __global__ static void double_swiglu_f32(float *gate, const float *up, size_t count) {
@@ -1175,12 +1182,12 @@ static int double_ffn_bf16(float *state, float *norm, float *gate, char *scratch
     float *up = gate + gate_count;
     block_adaln<<<rows, softmax_threads, 0, stream>>>(norm, state, mod, hidden, eps);
     if (cudaGetLastError() != cudaSuccess ||
-        !double_project_bf16(gate, norm, data.mlp_gate_bf16, rows, hidden, mlp, scratch) ||
-        !double_project_bf16(up, norm, data.mlp_up_bf16, rows, hidden, mlp, scratch))
+        !double_project_f32(gate, norm, data.mlp_gate_bf16, rows, hidden, mlp, scratch) ||
+        !double_project_f32(up, norm, data.mlp_up_bf16, rows, hidden, mlp, scratch))
         return 0;
     double_swiglu_f32<<<(gate_count + 255) / 256, 256, 0, stream>>>(gate, up, gate_count);
     if (cudaGetLastError() != cudaSuccess ||
-        !double_project_bf16(norm, gate, data.mlp_down_bf16, rows, mlp, hidden, scratch))
+        !double_project_f32(norm, gate, data.mlp_down_bf16, rows, mlp, hidden, scratch))
         return 0;
     block_gated_add<<<(state_count + 255) / 256, 256, 0, stream>>>(
         state, norm, mod + 2 * hidden, hidden, state_count);
@@ -1231,7 +1238,10 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
     for (const auto *part : parts) {
         if (!projection_eligible(part->rows, hidden, hidden) ||
             !part->state || !part->mod || !part->cosine || !part->sine ||
-            !part->q || !part->k || !part->v || !part->attention_out ||
+            (!part->q && !part->attention_int8.q.weights) ||
+            (!part->k && !part->attention_int8.k.weights) ||
+            (!part->v && !part->attention_int8.v.weights) ||
+            (!part->attention_out && !part->attention_int8.out.weights) ||
             !part->norm_q || !part->norm_k)
             return 0;
         if (int8_mlp) {
@@ -1264,6 +1274,10 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
     const size_t bf16_bytes = max_bf16_count * sizeof(uint16_t);
     const size_t packed_bytes = capped_staging_bytes(bf16_bytes);
     size_t projection_bytes = max_bf16_count * sizeof(float) + packed_bytes;
+    // The INT8 upload shares the BF16 scratch and also needs one scale per row.
+    const size_t int8_attention_bytes = (attention_weights + hidden) * sizeof(float) +
+                                        capped_staging_bytes(attention_weights);
+    if (int8_attention_bytes > projection_bytes) projection_bytes = int8_attention_bytes;
     if (int8_mlp) {
         const size_t input_scratch = int8_projection_bytes(rows_max, hidden, mlp);
         const size_t output_scratch = int8_projection_bytes(rows_max, mlp, hidden);
@@ -1309,9 +1323,12 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
             goto failed;
         block_adaln<<<data.rows, softmax_threads, 0, stream>>>(norm, state + offset, part_mod, hidden, eps);
         if (cudaGetLastError() != cudaSuccess ||
-            !double_project_bf16(q + offset, norm, data.q, data.rows, hidden, hidden, scratch) ||
-            !double_project_bf16(k + offset, norm, data.k, data.rows, hidden, hidden, scratch) ||
-            !double_project_bf16(v + offset, norm, data.v, data.rows, hidden, hidden, scratch))
+            !double_project_f32(q + offset, norm, data.q, data.rows, hidden, hidden, scratch,
+                                &data.attention_int8.q) ||
+            !double_project_f32(k + offset, norm, data.k, data.rows, hidden, hidden, scratch,
+                                &data.attention_int8.k) ||
+            !double_project_f32(v + offset, norm, data.v, data.rows, hidden, hidden, scratch,
+                                &data.attention_int8.v))
             goto failed;
         double_qk_rope<<<data.rows * heads, dim, 0, stream>>>(
             q + offset, k + offset, qw, kw, cosine + rope_offset, sine + rope_offset, heads, eps);
@@ -1327,7 +1344,8 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
         const size_t first = part ? text->rows : 0;
         const size_t offset = first * hidden;
         const size_t count = (size_t)data.rows * hidden;
-        if (!double_project_bf16(norm, q + offset, data.attention_out, data.rows, hidden, hidden, scratch))
+        if (!double_project_f32(norm, q + offset, data.attention_out, data.rows, hidden, hidden, scratch,
+                                &data.attention_int8.out))
             goto failed;
         block_gated_add<<<(count + 255) / 256, 256, 0, stream>>>(
             state + offset, norm, mod + (part * 6 + 2) * hidden, hidden, count);
