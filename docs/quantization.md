@@ -6,6 +6,7 @@ This document covers weight quantization experiments on the MX330 laptop for FLU
 - [INT8 double-block MLP projections (`--double-mlp`)](#int8-double-block-mlp-projections)
 - [Compact INT8 checkpoint](#compact-int8-checkpoint)
 - [INT8 double-block attention weights](#int8-double-block-attention-weights)
+- [Calibrated Q5_K and Q6_K MLP weights](#calibrated-q5_k-and-q6_k-mlp-weights)
 - [INT8 Qwen3 weights and activation precision](encoder-and-vae.md#int8-qwen3-weights)
 - [Four-step FLUX.2 GGUF comparison (`stable-diffusion.cpp`)](#four-step-flux2-gguf-comparison)
 - [Fixed-precision VRAM controls (residency vs. lower-bit weights)](#fixed-precision-vram-controls)
@@ -171,6 +172,86 @@ for all 40 matrices.
 
 The local model, replay harness and test logs are in
 `~/iris-lite-laptop/flux2-double-int8.GNQInF`.
+
+---
+
+## Calibrated Q5_K and Q6_K MLP weights
+
+The first Iris Lite Quality candidate uses **Q5_K for the gate and up
+weights in both streams of double blocks 0–4 and in single blocks 18–19**.
+Single blocks 0–17 use **Q6_K** for gate and up. The rest of the 6.87 GiB
+model stays unchanged, including the INT8 QKV rows in the fused single
+inputs. This is a scratch experiment on `6743b1d`. The current packer
+and engine still use INT8.
+
+### Calibration and validation
+
+For each of four steps, a CUDA probe sampled the normalized MLP inputs
+of all 30 gate/up pairs. It took 32 rows per stream, including the first
+16 text rows and 16 spread over the remaining text positions. The image
+rows were evenly spaced. Single blocks contributed both streams. The
+512×512 bookshop prompt (seed 56) supplied the mean squared activation of
+each input channel as the importance weight for ggml's K quantizers.
+Packing started from the original BF16 weights.
+
+The held-out inputs came from the 512×512 violin maker (seed 914) and
+the 256×256 cat edit (seed 456). The projection test sampled 2,304 of
+9,216 paired output channels per MLP without replacement (NumPy seed 42).
+All candidates used the same row-wise INT8 activation rounding as the
+baseline, followed by FP32 multiplication of reconstructed values.
+The reference used original BF16 weights and unrounded FP32 inputs. For
+each MLP, prompt and step, the test divided squared SwiGLU output error
+by squared reference norm, then averaged those ratios equally and took
+the square root. This measures local sensitivity on the INT8 trajectory.
+Later layers can amplify or suppress the differences in a real image.
+
+| Gate / up weights | Estimated model size | Held-out relative error |
+|---|---:|---:|
+| Current INT8 / INT8 | 6.870 GiB | 5.47% |
+| Q6_K / Q6_K | 6.584 GiB | 5.67% |
+| Q6_K / Q5_K | 6.479 GiB | 6.13% |
+| Q5_K / Q6_K | 6.479 GiB | 6.12% |
+| Q5_K / Q5_K | 6.374 GiB | 6.55% |
+| **12 Q5_K pairs and 18 Q6_K pairs** | **6.500 GiB** | **5.88%** |
+
+The two uniform gate/up splits were nearly tied. Ranking pairs by the
+increase in mean squared relative error on the bookshop example selected
+the 12 Q5_K pairs above. At that same size, selecting the 24 individual
+projections independently gave 5.88% held-out error as well. Keeping each
+pair together allows a single matrix multiply. At the same 6.479 GiB
+budget as the uniform splits, selecting 15 pairs gave 6.00%. See the
+[per-MLP results](flux2-mlp-calibration.csv) for the zero-based indices,
+format choices and errors in percent. Two formats in a column name are
+in gate, up order.
+
+On a ten-MLP subset (double blocks 0–1, both streams, and single blocks
+0, 1, 5, 10, 15, 19), importance weighting reduced held-out error from
+7.09% to 6.57% for Q5_K and from 5.91% to 5.75% for Q6_K.
+
+### Full projection and image check
+
+The 30 complete packed pairs occupied 1,303,216,128 bytes, saving
+**379.27 MiB** over the INT8 weights and FP32 scales. Substituting those
+payloads gives 6.4997 GiB before changes to container metadata. The
+prototype reads separate files alongside the INT8 model.
+
+One four-step cat edit ran all 120 gate/up calls through the ggml CUDA
+backend from the local sd.cpp build (`da1c031`). That backend handles
+activation quantization separately from the projection test. The other
+projections stayed in Iris Lite. All 20 double blocks and four single
+sequences retained their GPU-resident schedule. Mean absolute RGB
+difference was 6.18/255 against the archived 6.87 GiB edit and 12.11/255
+against the test reference (threshold 20). The original INT8 edit scored
+11.96/255 against that reference.
+
+The scratch run took 28.63 s to denoise and 55.01 s wall time, with
+593 MiB sampled peak VRAM. Separate graph buffers and a single unpaired
+run limit the performance conclusions. A shared-workspace implementation
+needs a matched benchmark and more challenging text-to-image checks
+before choosing a release recipe.
+
+The local probes, scripts, packed pairs, image and logs are in
+`~/iris-lite-laptop/flux2-mlp-calibration.d0Dk2n`.
 
 ---
 

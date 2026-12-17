@@ -83,16 +83,16 @@ sidecar workflow when the replacements are ready.
 
 | Planned model | Target download | Starting recipe |
 |---|---:|---|
-| Iris Lite Quality | 6–6.5 GiB | Try Q5_K or Q6_K for gate/up weights, INT8 for attention and output projections inside the blocks, and BF16 for modulation, final image projection and VAE. |
+| Iris Lite Quality | 6–6.5 GiB | [Calibrated candidate](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights) at about 6.50 GiB. Use Q5_K for double-block gate/up pairs and the last two single-block pairs, Q6_K for the other pairs. Keep the remaining 6.87 GiB baseline weights unchanged. |
 | Iris Lite Small | 4.5–5 GiB | Try Q4_K across more MLPs and restore precision in sensitive layers. Evaluate on low-RAM laptops and for two- and three-step previews. |
 
-These are size targets. Start calibration with the 6.87 GiB model, keeping
-FP32 activations for the packed INT8 encoder and double-block attention
-projections. Revisit dynamic INT8 attention projections for Small if
-quality holds up in image tests. Next, collect activation statistics for
-representative prompts and reference edits across all four steps. Use
-held-out examples to select precision per projection and compare image
-quality, prompt adherence, speed and memory against the baseline.
+These are size targets. The first calibration covered four steps and
+three inputs. One reference edit passed with the mixed weights. Next,
+test the split between INT8 QKV and packed gate/up on the MX330 with
+shared GPU workspace. Compare against the 6.87 GiB baseline on difficult
+text-to-image prompts and measure end-to-end speed and memory before
+finalizing the container. Revisit dynamic INT8 attention projections
+for Small if quality holds up in image tests.
 
 ## Topic documentation index
 
