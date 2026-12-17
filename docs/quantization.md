@@ -7,6 +7,7 @@ This document covers weight quantization experiments on the MX330 laptop for FLU
 - [Compact INT8 checkpoint](#compact-int8-checkpoint)
 - [INT8 double-block attention weights](#int8-double-block-attention-weights)
 - [Calibrated Q5_K and Q6_K MLP weights](#calibrated-q5_k-and-q6_k-mlp-weights)
+- [Shared CUDA workspace for mixed MLP projections](#shared-cuda-workspace-for-mixed-mlp-projections)
 - [INT8 Qwen3 weights and activation precision](encoder-and-vae.md#int8-qwen3-weights)
 - [Four-step FLUX.2 GGUF comparison (`stable-diffusion.cpp`)](#four-step-flux2-gguf-comparison)
 - [Fixed-precision VRAM controls (residency vs. lower-bit weights)](#fixed-precision-vram-controls)
@@ -246,12 +247,97 @@ against the test reference (threshold 20). The original INT8 edit scored
 
 The scratch run took 28.63 s to denoise and 55.01 s wall time, with
 593 MiB sampled peak VRAM. Separate graph buffers and a single unpaired
-run limit the performance conclusions. A shared-workspace implementation
-needs a matched benchmark and more challenging text-to-image checks
-before choosing a release recipe.
+run limit the performance conclusions. The [shared-workspace follow-up](#shared-cuda-workspace-for-mixed-mlp-projections)
+compares both formats on a text-to-image prompt.
 
 The local probes, scripts, packed pairs, image and logs are in
 `~/iris-lite-laptop/flux2-mlp-calibration.d0Dk2n`.
+
+---
+
+## Shared CUDA workspace for mixed MLP projections
+
+The MX330 scratch build on `5e321fa` ran the [calibrated recipe](#calibrated-q5_k-and-q6_k-mlp-weights)
+using the ggml Q5_K and Q6_K matrix multiplication kernels directly
+on Iris Lite's CUDA stream. Packed weights, quantized activations and
+outputs used Iris Lite's workspace. The single blocks ran INT8 QKV
+separately, with transposition, and combined those results with the
+gate/up output in the SwiGLU kernel. The baseline retained its fused
+INT8 input. Both paths kept all 20 double blocks and four single-block
+sequences GPU-resident and used the transposed INT8 single-block output.
+
+### Full generation
+
+Four fresh processes rendered the bookshop prompt at 512×512, seed 56,
+four steps and four OpenBLAS threads with the same instrumented executable.
+Each run encoded the prompt with INT8 Qwen3 and decoded the image.
+
+| Run order | Wall | Denoise | Double blocks | Single blocks | Peak RSS | Sampled peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| INT8 | 56.28 s | 31.26 s | 12.29 s | 18.21 s | 7.37 GiB | 599 MiB |
+| Mixed | 68.82 s | 39.39 s | 12.66 s | 25.62 s | 5.96 GiB | 599 MiB |
+| Mixed | 65.51 s | 37.04 s | 13.47 s | 22.58 s | 7.01 GiB | 599 MiB |
+| INT8 | 64.05 s | 31.68 s | 9.88 s | 21.10 s | 7.37 GiB | 599 MiB |
+
+Wall time averaged **60.17 s INT8 and 67.17 s mixed**. The size of
+the gap is uncertain. Prompt encoding alone took 9.3–15.2 s, and the
+first mixed run had early stalls. During denoising, Windows CPU usage
+peaked at 86%, median GPU clocks by run were 1695–1708 MHz and maximum
+temperature was 73 °C. WSL swapped pages during the tests. The mixed
+prototype mapped separate packed weights alongside the INT8 checkpoint.
+RSS here cannot establish the savings of a future standalone model.
+
+Both runs of each format produced identical pixels. Between formats the
+mean absolute RGB difference was 6.10/255 and the OPEN sign remained
+legible. The 256×256 reference edit reproduced the earlier graph-based
+mixed PNG byte for byte. Its sampled VRAM peak fell from 593 to 283 MiB.
+The 512×512 whole-run peak remained unchanged.
+
+### Projection replay
+
+The first step was replayed with the saved embedding. For each of the
+30 inputs, the probe ran INT8, mixed, mixed and INT8 on the same
+normalized state. The final INT8 output fed the next layer. CUDA event
+intervals include staging and synchronization. Medians are per call.
+
+| Input projection | INT8 | Mixed |
+|---|---:|---:|
+| Double-block text gate/up | 57.04 ms | 57.31 ms |
+| Double-block image gate/up | 89.90 ms | 91.36 ms |
+| Single blocks 0–17, QKV and gate/up | 120.14 ms | 168.40 ms |
+| Single blocks 18–19, QKV and gate/up | 117.62 ms | 163.82 ms |
+
+All 20 single blocks were slower in the paired replay. In the first
+18, median mixed times were 18.03 ms for weight upload, 108.34 ms
+for activation quantization and Q6_K multiplication, and 41.78 ms for
+INT8 QKV and packing. The gate/up work alone took about as long as
+the entire fused INT8 projection. Scaling the group median differences
+by call count suggests roughly **3.9 s** extra across four steps.
+
+### Saved-embedding control
+
+A final pair warmed the weight files, loaded the same bookshop embedding
+and stopped before VAE decode. WSL swap counters were flat. Windows CPU
+usage during denoising had a 22.5% median and 48% maximum for both runs.
+Median GPU clocks were 1708 MHz mixed and 1695 MHz INT8.
+
+| Order | Denoise | Double MLP inputs | Single inputs | Peak RSS | Sampled peak VRAM |
+|---|---:|---:|---:|---:|---:|
+| Mixed | 34.74 s | 2.84 s | 13.53 s | 5.13 GiB | 385 MiB |
+| INT8 | 31.45 s | 2.90 s | 9.68 s | 5.49 GiB | 439 MiB |
+
+The input columns sum CUDA events across all four steps. The extra
+**3.85 s** on single-block inputs agrees with the replay estimate.
+Denoising overall took **3.29 s longer** in the mixed run. These figures
+are more useful for estimating the cost of the recipe than the noisy
+full-run wall difference. Denoising peaks of 385 and 439 MiB also held in
+the four full runs. VAE decode set the overall 599 MiB peak in each.
+
+Keep the single-block input fused in INT8 on the MX330 for now. The
+double-block result supports testing Q5_K there independently. No
+production kernel or model format change was made. Source probes,
+build scripts, images and timing logs are in
+`~/iris-lite-laptop/flux2-mlp-shared.RORNOt`.
 
 ---
 

@@ -83,16 +83,18 @@ sidecar workflow when the replacements are ready.
 
 | Planned model | Target download | Starting recipe |
 |---|---:|---|
-| Iris Lite Quality | 6–6.5 GiB | [Calibrated candidate](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights) at about 6.50 GiB. Use Q5_K for double-block gate/up pairs and the last two single-block pairs, Q6_K for the other pairs. Keep the remaining 6.87 GiB baseline weights unchanged. |
+| Iris Lite Quality | 6–6.5 GiB | Keep fused INT8 single-block inputs on the MX330. Test Q5_K for double-block gate/up and Q6_K for Qwen3 gate/up. Estimated 6.48 GiB before metadata. |
 | Iris Lite Small | 4.5–5 GiB | Try Q4_K across more MLPs and restore precision in sensitive layers. Evaluate on low-RAM laptops and for two- and three-step previews. |
 
-These are size targets. The first calibration covered four steps and
-three inputs. One reference edit passed with the mixed weights. Next,
-test the split between INT8 QKV and packed gate/up on the MX330 with
-shared GPU workspace. Compare against the 6.87 GiB baseline on difficult
-text-to-image prompts and measure end-to-end speed and memory before
-finalizing the container. Revisit dynamic INT8 attention projections
-for Small if quality holds up in image tests.
+The [first calibrated candidate](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights)
+reached an estimated 6.50 GiB. In the [shared-workspace benchmark](docs/quantization.md#shared-cuda-workspace-for-mixed-mlp-projections),
+splitting the fused INT8 single-block input cost about 3.85 s in projection
+time over four steps. Double-block gate/up timing was nearly unchanged.
+Next, test those double blocks separately (169 MiB potential savings)
+and calibrate the packed encoder's 27 gate/up pairs (232 MiB potential
+savings at Q6_K). Check embedding drift and encoding time with FP32
+activations before testing images. Revisit dynamic INT8 attention
+projections for Small if quality holds up in image tests.
 
 ## Topic documentation index
 
