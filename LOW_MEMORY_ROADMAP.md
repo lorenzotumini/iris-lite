@@ -93,7 +93,7 @@ Keep sidecars for existing users while transitioning to standalone models.
 | Model | Size | Recipe and status |
 |---|---:|---|
 | Iris Lite Quality v1 | 6.87 GiB | Compact INT8 Qwen3 and 100 INT8 transformer projections, including double-block attention. Original tokenizer and VAE. [Release checks](docs/quantization.md#iris-lite-quality-v1) |
-| Iris Lite Small | 4.5–5 GiB target | Try Q4_K across more MLPs and restore precision in sensitive layers. Evaluate on low-RAM laptops and compare two- and three-step previews with Quality compositions. |
+| Iris Lite Small | 4.5–5 GiB target | [Projected sizes](docs/quantization.md#iris-lite-small-size-estimates) range from 6.18 GiB for Q4_K single-block inputs alone to 4.93 GiB with all proposed changes. Compare preview speed and composition against Quality. |
 
 The [first calibrated candidate](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights)
 reached an estimated 6.50 GiB. In the [shared-workspace benchmark](docs/quantization.md#shared-cuda-workspace-for-mixed-mlp-projections),

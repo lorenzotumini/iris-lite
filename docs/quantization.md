@@ -3,6 +3,7 @@
 This document covers weight quantization experiments on the MX330 laptop for FLUX.2 Klein 4B, comparing Iris Lite INT8 sidecars, `stable-diffusion.cpp` GGUF models, and 4-bit (`Q4_K`) kernels.
 
 - [Iris Lite Quality v1](#iris-lite-quality-v1)
+- [Iris Lite Small size estimates](#iris-lite-small-size-estimates)
 - [INT8 single-block projections](#int8-single-block-projections)
 - [INT8 double-block MLP projections (`--double-mlp`)](#int8-double-block-mlp-projections)
 - [Compact INT8 checkpoint](#compact-int8-checkpoint)
@@ -27,7 +28,7 @@ one seed. Quality v1 keeps the fused INT8 single-block inputs and the
 INT8 double-block MLP, attention and Qwen3 projections. The original
 VAE and tokenizer are included.
 
-The release packer verified the upstream files and built a 19-file
+The release packer verified the upstream files and built an 18-file
 directory from the BF16 source. The two packed Safetensors files include
 modification notices. Their tensor descriptors and payload bytes matched
 the compact INT8 prototype exactly, including all 190 encoder and 100
@@ -43,6 +44,32 @@ photograph”. Both the original BF16 and Quality images showed a kettle
 with two spouts. The composition remained similar, with small differences
 in shape and lighting. This single example illustrates a shared limitation.
 The comparison and packaging logs are in `~/iris-lite-laptop/quality-check.WUEx3l`.
+
+---
+
+## Iris Lite Small size estimates
+
+These are projected directory sizes from the Quality v1 tensor shapes.
+Each row adds one change to the preceding row. The estimates replace
+one INT8 byte per weight plus four bytes per row with 144 bytes per
+256 weights for Q4_K or 176 for Q5_K. Every selected row is divisible
+by 256. Header changes and packing alignment are excluded.
+
+| Cumulative change | Estimated size | Additional saving |
+|---|---:|---:|
+| Quality v1 | 6.87 GiB | — |
+| Q4_K on 20 fused single-block inputs (QKV, gate and up) | 6.18 GiB | 711 MiB |
+| Q4_K on 20 single-block outputs | 5.87 GiB | 315 MiB |
+| Q4_K on 20 double-block MLP matrices | 5.52 GiB | 355 MiB |
+| Q5_K on 81 Qwen3 MLP matrices | 4.93 GiB | 603 MiB |
+
+Keeping Qwen3 unchanged through the 5.52 GiB candidate lets preview
+and final runs share the same saved embeddings. For each candidate,
+compare two-step previews with both two-step and four-step Quality
+images using the same prompt and seed. The [earlier Q4_K input
+trial](#q4_k-placement-in-within-block-resident-single-blocks) predates
+chaining and the tuned INT8 kernels. Measure speed and RSS again before
+choosing a recipe.
 
 ---
 
