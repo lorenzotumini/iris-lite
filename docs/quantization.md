@@ -4,6 +4,7 @@ This document covers weight quantization experiments on the MX330 laptop for FLU
 
 - [Iris Lite Quality v1](#iris-lite-quality-v1)
 - [Iris Lite Small size estimates](#iris-lite-small-size-estimates)
+- [Small trial with Q4_K single-block inputs](#small-trial-with-q4_k-single-block-inputs)
 - [INT8 single-block projections](#int8-single-block-projections)
 - [INT8 double-block MLP projections (`--double-mlp`)](#int8-double-block-mlp-projections)
 - [Compact INT8 checkpoint](#compact-int8-checkpoint)
@@ -68,8 +69,47 @@ and final runs share the same saved embeddings. For each candidate,
 compare two-step previews with both two-step and four-step Quality
 images using the same prompt and seed. The [earlier Q4_K input
 trial](#q4_k-placement-in-within-block-resident-single-blocks) predates
-chaining and the tuned INT8 kernels. Measure speed and RSS again before
-choosing a recipe.
+chaining and the tuned INT8 kernels.
+
+## Small trial with Q4_K single-block inputs
+
+The scratch build based on `6156c63` replaced the 20 fused QKV, gate
+and up matrices with Q4_K packed directly from the BF16 source. Each
+matrix stayed fused in one ggml CUDA matrix multiply with Q8_1
+activations. The adapter reused the Iris Lite workspace and ran SwiGLU
+on the GPU. Output projections, double blocks, Qwen3 and the VAE kept
+the Quality v1 recipe. This experiment requires the scratch loader.
+
+The transformer file shrank from 4,074,429,673 to 3,329,036,937 bytes
+(711 MiB saved). Model sizes below count the unchanged components once.
+The test directory links to those components in Quality.
+
+| Model | Model size | Peak process RSS | Sampled VRAM during denoising | Sampled peak VRAM overall |
+|---|---:|---:|---:|---:|
+| Quality v1 | 6.87 GiB | 4.48 GiB | 439 MiB | 599 MiB |
+| Q4_K fused inputs | 6.18 GiB | 3.79 GiB | 405 MiB | 599 MiB |
+
+Each row held at both two and four steps on the MX330 with the same
+saved Quality bookshop embedding, seed 56, 512×512 and four OpenBLAS
+threads. These runs exclude text encoding. All 20 single blocks stayed
+chained on the GPU at every step. The four-step Quality PNG matched
+the archived reference byte for byte.
+
+Both previews kept the storefront framing, wet pavement and legible
+green `OPEN` sign. The door and reflections differed. Against four-step
+Quality, mean absolute RGB differences on a 0–255 scale were 29.24
+for two-step Quality and 30.62 for two-step Q4_K. After box averaging
+to 32×32 they were 21.48 and 22.36. At equal step counts the difference
+between recipes was 11.08 at two steps and 11.38 at four. On this seed
+the step count changed the image more than the weight format did.
+
+**Speed remains open.** The laptop was in concurrent use. The 200 ms
+GPU sampling logs had gaps of about 3.1 s in three of four generations
+and in a separate replay. Even with identical inputs, warmed Quality
+chains took 4.75–7.29 s. Repeated outputs within each recipe were
+byte-identical. Repeat the paired chain replay on an idle laptop before
+ranking speeds. Archive with raw timings, images and scratch scripts:
+`~/iris-lite-laptop/flux2-small-input.t6Jzo8`.
 
 ---
 

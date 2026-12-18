@@ -93,7 +93,7 @@ Keep sidecars for existing users while transitioning to standalone models.
 | Model | Size | Recipe and status |
 |---|---:|---|
 | Iris Lite Quality v1 | 6.87 GiB | Compact INT8 Qwen3 and 100 INT8 transformer projections, including double-block attention. Original tokenizer and VAE. [Release checks](docs/quantization.md#iris-lite-quality-v1) |
-| Iris Lite Small | 4.5–5 GiB target | [Projected sizes](docs/quantization.md#iris-lite-small-size-estimates) range from 6.18 GiB for Q4_K single-block inputs alone to 4.93 GiB with all proposed changes. Compare preview speed and composition against Quality. |
+| Iris Lite Small | 4.5–5 GiB target | [Q4_K single-block inputs](docs/quantization.md#small-trial-with-q4_k-single-block-inputs) reached 6.18 GiB and 3.79 GiB peak RSS with saved embeddings. Repeat timing on an idle laptop. [Further changes](docs/quantization.md#iris-lite-small-size-estimates) could bring the model to 4.93 GiB. |
 
 The [first calibrated candidate](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights)
 reached an estimated 6.50 GiB. In the [shared-workspace benchmark](docs/quantization.md#shared-cuda-workspace-for-mixed-mlp-projections),
@@ -138,7 +138,7 @@ repeat pairs with host stalls before drawing wall-time conclusions.
 - Benchmark transposed INT8 weights on the **double-block MLP projections**, including the cost to transpose streamed weights. Both single-block projections now use transposed INT8 weights at eligible shapes. [Fused input](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights) · [Output projection](docs/block-residency-and-chaining.md#transposed-int8-single-block-output-weights)
 - **Mixed precision:** Compare the [planned models](#flux2-klein-4b-model-releases) with the [compact INT8 baseline](docs/quantization.md#compact-int8-checkpoint). Test the VAE decoder separately for decode speed and image quality.
 - **Preview generation:** Measure lower-bit recipes with the existing two- and three-step schedules. Compare time to the first image, peak RAM, and how well the preview predicts the composition of a four-step result.
-- **Direct 4-bit (`Q4_K`) in the shared workspace:** Evaluate `Q4_K` and mixed INT8/Q4_K profiles with shared buffers across more prompts and seeds. The scratch adapter used separate graph buffers and reached a 693 MiB whole-run peak in the test with both single-block projections quantized. [Q4_K benchmarks](docs/quantization.md#q4_k-placement-in-within-block-resident-single-blocks)
+- **Direct 4-bit (`Q4_K`) in the shared workspace:** The [input-only trial](docs/quantization.md#small-trial-with-q4_k-single-block-inputs) kept the 599 MiB whole-run peak. Test single-block outputs next and compare preview composition on more seeds. The [earlier input and output trial](docs/quantization.md#q4_k-placement-in-within-block-resident-single-blocks) used separate buffers and reached 693 MiB.
 - **Offload cutoff:** Profile smaller projections separately when tuning offload cutoffs, including Intel Iris Plus / DirectML. Across-double-block chaining saved about **0.24–0.44 s** over four steps on the MX330 and remains a scratch experiment. [Double-block chaining](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks)
 
 ### Faster modes that can change the image
