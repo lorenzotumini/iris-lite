@@ -9,6 +9,7 @@ This document covers the MX330 experiments outside the FLUX.2 transformer denois
 - [Qwen3 projection profile (MLP chaining dropped)](#qwen3-projection-profile-mlp-chaining-dropped)
 - [Tiled FP32 VAE decode](#tiled-fp32-vae-decode)
 - [TAEF2 preview decoder](#taef2-preview-decoder)
+  - [Detail and two-step preview checks](#detail-and-two-step-preview-checks)
 - [Host RAM during final decode](#host-ram-during-final-decode)
 - [Chained FP32 VAE residual blocks (Dropped)](#chained-fp32-vae-residual-blocks-dropped)
 
@@ -294,13 +295,56 @@ channel values differed for the apple and 26 for the bookshop.
 TAEF2 preserved the apple's shape, the shop layout and the legible
 `OPEN` sign. The books, rain and pavement reflections lost fine detail.
 At 32×32 after box averaging, mean absolute RGB differences fell to
-1.60 and 1.92. These two examples support testing TAEF2 for previews.
-Keep the original VAE for Quality finals. Two-step latents, intermediate
-steps and the TAEF2 encoder remain untested.
+1.60 and 1.92.
 
 Scratch sources, verifier, weights, images and logs are in
 `~/iris-lite-laptop/flux2-taef2.IoCyzW`. The prototype only supports
 512×512 decoding on the laptop and is separate from the shipping engine.
+
+### Detail and two-step preview checks
+
+The follow-up routed final decoding through TAEF2 inside a scratch CUDA
+build at 512×512. Each run saved the final latent for a separate original
+VAE decode. The prototype still loaded the original VAE at startup.
+The violin maker and bookshop used saved Quality prompt embeddings.
+The mint label used a fresh prompt. All three kept the 20 single blocks
+chained on the GPU at every step.
+
+| Scene and seed | Denoiser | TAEF2 including weight load | Whole-run sampled VRAM / peak RSS | RGB MAE at 512 / 32 px |
+|---|---|---:|---:|---:|
+| Violin maker, 914 | Quality, 4 steps | 0.72 s | 439 MiB / 4.48 GiB | 3.63 / 1.22 |
+| Mint label, 407 | Quality, 4 steps | 0.59 s | 439 MiB / 4.51 GiB | 4.19 / 2.10 |
+| Bookshop, 56 | Small Q4_K inputs, 2 steps | 0.64 and 0.57 s | 405 MiB / 3.79 GiB | 6.47 / 1.93 |
+
+Mean absolute RGB differences compare the two decoders on each latent,
+on a 0–255 scale at native size and after box averaging to 32×32. They
+measure pixel change. The original VAE reproduced the archived
+violin maker and Small bookshop pixels exactly. Independent NumPy TAEF2
+decoding differed from CUDA by at most one level on 14, 16 and 20 of
+786,432 channel values respectively.
+
+- The portrait retained facial structure, expression and instrument
+  placement. Fine hair, stubble and shirt texture looked softer.
+- Both decoders kept `MINT` and the smaller `HERB FARM` legible. Fine
+  letter edges, leaf veins and individual twine fibers differed.
+- The two-step preview preserved the neon sign, framing and colors.
+  Compared with the four-step Quality bookshop using the original VAE,
+  the two-step Small preview had RGB MAE 30.62 with the original VAE
+  and 30.86 with TAEF2. At 32×32 those values were 22.36 and 21.97.
+  The decoder made little difference to the preview's usefulness here.
+
+The cached-prompt Small run took 25.79 s wall time with a 2.18 s GPU
+sampling gap. A repeat with identical latent and PNG bytes took **18.88 s**
+including 16.76 s of denoising and 0.57 s of decoding. The maximum sample
+gap was 0.22 s and swap counters stayed flat. Treat that as one observed
+run. The two Quality runs had different prompt caching and host load,
+so their wall times are unsuitable for comparing recipes.
+
+TAEF2 is a strong preview candidate and worth offering for final images.
+Keep the original VAE available for fine detail and reproducibility.
+Intermediate predictions, editing, other resolutions and the TAEF2
+encoder still need separate checks. The same scratch archive contains
+`extended-build.sh`, `extended-run.sh`, the latents, PNGs and verification logs.
 
 ---
 
