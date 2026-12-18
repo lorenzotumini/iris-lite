@@ -8,6 +8,7 @@ This document covers the MX330 experiments outside the FLUX.2 transformer denois
 - [Q6_K gate and up weights in Qwen3](#q6_k-gate-and-up-weights-in-qwen3)
 - [Qwen3 projection profile (MLP chaining dropped)](#qwen3-projection-profile-mlp-chaining-dropped)
 - [Tiled FP32 VAE decode](#tiled-fp32-vae-decode)
+- [TAEF2 preview decoder](#taef2-preview-decoder)
 - [Host RAM during final decode](#host-ram-during-final-decode)
 - [Chained FP32 VAE residual blocks (Dropped)](#chained-fp32-vae-residual-blocks-dropped)
 
@@ -251,6 +252,55 @@ Isolated decode of the saved 512×512 apple latent (4 OpenBLAS threads, CPU/GPU/
 | CPU | 29.56 s | 2.39 GiB | 47 MiB |
 
 Average decode time fell by **69%** (31 offloaded convolutions, 550.3 MiB explicit workspace, 11 of 786,432 RGB values differed by 1/255). Full 512×512 generation fell from 161.75–164.60 s (29.0–32.3 s decode) to 146.92 s (10.5 s decode).
+
+---
+
+## TAEF2 preview decoder
+
+A scratch CUDA build based on `0a131b4` tested the decoder from
+[madebyollin/taef2](https://huggingface.co/madebyollin/taef2/tree/bd244ebfe4398c84fbf312a2f1c868c676b500e3).
+The complete 10,723,524-byte Safetensors file matched the published SHA-256.
+The [reference architecture](https://github.com/madebyollin/taesd/blob/main/taesd.py)
+uses group normalization in the first three residual blocks. The prototype
+unpatchifies the normalized FLUX.2 latent directly, skipping the original
+VAE's batch denormalization. It reuses Iris Lite's tiled FP32 convolution
+kernel and cuBLAS and keeps intermediate activations in one GPU workspace.
+
+The MX330 decoded two saved four-step 512×512 latents with both decoders.
+Timing starts after loading and CUDA initialization and ends when the
+RGB bytes are ready. It includes weight transfers and excludes PNG writing.
+
+| Input | Original VAE, repeat runs | TAEF2, first decode | TAEF2, next three | Mean absolute RGB difference (0–255) |
+|---|---:|---:|---:|---:|
+| Apple, seed 123 | 10.55 s | 0.642 s | 0.613–0.626 s | 2.35 |
+| Bookshop, seed 56 | 10.66 and 11.49 s | 0.649 s | 0.627–0.641 s | 6.83 |
+
+Initial original VAE times were 13.43 and 13.05 s with 3.9–4.3 s gaps
+in the 100 ms GPU samples. The repeat runs above had maximum gaps of
+0.21 s for the apple and 0.85 and 0.11 s for the bookshop. WSL swap
+counters stayed flat. Treat **about 10 s saved per decode** as an
+estimate. This experiment measured neither denoising nor full generation.
+
+| Isolated decoder process | Peak workspace | Sampled peak VRAM | Peak RSS |
+|---|---:|---:|---:|
+| Original VAE | 550.3 MiB | 599 MiB | 1.45 GiB |
+| TAEF2 | 206.7 MiB | 255 MiB | 0.21 GiB |
+
+Both original VAE outputs matched the archived RGB pixels. Repeated
+TAEF2 outputs were byte-identical. An independent NumPy implementation
+agreed with CUDA to within one level per channel. Only 10 of 786,432
+channel values differed for the apple and 26 for the bookshop.
+
+TAEF2 preserved the apple's shape, the shop layout and the legible
+`OPEN` sign. The books, rain and pavement reflections lost fine detail.
+At 32×32 after box averaging, mean absolute RGB differences fell to
+1.60 and 1.92. These two examples support testing TAEF2 for previews.
+Keep the original VAE for Quality finals. Two-step latents, intermediate
+steps and the TAEF2 encoder remain untested.
+
+Scratch sources, verifier, weights, images and logs are in
+`~/iris-lite-laptop/flux2-taef2.IoCyzW`. The prototype only supports
+512×512 decoding on the laptop and is separate from the shipping engine.
 
 ---
 
