@@ -13,6 +13,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Single-block INT8 projection split](#single-block-int8-projection-split)
 - [Transposed INT8 fused input weights](#transposed-int8-fused-input-weights)
 - [Transposed INT8 single-block output weights](#transposed-int8-single-block-output-weights)
+- [Host RAM during denoising](#host-ram-during-denoising)
 - [Dropped and superseded transformer trials](#dropped-and-superseded-transformer-trials)
 
 ---
@@ -596,6 +597,71 @@ reproduced the same PNG and still used the transposed fused input path
 for all 40 blocks. `make test` passed all three FLUX.2 cases with and
 without the expanded INT8 sidecar. Scripts, timings, and resource
 samples are in `~/iris-lite-laptop/flux2-output-gemm.g4OXEt`.
+
+---
+
+## Host RAM during denoising
+
+The hybrid FLUX.2 loader kept about 1 GiB of private copies of weights
+already present in the mapped Klein 4B checkpoint. This affected both the
+original BF16 and compact INT8 models. The shared input, output and
+modulation matrices remain in their original precision in both models.
+
+| Private weights in the previous hybrid loader | Size | New mmap behavior |
+|---|---:|---|
+| Image, context and output projections | 139.5 MiB | Use the mapped BF16 tensors directly on the hybrid GPU path. |
+| Extra BF16 copies of double and single modulation | 270 MiB | Remove the unused copies. |
+| Expanded FP32 double, single and final modulation | 612 MiB | Widen BF16 rows into the existing host workspace for FP32 matrix-vector products. |
+
+The CPU and hybrid paths project the activated timestep once for each
+stream per forward pass. Chained and separate single blocks share the
+same shift, scale and gate. The eager loader and native Metal modulation
+path retain FP32 weights. No checkpoint conversion is required.
+
+**Tile size affects rounding.** With four OpenBLAS 0.3.26 threads on this
+laptop, 256-row tiles changed individual FP32 results by up to 0.0000115
+in a replay and the four-step PNG by 5.77/255 mean absolute RGB error.
+At 512 rows (6 MiB for 3,072 input columns) the replay and the four-step
+PNG matched the untiled baseline byte for byte. Other BLAS implementations
+may use different reduction orders.
+
+MX330 under WSL, compact 6.87 GiB INT8 model, saved bookshop embedding,
+seed 56, four steps at 512×512. The baseline was `9031bfb`. Each column
+represents one process with no observed swap.
+
+| Metric | Before | Mapped weights |
+|---|---:|---:|
+| Peak process RSS | 5.46 GiB | 4.47 GiB |
+| Peak anonymous RSS during denoising | 1,568 MiB | 552 MiB |
+| Resident transformer file pages | 3,886 MiB | 3,886 MiB |
+| Transformer load | 3.4 s | 1.7 s |
+| Denoising | 38.38 s | 40.36 s |
+| VAE decode | 13.6 s | 16.6 s |
+| Total reported by CLI | 56.3 s | 59.4 s |
+
+The memory saving came from fewer private allocations. The same file
+pages remained resident at the peak. Even the unchanged VAE varied by
+3 seconds, so this pair alone cannot establish the speed impact.
+
+To isolate the compute cost, a CPU replay used the four actual modulation
+matrices and synthetic input vectors. After warmup, six pairs alternated
+the order of the pre-expanded and tiled paths. FP32 outputs matched byte
+for byte. The median paired overhead was 19.4 ms per forward pass, about
+0.08 s for four distilled steps. This estimate excludes model loading.
+
+All three fresh-prompt FLUX.2 `make test` PNGs matched the previous compact
+INT8 outputs byte for byte. Peak RSS fell from 5.49 to 4.50 GiB at 512×512,
+5.48 to 4.49 GiB for the 256×256 reference edit and 5.53 to 4.53 GiB at
+64×64. Neither suite used swap.
+
+The original BF16 model also produced identical PNGs with
+`IRIS_CUDA_SINGLE_CHAIN=0` (64×64, one step, same saved embedding).
+Peak anonymous RSS during denoising fell from 1,707 to 685 MiB. WSL
+showed some memory pressure and the resident model pages differed
+substantially between processes. Use this pair only to check the
+unchained path and private allocations.
+
+Archive in `~/iris-lite-laptop/flux2-denoise-ram.VUSxib`.
 
 ---
 

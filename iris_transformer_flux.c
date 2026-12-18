@@ -265,7 +265,8 @@ typedef struct iris_transformer_flux {
     single_block_t *single_blocks;
 
     /* Final layer */
-    float *final_norm_weight;       /* [hidden] (always f32) */
+    float *final_norm_weight;       /* [hidden * 2, hidden] */
+    uint16_t *final_norm_weight_bf16; /* borrowed from mmap */
     float *final_proj_weight;       /* [latent_channels, hidden] */
     uint16_t *final_proj_weight_bf16; /* [latent_channels, hidden] (bf16) */
 
@@ -533,6 +534,15 @@ static uint16_t *mmap_get_bf16(safetensors_file_t **files, int num_files, const 
         if (t && safetensor_is_bf16(t)) return safetensors_get_bf16_direct(files[f], t);
     }
     return NULL;
+}
+
+/* Keep a single representation. BF16 views live as long as the shards,
+ * while other formats need an owned FP32 conversion. */
+static int map_shared_weight(iris_transformer_flux_t *tf, const char *name, int use_bf16,
+                             float **f32, uint16_t **bf16) {
+    if (use_bf16) *bf16 = mmap_get_bf16(tf->sf_files, tf->num_sf_files, name);
+    if (!*bf16) *f32 = mmap_get_f32(tf->sf_files, tf->num_sf_files, name);
+    return *bf16 || *f32;
 }
 
 /* A compact checkpoint may keep attention in the source precision.
@@ -2507,7 +2517,7 @@ static void double_block_forward(float *img_hidden, float *txt_hidden,
  * Returns 1 if GPU path was used, 0 to fall back to CPU path.
  */
 static int single_block_forward_gpu(float *hidden, const single_block_t *block,
-                                    const float *t_emb, const float *adaln_weight,
+                                    const float *mod_params,
                                     const float *img_rope_cos, const float *img_rope_sin,
                                     const float *txt_rope_cos, const float *txt_rope_sin,
                                     int seq, int img_offset, iris_transformer_flux_t *tf) {
@@ -2521,21 +2531,10 @@ static int single_block_forward_gpu(float *hidden, const single_block_t *block,
     int mlp_hidden = tf->mlp_hidden;
     float eps = 1e-6f;
 
-    /* === Phase 1: AdaLN modulation (small, keep on CPU) === */
-    int mod_size = h_size * 3;
-    float *t_emb_silu = tf->t_emb_silu;
-    for (int i = 0; i < h_size; i++) {
-        float x = t_emb[i];
-        t_emb_silu[i] = x / (1.0f + expf(-x));
-    }
-    /* mod_params goes after fused_out in work2 buffer. Must match single_block_forward. */
     int fused_dim = h_size * 3 + mlp_hidden * 2;
-    float *mod_params = tf->work2 + seq * fused_dim;
-    iris_linear_nobias(mod_params, t_emb_silu, adaln_weight, 1, h_size, mod_size);
-
-    float *shift = mod_params;
-    float *scale = mod_params + h_size;
-    float *gate = mod_params + h_size * 2;
+    const float *shift = mod_params;
+    const float *scale = mod_params + h_size;
+    const float *gate = mod_params + h_size * 2;
 
     /* === Phase 2: Create GPU tensors and enter batch mode === */
     iris_gpu_batch_begin();
@@ -3594,18 +3593,12 @@ static int single_block_cuda(iris_transformer_flux_t *tf, const single_block_t *
     return iris_cuda_offload_single_block(out, &req);
 }
 
-static int single_blocks_cuda(float *state, const float *t_emb,
+static int single_blocks_cuda(float *state, const float *mod,
                               const float *img_cos, const float *img_sin,
                               const float *txt_cos, const float *txt_sin,
                               int seq, int txt_seq, iris_transformer_flux_t *tf) {
     if (tf->num_single_layers < 2 || !iris_cuda_offload_single_chain_available()) return 0;
-    const int hidden = tf->hidden_size, mlp = tf->mlp_hidden;
-    float *mod = tf->work2 + (size_t)seq * (3 * hidden + 2 * mlp);
-    for (int i = 0; i < hidden; i++) {
-        float x = t_emb[i];
-        tf->t_emb_silu[i] = x / (1.0f + expf(-x));
-    }
-    iris_linear_nobias(mod, tf->t_emb_silu, tf->adaln_single_weight, 1, hidden, 3 * hidden);
+    const int hidden = tf->hidden_size;
 
     /* Commit the result only when the full sequence succeeds, so a failed
      * chain can restart from the original host state. */
@@ -3635,7 +3628,7 @@ static int single_blocks_cuda(float *state, const float *t_emb,
  * MLP output is concatenated with the attention output before the output
  * projection -- this parallel attention+MLP design saves a serial step. */
 static void single_block_forward(float *hidden, const single_block_t *block,
-                                 const float *t_emb, const float *adaln_weight,
+                                 const float *mod_params,
                                  const float *img_rope_cos, const float *img_rope_sin,
                                  const float *txt_rope_cos, const float *txt_rope_sin,
                                  int seq, int img_offset, iris_transformer_flux_t *tf) {
@@ -3650,28 +3643,10 @@ static void single_block_forward(float *hidden, const single_block_t *block,
     int img_seq = seq - img_offset;  /* Number of image tokens */
     float eps = 1e-6f;
 
-    /* Compute AdaLN parameters (3: shift, scale, gate)
-     * adaln_weight is [hidden*3, hidden], t_emb is [hidden]
-     * FLUX applies SiLU to t_emb before the modulation projection
-     */
-    int mod_size = h_size * 3;
     double _t0 = prof_get_time();
-
-    /* Apply SiLU to t_emb for modulation - use pre-allocated buffer */
-    float *t_emb_silu = tf->t_emb_silu;
-    for (int i = 0; i < h_size; i++) {
-        float x = t_emb[i];
-        t_emb_silu[i] = x / (1.0f + expf(-x));
-    }
-
-    /* Use end of work2 for mod_params (3*hidden = 9216 floats)
-     * fused_out uses seq * fused_dim floats, place mod_params after */
-    float *mod_params = tf->work2 + seq * fused_dim;
-    iris_linear_nobias(mod_params, t_emb_silu, adaln_weight, 1, h_size, mod_size);
-
-    float *shift = mod_params;
-    float *scale = mod_params + h_size;
-    float *gate = mod_params + h_size * 2;
+    const float *shift = mod_params;
+    const float *scale = mod_params + h_size;
+    const float *gate = mod_params + h_size * 2;
 
     /* Norm */
     float *norm = tf->work1;
@@ -3802,7 +3777,29 @@ static void single_block_forward(float *hidden, const single_block_t *block,
     /* No free - using pre-allocated buffers */
 }
 
-static void single_blocks_forward(float *state, const float *t_emb,
+/* Project the activated timestep once per stream. Between block sequences
+ * work2 is idle. Expand only a tile of BF16 rows into it and keep the
+ * same FP32 dot products as the eager loader. */
+static void project_modulation(iris_transformer_flux_t *tf, float *out,
+                               const float *f32, const uint16_t *bf16, int rows) {
+    const int hidden = tf->hidden_size;
+    if (!bf16) {
+        iris_linear_nobias(out, tf->t_emb_silu, f32, 1, hidden, rows);
+        return;
+    }
+    /* With 3072 input columns, smaller tiles changed OpenBLAS's reduction
+     * order on the MX330 laptop. 512 rows match the untiled result. */
+    size_t capacity = tf->work_size / sizeof(float) / hidden;
+    int tile = capacity < 512 ? (int)capacity : 512;
+    for (int first = 0; first < rows; first += tile) {
+        int n = rows - first < tile ? rows - first : tile;
+        safetensors_copy_f32(tf->work2, bf16 + (size_t)first * hidden,
+                             DTYPE_BF16, (size_t)n * hidden);
+        iris_linear_nobias(out + first, tf->t_emb_silu, tf->work2, 1, hidden, n);
+    }
+}
+
+static void single_blocks_forward(float *state, const float *mod,
                                   const float *img_cos, const float *img_sin,
                                   const float *txt_cos, const float *txt_sin,
                                   int seq, int txt_seq, iris_transformer_flux_t *tf,
@@ -3812,7 +3809,7 @@ static void single_blocks_forward(float *state, const float *t_emb,
 #ifdef DEBUG_SINGLE_BLOCK
     if (with_references)
 #endif
-    if (single_blocks_cuda(state, t_emb, img_cos, img_sin, txt_cos, txt_sin, seq, txt_seq, tf))
+    if (single_blocks_cuda(state, mod, img_cos, img_sin, txt_cos, txt_sin, seq, txt_seq, tf))
         return;
 #endif
     for (int i = 0; i < tf->num_single_layers; i++) {
@@ -3821,10 +3818,10 @@ static void single_blocks_forward(float *state, const float *t_emb,
             load_single_block_weights(block, tf->sf_files, tf->num_sf_files, i, tf->use_bf16, tf->compact_weights != NULL);
 #ifdef USE_METAL
         if (tf->compact_weights || with_references ||
-            !single_block_forward_gpu(state, block, t_emb, tf->adaln_single_weight,
+            !single_block_forward_gpu(state, block, mod,
                                       img_cos, img_sin, txt_cos, txt_sin, seq, txt_seq, tf))
 #endif
-            single_block_forward(state, block, t_emb, tf->adaln_single_weight,
+            single_block_forward(state, block, mod,
                                  img_cos, img_sin, txt_cos, txt_sin, seq, txt_seq, tf);
         if (tf->use_mmap) free_single_block_weights(block);
         if (iris_substep_callback)
@@ -4397,10 +4394,10 @@ static float *flux_forward_internal(iris_transformer_flux_t *tf,
         float x = t_emb[j];
         tf->t_emb_silu[j] = x / (1.0f + expf(-x));
     }
-    iris_linear_nobias(tf->double_mod_img, tf->t_emb_silu, tf->adaln_double_img_weight,
-                       1, hidden, double_mod_size);
-    iris_linear_nobias(tf->double_mod_txt, tf->t_emb_silu, tf->adaln_double_txt_weight,
-                       1, hidden, double_mod_size);
+    project_modulation(tf, tf->double_mod_img, tf->adaln_double_img_weight,
+                       tf->adaln_double_img_weight_bf16, double_mod_size);
+    project_modulation(tf, tf->double_mod_txt, tf->adaln_double_txt_weight,
+                       tf->adaln_double_txt_weight_bf16, double_mod_size);
 
     for (int i = 0; i < tf->num_double_layers; i++) {
         if (tf->use_mmap && tf->double_blocks[i].img_q_weight == NULL
@@ -4429,6 +4426,11 @@ static float *flux_forward_internal(iris_transformer_flux_t *tf,
     /* Single-stream blocks */
     double single_start = tf_get_time_ms();
     int with_references = num_refs > 0;
+    /* All single blocks share shift, scale and gate, including any fallback
+     * from the chained path. The double blocks are done with this buffer. */
+    float *single_mod = tf->double_mod_img;
+    project_modulation(tf, single_mod, tf->adaln_single_weight,
+                       tf->adaln_single_weight_bf16, hidden * 3);
 
 #ifdef USE_METAL
     int gpu_chained_ok = 0;
@@ -4441,20 +4443,9 @@ static float *flux_forward_internal(iris_transformer_flux_t *tf,
             iris_gpu_tensor_set_persistent(concat_hidden_gpu, 1);
             gpu_chained_ok = 1;
 
-            /* Pre-compute AdaLN modulation ONCE for all 20 single blocks.
-             * t_emb and adaln_single_weight are the same for all blocks within a step,
-             * so the output (shift, scale, gate) is identical. Computing this 20x was wasteful. */
-            int mod_size = hidden * 3;
-            for (int j = 0; j < hidden; j++) {
-                float x = t_emb[j];
-                tf->t_emb_silu[j] = x / (1.0f + expf(-x));
-            }
-            int fused_dim = hidden * 3 + tf->mlp_hidden * 2;
-            float *mod_params = tf->work2 + total_seq * fused_dim;  /* Place after fused_out buffer */
-            iris_linear_nobias(mod_params, tf->t_emb_silu, tf->adaln_single_weight, 1, hidden, mod_size);
-            float *precomputed_shift = mod_params;
-            float *precomputed_scale = mod_params + hidden;
-            float *precomputed_gate = mod_params + hidden * 2;
+            float *precomputed_shift = single_mod;
+            float *precomputed_scale = single_mod + hidden;
+            float *precomputed_gate = single_mod + hidden * 2;
 
             /* Start batch mode OUTSIDE the loop so all 20 blocks share the same
              * command buffer. This eliminates the sync between blocks. */
@@ -4502,7 +4493,7 @@ static float *flux_forward_internal(iris_transformer_flux_t *tf,
     /* Fall back to per-block GPU/CPU path if f32 chained path failed */
     if (!gpu_chained_ok) {
 #endif
-        single_blocks_forward(concat_hidden, t_emb, img_rope_cos, img_rope_sin,
+        single_blocks_forward(concat_hidden, single_mod, img_rope_cos, img_rope_sin,
                               txt_rope_cos, txt_rope_sin, total_seq, txt_seq, tf, with_references);
 #ifdef USE_METAL
     }
@@ -4522,13 +4513,9 @@ static float *flux_forward_internal(iris_transformer_flux_t *tf,
 
     /* Final layer: AdaLN modulation -> project to latent channels */
     double final_start = tf_get_time_ms();
-    for (int i = 0; i < hidden; i++) {
-        float x = t_emb[i];
-        tf->t_emb_silu[i] = x / (1.0f + expf(-x));
-    }
-
     float *final_mod = tf->double_mod_img;
-    iris_linear_nobias(final_mod, tf->t_emb_silu, tf->final_norm_weight, 1, hidden, hidden * 2);
+    project_modulation(tf, final_mod, tf->final_norm_weight,
+                       tf->final_norm_weight_bf16, hidden * 2);
 
     float *final_scale = final_mod;
     float *final_shift = final_mod + hidden;
@@ -4797,8 +4784,10 @@ void iris_transformer_free_flux(iris_transformer_flux_t *tf) {
 
     free(tf->img_in_weight);
     free(tf->txt_in_weight);
-    free(tf->img_in_weight_bf16);
-    free(tf->txt_in_weight_bf16);
+    if (!tf->use_mmap) {
+        free(tf->img_in_weight_bf16);
+        free(tf->txt_in_weight_bf16);
+    }
     free(tf->time_embed.fc1_weight);
     free(tf->time_embed.fc2_weight);
 
@@ -4860,7 +4849,7 @@ void iris_transformer_free_flux(iris_transformer_flux_t *tf) {
 
     free(tf->final_norm_weight);
     free(tf->final_proj_weight);
-    free(tf->final_proj_weight_bf16);
+    if (!tf->use_mmap) free(tf->final_proj_weight_bf16);
     free(tf->rope_freqs);
     free(tf->img_hidden);
     free(tf->txt_hidden);
@@ -4869,9 +4858,6 @@ void iris_transformer_free_flux(iris_transformer_flux_t *tf) {
     free(tf->adaln_double_img_weight);
     free(tf->adaln_double_txt_weight);
     free(tf->adaln_single_weight);
-    free(tf->adaln_double_img_weight_bf16);
-    free(tf->adaln_double_txt_weight_bf16);
-    free(tf->adaln_single_weight_bf16);
 
     /* Free attention workspace buffers */
     free(tf->attn_q_t);
@@ -5403,12 +5389,28 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char 
     safetensors_file_t **files = tf->sf_files;
     int num_files = tf->num_sf_files;
 
-    /* Input projections - always load (small) */
-    tf->img_in_weight = get_sf_tensor_tf(files, num_files, "x_embedder.weight");
-    tf->txt_in_weight = get_sf_tensor_tf(files, num_files, "context_embedder.weight");
-    if (tf->use_bf16) {
-        tf->img_in_weight_bf16 = get_sf_tensor_bf16(files, num_files, "x_embedder.weight");
-        tf->txt_in_weight_bf16 = get_sf_tensor_bf16(files, num_files, "context_embedder.weight");
+    /* Metal's native BF16 pipeline consumes pre-expanded modulation weights. */
+#ifdef USE_METAL
+    const int map_modulation = 0;
+#else
+    const int map_modulation = 1;
+#endif
+    if (!map_shared_weight(tf, "x_embedder.weight", tf->use_bf16,
+                           &tf->img_in_weight, &tf->img_in_weight_bf16) ||
+        !map_shared_weight(tf, "context_embedder.weight", tf->use_bf16,
+                           &tf->txt_in_weight, &tf->txt_in_weight_bf16) ||
+        !map_shared_weight(tf, "proj_out.weight", tf->use_bf16,
+                           &tf->final_proj_weight, &tf->final_proj_weight_bf16) ||
+        !map_shared_weight(tf, "double_stream_modulation_img.linear.weight", map_modulation,
+                           &tf->adaln_double_img_weight, &tf->adaln_double_img_weight_bf16) ||
+        !map_shared_weight(tf, "double_stream_modulation_txt.linear.weight", map_modulation,
+                           &tf->adaln_double_txt_weight, &tf->adaln_double_txt_weight_bf16) ||
+        !map_shared_weight(tf, "single_stream_modulation.linear.weight", map_modulation,
+                           &tf->adaln_single_weight, &tf->adaln_single_weight_bf16) ||
+        !map_shared_weight(tf, "norm_out.linear.weight", map_modulation,
+                           &tf->final_norm_weight, &tf->final_norm_weight_bf16)) {
+        iris_transformer_free_flux(tf);
+        return NULL;
     }
 
     /* Time embedding - always load (small) */
@@ -5418,31 +5420,8 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char 
     tf->time_embed.fc2_weight = get_sf_tensor_tf(files, num_files,
         "time_guidance_embed.timestep_embedder.linear_2.weight");
 
-    /* Modulation weights - always load */
-    tf->adaln_double_img_weight = get_sf_tensor_tf(files, num_files,
-        "double_stream_modulation_img.linear.weight");
-    tf->adaln_double_txt_weight = get_sf_tensor_tf(files, num_files,
-        "double_stream_modulation_txt.linear.weight");
-    tf->adaln_single_weight = get_sf_tensor_tf(files, num_files,
-        "single_stream_modulation.linear.weight");
-    if (tf->use_bf16) {
-        tf->adaln_double_img_weight_bf16 = get_sf_tensor_bf16(files, num_files,
-            "double_stream_modulation_img.linear.weight");
-        tf->adaln_double_txt_weight_bf16 = get_sf_tensor_bf16(files, num_files,
-            "double_stream_modulation_txt.linear.weight");
-        tf->adaln_single_weight_bf16 = get_sf_tensor_bf16(files, num_files,
-            "single_stream_modulation.linear.weight");
-    }
-
     /* Single-block weights are loaded on demand. */
     tf->single_blocks = calloc(tf->num_single_layers, sizeof(single_block_t));
-
-    /* Final layer - always load (small) */
-    tf->final_norm_weight = get_sf_tensor_tf(files, num_files, "norm_out.linear.weight");
-    tf->final_proj_weight = get_sf_tensor_tf(files, num_files, "proj_out.weight");
-    if (tf->use_bf16) {
-        tf->final_proj_weight_bf16 = get_sf_tensor_bf16(files, num_files, "proj_out.weight");
-    }
 
     /* Precompute RoPE frequencies */
     tf->rope_freqs = malloc(tf->max_seq_len * tf->head_dim * sizeof(float));

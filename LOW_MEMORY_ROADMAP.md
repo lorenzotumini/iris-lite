@@ -41,6 +41,7 @@ allow them.
 | **Double blocks — within-block residency** | Default | Default (INT8 MLP, BF16 or INT8 attention weights) | No | Yes | Yes | Enabled when workspace fits · [Double blocks](docs/block-residency-and-chaining.md#within-block-activation-residency--double-blocks) |
 | **Double blocks — across-block chaining** | Scratch | Scratch | — | Scratch | Scratch (INT8) | Median four-step estimates were 0.24 s FP32 and 0.44 s INT8 on the MX330 · [Double-block chaining](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks) |
 | **Double-to-single transition** | Host handoff | Host handoff | — | Yes | Yes | The host concatenates the text and image states before the single blocks. |
+| **Mapped shared projections and tiled AdaLN modulation** | Default with mmap | Default with mmap | Untested | Yes | Yes | Single blocks share one modulation projection per forward pass. [Denoising RAM](docs/block-residency-and-chaining.md#host-ram-during-denoising) |
 | **Tiled GPU attention & joint attention** | Default | Default (FP32) | FP32 single-block attention in scratch | Yes | Yes | Head-major Q/K and long-sequence tuning on SM 6.1 · [Attention](docs/block-residency-and-chaining.md#pascal-fp32-attention-tuning) |
 | **Transformer weight quantization (single in/out + double MLP)** | Baseline | Compact checkpoint or sidecar (60 matrices) | Scratch single-block only | Yes | Yes | `iris-quantize --compact` · [Compact INT8](docs/quantization.md#compact-int8-checkpoint) |
 | **Double-block attention projections (Q/K/V/out)** | BF16→FP32 | Optional INT8→FP32 in compact models | Not yet | Yes | Yes | `iris-quantize --compact-attention` adds 40 matrices · [Measurements](docs/quantization.md#int8-double-block-attention-weights) |
@@ -74,7 +75,10 @@ bring the complete model to 6.87 GiB. With this model, [releasing mapped
 pages and bounding VAE scratch](docs/encoder-and-vae.md#host-ram-during-final-decode)
 lowered peak process RSS from 7.36 to 5.46 GiB across two 512×512
 one-step generations with a saved embedding. Denoising now sets the peak.
-The four-step 512×512 test with a fresh prompt peaked at 5.49 GiB.
+[Mapping the shared transformer weights](docs/block-residency-and-chaining.md#host-ram-during-denoising)
+then lowered the four-step 512×512 saved-embedding peak from 5.46 to
+4.47 GiB. Anonymous memory during denoising fell by 1,016 MiB. With a
+fresh prompt, the four-step 512×512 test peaked at **4.50 GiB**.
 Check system memory pressure and paging on a low-RAM machine before
 estimating minimum system RAM.
 
