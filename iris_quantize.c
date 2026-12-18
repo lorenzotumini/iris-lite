@@ -100,20 +100,20 @@ static int write_weights(FILE *out, safetensors_file_t **files, int file_count,
     FILE *json = open_memstream(&header, &size);
     if (!json) return 0;
     size_t offset = compact ? 0 : (size_t)file_count * sizeof(files[0]->file_id);
-    const char *separator = compact ? "" : ",";
     fputc('{', json);
-    if (!compact)
+    if (compact)
+        fputs("\"__metadata__\":{\"modification\":\"Repacked by Iris Lite with per-row INT8 weights and FP32 scales.\"}", json);
+    else
         fprintf(json, "\"%s\":{\"dtype\":\"I64\",\"shape\":[%d,%d],\"data_offsets\":[0,%zu]}",
                 IRIS_INT8_SOURCE_TENSOR, file_count, SAFETENSORS_FILE_ID_WORDS, offset);
     for (size_t i = 0; i < count; i++) {
         const safetensor_t *t = weights[i].tensor;
         size_t rows = t->shape[0], cols = t->shape[1];
         size_t end = offset + rows * cols;
-        fprintf(json, "%s\"%s\":{\"dtype\":\"I8\",\"shape\":[%zu,%zu],\"data_offsets\":[%zu,%zu]}"
+        fprintf(json, ",\"%s\":{\"dtype\":\"I8\",\"shape\":[%zu,%zu],\"data_offsets\":[%zu,%zu]}"
                       ",\"%s.scale\":{\"dtype\":\"F32\",\"shape\":[%zu],\"data_offsets\":[%zu,%zu]}",
-                separator, t->name, rows, cols, offset, end,
+                t->name, rows, cols, offset, end,
                 t->name, rows, end, end + rows * sizeof(float));
-        separator = ",";
         offset = end + rows * sizeof(float);
     }
     for (size_t i = 0; i < original_count; i++) {

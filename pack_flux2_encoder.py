@@ -91,6 +91,8 @@ def pack_encoder(source, destination, int8=False):
     if config["model_type"] != "qwen3" or config["num_hidden_layers"] < FLUX2_LAYERS:
         raise ValueError("Expected a FLUX.2 Klein Qwen3 encoder")
     config["num_hidden_layers"] = FLUX2_LAYERS
+    if int8:
+        config["_iris_lite"] = f"Packed the first {FLUX2_LAYERS} Qwen3 layers with INT8 projections and token embeddings."
     if "layer_types" in config:
         config["layer_types"] = config["layer_types"][:FLUX2_LAYERS]
     if "max_window_layers" in config:

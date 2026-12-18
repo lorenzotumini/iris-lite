@@ -2,6 +2,7 @@
 
 This document covers weight quantization experiments on the MX330 laptop for FLUX.2 Klein 4B, comparing Iris Lite INT8 sidecars, `stable-diffusion.cpp` GGUF models, and 4-bit (`Q4_K`) kernels.
 
+- [Iris Lite Quality v1](#iris-lite-quality-v1)
 - [INT8 single-block projections](#int8-single-block-projections)
 - [INT8 double-block MLP projections (`--double-mlp`)](#int8-double-block-mlp-projections)
 - [Compact INT8 checkpoint](#compact-int8-checkpoint)
@@ -14,6 +15,34 @@ This document covers weight quantization experiments on the MX330 laptop for FLU
 - [Fixed-precision VRAM controls (residency vs. lower-bit weights)](#fixed-precision-vram-controls)
 - [Full-size 4-bit MLP projection microbenchmark](#full-size-4-bit-mlp-projection-microbenchmark)
 - [Q4_K placement in within-block resident single blocks](#q4_k-placement-in-within-block-resident-single-blocks)
+
+---
+
+## Iris Lite Quality v1
+
+The [standalone release recipe](quality.md) freezes the 6.87 GiB compact
+INT8 model. The [6.48 GiB mixed trial](#fused-int8-single-blocks-with-q5_k-double-blocks-and-q6_k-qwen3)
+showed no clear wall-time advantage and altered the violin geometry on
+one seed. Quality v1 keeps the fused INT8 single-block inputs and the
+INT8 double-block MLP, attention and Qwen3 projections. The original
+VAE and tokenizer are included.
+
+The release packer verified the upstream files and built a 19-file
+directory from the BF16 source. The two packed Safetensors files include
+modification notices. Their tensor descriptors and payload bytes matched
+the compact INT8 prototype exactly, including all 190 encoder and 100
+transformer quantized matrices and their scales. The three FLUX.2
+`make test` PNGs also matched byte for byte with engine `5ea4f20`.
+Tests covered 64×64 and 512×512 generation and the 256×256 reference edit.
+
+A fresh-prompt comparison used seed 318, four steps and 384×384 with
+each model's own text encoder. The prompt was “A red enamel kettle with
+a curved black handle and a short silver spout beside a blue ceramic mug
+on a wooden kitchen table, morning light through a window, editorial
+photograph”. Both the original BF16 and Quality images showed a kettle
+with two spouts. The composition remained similar, with small differences
+in shape and lighting. This single example illustrates a shared limitation.
+The comparison and packaging logs are in `~/iris-lite-laptop/quality-check.WUEx3l`.
 
 ---
 

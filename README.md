@@ -47,7 +47,9 @@ After building, download the checkpoint and try a 256×256 image. Allow about 16
 
 The Python downloader is also available with `python -m pip install huggingface_hub` followed by `python download_model.py 4b`. Use `./iris --help` for CLI options. Start at a small resolution if memory is tight, then increase it as your system allows. Leave memory mapping enabled to reduce pressure on system RAM.
 
-See [Model Download](#model-download) for the other checkpoints.
+For the smaller standalone **Iris Lite Quality v1** checkpoint (6.87 GiB),
+see [Quality setup](docs/quality.md). See [Model Download](#model-download)
+for the other checkpoints.
 
 ## Example Output
 
@@ -306,6 +308,26 @@ The hybrid build keeps activations on the GPU across consecutive single blocks b
 | `IRIS_CUDA_INT8_WEIGHTS` | Selects an optional INT8 sidecar. See [Quantization](#quantization). |
 
 ### Quantization
+
+**Iris Lite Quality v1** is the recommended compact recipe for distilled
+FLUX.2 Klein 4B. It includes the INT8 Qwen3 encoder, 100 INT8 transformer
+projections, original tokenizer and VAE. If you have the prebuilt folder,
+use `./iris -d iris-lite-quality` with the usual generation options. No
+sidecar or original model is required for inference.
+
+To reproduce the release from the original Klein 4B directory on Linux or WSL:
+
+```bash
+make iris-quantize
+python3 pack_flux2_quality.py ./flux-klein-4b ./iris-lite-quality
+(cd iris-lite-quality && sha256sum -c SHA256SUMS)
+```
+
+See the [source revision and release procedure](docs/quality.md) and
+[model card](models/quality/README.md). The following options are useful
+for comparing individual quantization choices.
+
+#### Compact transformer with a BF16 encoder
 
 The compact INT8 checkpoint stores quantized projections and their scales
 alongside the remaining BF16 weights in the transformer Safetensors file.

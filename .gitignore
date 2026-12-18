@@ -7,6 +7,7 @@ flux
 /iris-quantize
 
 # Model weights (large files)
+/iris-lite-quality/
 flux-klein-*/
 flux-3-klein*/
 zimage-*/

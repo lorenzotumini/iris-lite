@@ -84,15 +84,16 @@ estimating minimum system RAM.
 
 ## FLUX.2 Klein 4B model releases
 
-Ship two self-contained model directories with the same `iris -d` entry
-point. Use the current compact INT8 checkpoint as the comparison baseline
-until the mixed-precision candidates pass evaluation. Retire the experimental
-sidecar workflow when the replacements are ready.
+Use two self-contained model directories with the same `iris -d` entry
+point. [Iris Lite Quality v1](docs/quality.md) is the frozen comparison
+baseline. The local packer produces the complete model, license, model
+card and checksums. Verify a private Hub download before public release.
+Keep sidecars for existing users while transitioning to standalone models.
 
-| Planned model | Target download | Starting recipe |
+| Model | Size | Recipe and status |
 |---|---:|---|
-| Iris Lite Quality | Flexible | Keep fused INT8 single blocks. Compare the 6.87 GiB INT8 baseline, 6.70 GiB Q5_K double-block candidate and [6.48 GiB mixed candidate](docs/quantization.md#fused-int8-single-blocks-with-q5_k-double-blocks-and-q6_k-qwen3) on quality, peak RAM and fresh-prompt latency. |
-| Iris Lite Small | 4.5–5 GiB | Try Q4_K across more MLPs and restore precision in sensitive layers. Evaluate on low-RAM laptops and for two- and three-step previews. |
+| Iris Lite Quality v1 | 6.87 GiB | Compact INT8 Qwen3 and 100 INT8 transformer projections, including double-block attention. Original tokenizer and VAE. [Release checks](docs/quantization.md#iris-lite-quality-v1) |
+| Iris Lite Small | 4.5–5 GiB target | Try Q4_K across more MLPs and restore precision in sensitive layers. Evaluate on low-RAM laptops and compare two- and three-step previews with Quality compositions. |
 
 The [first calibrated candidate](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights)
 reached an estimated 6.50 GiB. In the [shared-workspace benchmark](docs/quantization.md#shared-cuda-workspace-for-mixed-mlp-projections),
