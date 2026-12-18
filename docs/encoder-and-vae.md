@@ -8,6 +8,7 @@ This document covers the MX330 experiments outside the FLUX.2 transformer denois
 - [Q6_K gate and up weights in Qwen3](#q6_k-gate-and-up-weights-in-qwen3)
 - [Qwen3 projection profile (MLP chaining dropped)](#qwen3-projection-profile-mlp-chaining-dropped)
 - [Tiled FP32 VAE decode](#tiled-fp32-vae-decode)
+- [Host RAM during final decode](#host-ram-during-final-decode)
 - [Chained FP32 VAE residual blocks (Dropped)](#chained-fp32-vae-residual-blocks-dropped)
 
 ---
@@ -250,6 +251,50 @@ Isolated decode of the saved 512×512 apple latent (4 OpenBLAS threads, CPU/GPU/
 | CPU | 29.56 s | 2.39 GiB | 47 MiB |
 
 Average decode time fell by **69%** (31 offloaded convolutions, 550.3 MiB explicit workspace, 11 of 786,432 RGB values differed by 1/255). Full 512×512 generation fell from 161.75–164.60 s (29.0–32.3 s decode) to 146.92 s (10.5 s decode).
+
+---
+
+## Host RAM during final decode
+
+The original 512×512 decode added 1.91 GiB of anonymous memory while
+3.79 GiB of transformer pages remained mapped and resident. The final
+128-channel to RGB convolution alone built a 1,023.75 MiB temporary matrix.
+
+On Linux, the CPU and hybrid FLUX.2 samplers now call `madvise(MADV_DONTNEED)`
+on the read-only transformer shards and optional INT8 sidecar after the
+last step. The next image can reuse the transformer. Linux may retain
+file data in its reclaimable page cache. Each host VAE pass allocates
+scratch for its image dimensions and frees it on return, including
+reference encoding. BLAS convolutions with three output channels use
+a 32 MiB tile budget. The hybrid GPU convolution schedule is unchanged.
+
+MX330 under WSL, four OpenBLAS threads, 6.87 GiB compact INT8 model,
+saved bookshop embedding, seed 56, one step at 512×512. Each process
+generated the same image twice with one context. Process high-water
+marks came from `/proc`, with sampled RSS by phase. No process swapped.
+
+| Version | Peak through first image | Peak through both images | Second transformer load | Decode times |
+|---|---:|---:|---:|---:|
+| Before (`8afd9f9`) | 7.36 GiB | 7.36 GiB | None | 14.8 / 15.5 s |
+| Unload transformer only | 5.46 GiB | 6.36 GiB | 1.4 s | 16.9 / 15.7 s |
+| Release mapped pages and bound VAE scratch | 5.46 GiB | 5.46 GiB | None | 13.4 / 13.2 s |
+
+With the combined changes, denoising set the peak. Decode reached
+2.63 GiB RSS and peak anonymous RSS across both images fell from
+3.43 to 2.49 GiB. All PNGs matched byte for byte. Sampling gaps reached
+0.74 s, so the timings give only a rough comparison.
+
+All three FLUX.2 `make test` PNGs matched the archived compact INT8
+outputs byte for byte. With fresh prompts, peak RSS reached 5.49 GiB
+in the four-step 512×512 test, 5.48 GiB in the 256×256 reference edit,
+and 5.53 GiB in the 64×64 test. No swap was observed. A CPU check with
+AddressSanitizer and UndefinedBehaviorSanitizer reused one VAE for
+three encode/decode pairs of different sizes, including rectangular inputs.
+
+An isolated 512×512 FP32 RGB convolution on deterministic synthetic
+inputs ran in 1.25 / 0.61 / 0.72 / 1.04 s in original, tiled, tiled,
+original order. Peak RSS fell by about 992 MiB. All FP32 outputs matched
+byte for byte. Archive in `~/iris-lite-laptop/flux2-ram-cycle.bqCcla`.
 
 ---
 

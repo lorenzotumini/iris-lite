@@ -49,6 +49,7 @@ allow them.
 | **Qwen3 INT8 weights** | Optional | Optional | Independent | Yes | Yes | `pack_flux2_encoder.py --int8` quantizes the token table and 189 projections. Hybrid CUDA uses FP32 activations and GEMMs. [Encoder measurements](docs/encoder-and-vae.md#int8-qwen3-weights) |
 | **CLI exact embeddings (`-e`)** | Supported | Supported | Used in scratch | Yes | — | Saved about 14 s in the apple run · [Encoder](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
 | **VAE decoder — tiled 3×3 GPU convolutions** | Default | Default (FP32) | Same decoder | Yes | Yes | `IRIS_CUDA_VAE=0` disables · [VAE](docs/encoder-and-vae.md#tiled-fp32-vae-decode) |
+| **Host RAM during decode** | Default | Default | Untested | Yes | Yes | Linux drops resident transformer pages after sampling. VAE scratch lasts one pass and RGB convolution uses 32 MiB tiles. [Measurements](docs/encoder-and-vae.md#host-ram-during-final-decode) |
 
 ## Current bottlenecks on the MX330 baseline
 
@@ -69,10 +70,13 @@ embedding rows lowered peak process RSS during prompt encoding from 7.93
 to 5.79 GiB on the original shards. [INT8 Qwen3](docs/encoder-and-vae.md#int8-qwen3-weights)
 brings the complete model to 7.22 GiB and encoder peak RSS to about
 3.21 GiB. [INT8 double-block attention weights](docs/quantization.md#int8-double-block-attention-weights)
-bring the complete model to 6.87 GiB. The image tests peaked at 6.14 GiB
-RSS with some WSL swap activity, which complicates comparison with the
-previous 7.72 GiB peak.
-Profile memory during denoising and decode before estimating minimum system RAM.
+bring the complete model to 6.87 GiB. With this model, [releasing mapped
+pages and bounding VAE scratch](docs/encoder-and-vae.md#host-ram-during-final-decode)
+lowered peak process RSS from 7.36 to 5.46 GiB across two 512×512
+one-step generations with a saved embedding. Denoising now sets the peak.
+The four-step 512×512 test with a fresh prompt peaked at 5.49 GiB.
+Check system memory pressure and paging on a low-RAM machine before
+estimating minimum system RAM.
 
 ## FLUX.2 Klein 4B model releases
 

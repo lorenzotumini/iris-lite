@@ -390,7 +390,10 @@ void iris_conv2d(float *out, const float *in, const float *weight, const float *
 #ifdef USE_BLAS
     /* im2col + BLAS optimization with tiling for large convolutions */
     size_t col_size = (size_t)in_ch * kH * kW * outH * outW;
-    size_t max_col_size = (size_t)256 * 1024 * 1024;  /* 1GB limit */
+    /* The final RGB projection has very little reuse per column. Stream
+     * smaller tiles instead of materializing up to 1 GiB for three rows. */
+    size_t max_col_bytes = (out_ch == 3 ? 32u : 1024u) * 1024 * 1024;
+    size_t max_col_size = max_col_bytes / sizeof(float);
 
     /* For large convolutions, process in row tiles */
     int tile_rows = outH;

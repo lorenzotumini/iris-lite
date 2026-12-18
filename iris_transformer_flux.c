@@ -27,6 +27,9 @@
 #include <math.h>
 #include <time.h>
 #include <sys/time.h>
+#if defined(__linux__) && !defined(IRIS_DEV)
+#include <sys/mman.h>
+#endif
 
 /* External timing counters from iris_sample.c */
 extern double iris_timing_transformer_total;
@@ -742,16 +745,31 @@ static void free_single_block_weights(single_block_t *b) {
     b->proj_mlp_weight_bf16 = NULL;
 }
 
-/* Free cached mmap weights for all blocks.
- * Called after denoising completes to release memory held across steps. */
-void iris_transformer_free_mmap_cache_flux(iris_transformer_flux_t *tf) {
-    if (!tf || !tf->use_mmap) return;
+static void free_mmap_blocks(iris_transformer_flux_t *tf) {
     if (tf->double_blocks)
         for (int i = 0; i < tf->num_double_layers; i++)
             free_double_block_weights(&tf->double_blocks[i]);
     if (tf->single_blocks)
         for (int i = 0; i < tf->num_single_layers; i++)
             free_single_block_weights(&tf->single_blocks[i]);
+}
+
+/* Sampling is complete. Keep the transformer and its read-only mappings
+ * usable for the next image, but drop resident pages before VAE decode.
+ * The kernel can keep the file data in its reclaimable page cache. */
+void iris_transformer_free_mmap_cache_flux(iris_transformer_flux_t *tf) {
+    if (!tf || !tf->use_mmap) return;
+    free_mmap_blocks(tf);
+#if defined(__linux__) && !defined(IRIS_DEV)
+    for (int i = 0; i < tf->num_sf_files; i++) {
+        safetensors_file_t *sf = tf->sf_files[i];
+        madvise(sf->data, sf->file_size, MADV_DONTNEED);
+    }
+#ifdef USE_CUDA_OFFLOAD
+    safetensors_file_t *sidecar = tf->int8_weights;
+    if (sidecar) madvise(sidecar->data, sidecar->file_size, MADV_DONTNEED);
+#endif
+#endif
 }
 
 #ifdef USE_METAL
@@ -4774,7 +4792,7 @@ void iris_transformer_free_flux(iris_transformer_flux_t *tf) {
      * NOT be freed. Clean up any cached block weights first, then only NULL
      * the bf16 pointers (don't free them). */
     if (tf->use_mmap) {
-        iris_transformer_free_mmap_cache_flux(tf);
+        free_mmap_blocks(tf);
     }
 
     free(tf->img_in_weight);

@@ -122,10 +122,9 @@ typedef struct iris_vae {
     float *post_quant_conv_weight;  /* [z_ch, z_ch, 1, 1] - decoder */
     float *post_quant_conv_bias;    /* [z_ch] */
 
-    /* Working memory (allocated for max image size) */
+    /* Host scratch for one encode or decode */
     int max_h, max_w;
     float *work1, *work2, *work3;
-    size_t work_size;
 
     /* Device copy of the decoder (CUDA / ROCm), NULL until first used */
     struct vae_dev *dev;
@@ -141,6 +140,33 @@ static float *vae_encode_dev(iris_vae_t *vae, const float *img, int H, int W,
 /* ========================================================================
  * Helper Functions
  * ======================================================================== */
+
+static void vae_free_work(iris_vae_t *vae) {
+    free(vae->work1);
+    free(vae->work2);
+    free(vae->work3);
+    vae->work1 = vae->work2 = vae->work3 = NULL;
+}
+
+/* CPU and hybrid passes can touch hundreds of MiB of scratch. Keep that
+ * storage local to each pass so it doesn't overlap the next denoise. */
+static int vae_alloc_work(iris_vae_t *vae, int batch, int h, int w) {
+    if (h <= 0 || h > vae->max_h || w <= 0 || w > vae->max_w ||
+        batch <= 0 || vae->base_channels <= 0) return 0;
+    /* At full resolution the last upsample has 2x base channels, and
+     * the following residual needs 2x input + 1x output in work3.
+     * Keep the 4x bound, scaled to this image instead of the model limit. */
+    size_t pixels = (size_t)h * w;
+    size_t stride = 4 * sizeof(float) * vae->base_channels;
+    if (pixels > SIZE_MAX / stride / batch) return 0;
+    size_t bytes = pixels * stride * batch;
+    vae->work1 = malloc(bytes);
+    vae->work2 = malloc(bytes);
+    vae->work3 = malloc(bytes);
+    if (vae->work1 && vae->work2 && vae->work3) return 1;
+    vae_free_work(vae);
+    return 0;
+}
 
 static void vae_conv2d(float *out, const float *in,
                        const float *weight, const float *bias,
@@ -428,6 +454,7 @@ float *iris_vae_encode(iris_vae_t *vae, const float *img,
     }
 #endif
 
+    if (!vae_alloc_work(vae, batch, H, W)) return NULL;
     int ch_mult[4] = {1, 2, 4, 4};
     float *x = vae->work1;
     float *work = vae->work2;
@@ -484,6 +511,7 @@ float *iris_vae_encode(iris_vae_t *vae, const float *img,
         iris_vae_progress_callback(progress++, total_blocks);
     if (attnblock_forward(x, work, &vae->enc_mid_attn, vae->work3,
                           batch, cur_h, cur_w, vae->num_groups, vae->eps) < 0) {
+        vae_free_work(vae);
         return NULL;  /* OOM in attention */
     }
     if (iris_vae_progress_callback)
@@ -511,7 +539,9 @@ float *iris_vae_encode(iris_vae_t *vae, const float *img,
         iris_copy(x, work, batch * z_ch * cur_h * cur_w);
     }
 
-    return vae_finish_latent(vae, x, batch, cur_h, cur_w, out_h, out_w);
+    float *latent = vae_finish_latent(vae, x, batch, cur_h, cur_w, out_h, out_w);
+    vae_free_work(vae);
+    return latent;
 }
 
 /* ========================================================================
@@ -1355,14 +1385,6 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
     (void)release_memory;
     (void)opaque;
 #endif
-#ifdef USE_METAL
-    /* Try GPU-resident path first (eliminates CPU<->GPU round-trips per conv) */
-    if (iris_metal_available()) {
-        iris_image *gpu_result = vae_decode_gpu(vae, latent, batch, latent_h, latent_w);
-        if (gpu_result) return gpu_result;
-        /* Fall through to CPU path on failure */
-    }
-#endif
 #ifdef VAE_DEV
     if (iris_dev_available() && batch == 1) {
         iris_image *gpu_result = vae_decode_dev(vae, latent, latent_h, latent_w);
@@ -1372,6 +1394,20 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
             vdev_free_buffers(vae->dev);
         if (gpu_result) return gpu_result;
         fprintf(stderr, "VAE: GPU decode failed, using the CPU\n");
+    }
+#endif
+
+    if (latent_h <= 0 || latent_h > vae->max_h / 16 ||
+        latent_w <= 0 || latent_w > vae->max_w / 16 ||
+        !vae_alloc_work(vae, batch, latent_h * 16, latent_w * 16)) return NULL;
+#ifdef USE_METAL
+    /* Metal also uses the host buffers for latent preparation and attention. */
+    if (iris_metal_available()) {
+        iris_image *gpu_result = vae_decode_gpu(vae, latent, batch, latent_h, latent_w);
+        if (gpu_result) {
+            vae_free_work(vae);
+            return gpu_result;
+        }
     }
 #endif
 
@@ -1418,6 +1454,7 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
         iris_vae_progress_callback(progress++, total_blocks);
     if (attnblock_forward(x, work, &vae->dec_mid_attn, vae->work3,
                           batch, cur_h, cur_w, vae->num_groups, vae->eps) < 0) {
+        vae_free_work(vae);
         return NULL;  /* OOM in attention */
     }
     if (iris_vae_progress_callback)
@@ -1479,7 +1516,10 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
     int W = cur_w;
 
     iris_image *img = iris_image_create(W, H, 3);
-    if (!img) return NULL;
+    if (!img) {
+        vae_free_work(vae);
+        return NULL;
+    }
 
     /* Denormalize from [-1, 1] to [0, 255] and convert to uint8 */
     for (int y = 0; y < H; y++) {
@@ -1495,6 +1535,7 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
         }
     }
 
+    vae_free_work(vae);
     return img;
 }
 
@@ -1685,16 +1726,6 @@ iris_vae_t *iris_vae_load(FILE *f) {
     vae->bn_mean = read_floats(f, vae->latent_channels);
     vae->bn_var = read_floats(f, vae->latent_channels);
 
-    /* Allocate working memory */
-    size_t max_spatial = (size_t)vae->max_h * vae->max_w;
-    size_t max_channels = mid_ch;  /* 512 */
-    vae->work_size = 4 * max_channels * max_spatial * sizeof(float);
-    vae->work1 = (float *)malloc(vae->work_size);
-    vae->work2 = (float *)malloc(vae->work_size);
-    vae->work3 = (float *)malloc(vae->work_size);
-
-    if (!vae->work1 || !vae->work2 || !vae->work3) goto error;
-
     return vae;
 
 error:
@@ -1766,9 +1797,7 @@ void iris_vae_free(iris_vae_t *vae) {
     free(vae->post_quant_conv_weight);
     free(vae->post_quant_conv_bias);
 
-    free(vae->work1);
-    free(vae->work2);
-    free(vae->work3);
+    vae_free_work(vae);
 
 #ifdef VAE_DEV
     vdev_free(vae);
@@ -2050,28 +2079,6 @@ iris_vae_t *iris_vae_load_safetensors_ex(safetensors_file_t *sf,
         vae->bn_mean = calloc(lc, sizeof(float));
         vae->bn_var = malloc(lc * sizeof(float));
         for (int i = 0; i < lc; i++) vae->bn_var[i] = 1.0f;
-    }
-
-    /* Allocate working memory
-     * The decoder upsamples from H/8 to full H resolution.
-     * At full resolution (level 0), we have base_channels (128) channels.
-     * work1/work2: hold main tensors, max 128 * H * W
-     * work3: used for resblock/attention ops, needs ~4x main buffer
-     *
-     * Memory per buffer = 4 * 128 * H * W = 512 * H * W floats
-     * For 1024x1024: ~2GB per buffer, ~6GB total working memory
-     * For 1792x1792: ~6GB per buffer, ~18GB total working memory
-     */
-    size_t max_spatial = (size_t)vae->max_h * vae->max_w;
-    size_t max_channels = vae->base_channels;  /* 128 at full resolution */
-    vae->work_size = 4 * max_channels * max_spatial * sizeof(float);
-    vae->work1 = malloc(vae->work_size);
-    vae->work2 = malloc(vae->work_size);
-    vae->work3 = malloc(vae->work_size);
-
-    if (!vae->work1 || !vae->work2 || !vae->work3) {
-        iris_vae_free(vae);
-        return NULL;
     }
 
     return vae;
