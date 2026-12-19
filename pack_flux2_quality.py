@@ -24,6 +24,24 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def source_hashes():
+    lines = (RECIPE / "source.sha256").read_text(encoding="ascii").splitlines()
+    return {name: digest for digest, name in (line.split() for line in lines)}
+
+
+def finish_model(model, destination, card):
+    for name in ("README.md", "LICENSE.md"):
+        text = ((card if name == "README.md" else RECIPE) / name).read_text(encoding="utf-8")
+        (model / name).write_bytes(text.encode("utf-8"))
+
+    print("Writing SHA256SUMS...", flush=True)
+    files = sorted(p for p in model.rglob("*") if p.is_file())
+    with (model / "SHA256SUMS").open("x", encoding="ascii", newline="\n") as sums:
+        for path in files:
+            sums.write(f"{sha256(path)}  {path.relative_to(model).as_posix()}\n")
+    model.rename(destination)
+
+
 def build(source, destination):
     quantizer = ROOT / "iris-quantize"
     if destination.exists() or destination.is_symlink():
@@ -33,8 +51,7 @@ def build(source, destination):
 
     # Pin the precise upstream release, including the tokenizer and VAE.
     # Never copy a source directory wholesale: it may contain local artifacts.
-    lines = (RECIPE / "source.sha256").read_text(encoding="ascii").splitlines()
-    inputs = {name: digest for digest, name in (line.split() for line in lines)}
+    inputs = source_hashes()
     shards = (source / "text_encoder").glob("model*.safetensors")
     if any(p.relative_to(source).as_posix() not in inputs for p in shards):
         raise ValueError("Unexpected text encoder shard. Use a clean Klein 4B source directory.")
@@ -58,16 +75,7 @@ def build(source, destination):
             shutil.copyfile(source / name, target)
         subprocess.run([quantizer, "--compact-attention", model / TRANSFORMER,
                         source / TRANSFORMER], check=True)
-        for name in ("README.md", "LICENSE.md"):
-            text = (RECIPE / name).read_text(encoding="utf-8")
-            (model / name).write_bytes(text.encode("utf-8"))
-
-        print("Writing SHA256SUMS...", flush=True)
-        files = sorted(p for p in model.rglob("*") if p.is_file())
-        with (model / "SHA256SUMS").open("x", encoding="ascii", newline="\n") as sums:
-            for path in files:
-                sums.write(f"{sha256(path)}  {path.relative_to(model).as_posix()}\n")
-        model.rename(destination)
+        finish_model(model, destination, RECIPE)
     print(f"Iris Lite Quality v1 is ready in {destination}")
 
 

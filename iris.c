@@ -214,7 +214,8 @@ struct iris_ctx {
     int max_height;
     int default_steps;
     float default_guidance;
-    int is_distilled;  /* 1 = distilled (4-step), 0 = base (50-step CFG) */
+    int is_distilled;  /* 1 = distilled, 0 = base with CFG */
+    int is_rdm;        /* Fast v1 uses a different transformer and text context */
     int text_dim;      /* Text embedding dimension (7680 for 4B, varies for 9B) */
     int is_non_commercial; /* 1 if model has non-commercial license (9B) */
     int num_heads;     /* Transformer attention heads (24 for 4B, 32 for 9B) */
@@ -365,6 +366,22 @@ iris_ctx *iris_load_dir_with_decoder(const char *model_dir, iris_decoder decoder
                 if ((p = strchr(p, ':'))) joint_dim = atoi(p + 1);
             }
             if (joint_dim > 0) ctx->text_dim = joint_dim;
+
+            /* RDM has the same tensor shapes as ordinary Klein. Only the
+             * variant in the transformer's own config selects this profile. */
+            if ((p = strstr(buf, "\"iris_lite_variant\""))) {
+                const char variant[] = "\"flux2-klein-4b-rdm-v1\"";
+                p = strchr(p, ':');
+                if (p) p += 1 + strspn(p + 1, " \t\r\n");
+                if (!p || strncmp(p, variant, sizeof(variant) - 1) ||
+                    !ctx->is_distilled || ctx->is_zimage || num_heads != 24 ||
+                    joint_dim != 7680 || !strstr(buf, "\"Flux2Transformer2DModel\"")) {
+                    set_error("Unsupported or incompatible Iris Lite transformer variant");
+                    free(ctx);
+                    return NULL;
+                }
+                ctx->is_rdm = 1;
+            }
 
             /* Z-Image autodetection: look for Z-Image-specific fields */
             if ((p = strstr(buf, "\"cap_feat_dim\""))) {
@@ -519,10 +536,10 @@ iris_ctx *iris_load_dir_with_decoder(const char *model_dir, iris_decoder decoder
         ctx->num_heads = num_heads;
 
         if (ctx->is_distilled) {
-            ctx->default_steps = 4;
+            ctx->default_steps = ctx->is_rdm ? 1 : 4;
             ctx->default_guidance = 1.0f;
             snprintf(ctx->model_name, sizeof(ctx->model_name),
-                     "FLUX.2-klein-%s", size_label);
+                     "FLUX.2-klein-%s%s", size_label, ctx->is_rdm ? " RDM (Iris Lite Fast)" : "");
         } else {
             ctx->default_steps = 50;
             ctx->default_guidance = 4.0f;
@@ -609,6 +626,21 @@ int iris_is_distilled(iris_ctx *ctx) {
     return ctx ? ctx->is_distilled : 1;
 }
 
+int iris_is_rdm(iris_ctx *ctx) {
+    return ctx && ctx->is_rdm;
+}
+
+int iris_text_rows(iris_ctx *ctx) {
+    if (!ctx || ctx->is_zimage || ctx->is_flux3) return 0;
+    return ctx->is_rdm ? IRIS_RDM_SEQ_LEN : QWEN3_MAX_SEQ_LEN;
+}
+
+static int valid_rdm_context(iris_ctx *ctx, int rows) {
+    if (!ctx->is_rdm || rows == IRIS_RDM_SEQ_LEN) return 1;
+    set_error("Fast requires 48-row embeddings. Re-encode the prompt with Fast.");
+    return 0;
+}
+
 int iris_is_zimage(iris_ctx *ctx) {
     return ctx ? ctx->is_zimage : 0;
 }
@@ -627,7 +659,7 @@ float iris_default_guidance(iris_ctx *ctx) {
 
 void iris_set_base_mode(iris_ctx *ctx) {
     /* FLUX.3 checkpoints declare whether they are flow maps (distilled). */
-    if (!ctx || ctx->is_flux3) return;
+    if (!ctx || ctx->is_flux3 || ctx->is_rdm) return;
     ctx->is_distilled = 0;
     ctx->default_steps = 50;
     ctx->default_guidance = 4.0f;
@@ -748,7 +780,7 @@ void *iris_get_transformer(iris_ctx *ctx) {
  * ======================================================================== */
 
 /* Run the prompt through Qwen3 to produce text embeddings. For Flux models,
- * hidden states from layers 8, 17, 26 are concatenated to form [512, text_dim].
+ * hidden states from layers 8, 17, 26 form [512, text_dim] or [48, text_dim] for RDM.
  * For Z-Image, takes hidden_states[-2] and reports the real (unpadded) token
  * count via out_seq_len. The returned embedding buffer is still max-seq padded;
  * Z-Image consumes only the first out_seq_len tokens. */
@@ -770,7 +802,7 @@ static float *encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len,
     }
 
     if (!ctx->qwen3_encoder) {
-        if (require_encoder || ctx->is_zimage || ctx->is_flux3) {
+        if (require_encoder || ctx->is_zimage || ctx->is_flux3 || ctx->is_rdm) {
             /* The sequence length depends on the prompt's token count. */
             *out_seq_len = 0;
             set_error("Qwen3 text encoder unavailable");
@@ -784,6 +816,7 @@ static float *encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len,
     /* Set extraction mode: which hidden states form the embeddings */
     qwen3_set_extraction_mode(ctx->qwen3_encoder,
         ctx->is_zimage ? QWEN3_EXTRACT_ZIMAGE :
+        ctx->is_rdm ? QWEN3_EXTRACT_RDM :
         ctx->is_flux3 ? QWEN3_EXTRACT_FLUX3 : QWEN3_EXTRACT_FLUX);
 
     /* Encode text using Qwen3 */
@@ -795,7 +828,7 @@ static float *encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len,
     if (iris_phase_callback) iris_phase_callback("encoding text", 1);
 
     /* Z-Image uses only the real tokens of the padded embedding buffer,
-     * Flux (512) and Flux3 (multiple of 80) attend to the padding too. */
+     * FLUX.2 and FLUX.3 attend to the padding too. */
     *out_seq_len = ctx->is_zimage ? num_real_tokens : padded_len;
     return embeddings;
 }
@@ -1261,7 +1294,7 @@ static iris_image *iris_generate_flux3(iris_ctx *ctx, const char *prompt,
 /* Main text-to-image entry point. Routes to Z-Image or Flux pipeline based
  * on model type. For Flux: encodes text via Qwen3, frees the encoder, loads
  * the transformer, initializes Gaussian noise in latent space, then runs
- * Euler ODE denoising (4 steps distilled / 50 steps base with CFG) followed
+ * Euler ODE denoising (1 or 4 steps distilled / 50 steps base with CFG) followed
  * by VAE decode. For base models, an empty-prompt encoding is also produced
  * for Classifier-Free Guidance (two sequential transformer passes per step). */
 iris_image *iris_generate(iris_ctx *ctx, const char *prompt,
@@ -1405,6 +1438,7 @@ iris_image *iris_generate_with_embeddings(iris_ctx *ctx,
         set_error("Invalid context or embeddings");
         return NULL;
     }
+    if (!valid_rdm_context(ctx, text_seq)) return NULL;
 
     if (ctx->is_zimage) {
         return iris_generate_zimage_with_embeddings(ctx, text_emb, text_seq, params);
@@ -1504,6 +1538,7 @@ iris_image *iris_generate_with_embeddings_and_noise(iris_ctx *ctx,
         set_error("Invalid context, embeddings, or noise");
         return NULL;
     }
+    if (!valid_rdm_context(ctx, text_seq)) return NULL;
 
     if (ctx->is_zimage || ctx->is_flux3) {
         set_error("This model does not support the external embedding/noise "
@@ -1676,6 +1711,10 @@ iris_image *iris_img2img(iris_ctx *ctx, const char *prompt,
     }
     if (ctx->is_zimage) {
         set_error("img2img is not supported for Z-Image");
+        return NULL;
+    }
+    if (ctx->is_rdm) {
+        set_error("Fast is a text-to-image checkpoint. Use Quality for edits.");
         return NULL;
     }
     if (ctx->is_flux3) return iris_generate_flux3_refs(ctx, prompt, &input, 1, params);
@@ -1894,6 +1933,10 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
     /* No references - text-to-image */
     if (!refs || num_refs == 0) {
         return iris_generate(ctx, prompt, params);
+    }
+    if (ctx->is_rdm) {
+        set_error("Fast is a text-to-image checkpoint. Use Quality for edits.");
+        return NULL;
     }
 
     /* Single reference - use optimized path */
@@ -2120,10 +2163,10 @@ const char *iris_model_info(iris_ctx *ctx) {
     }
     if (ctx->is_zimage) type = "zimage";
     else type = ctx->is_distilled ? "distilled" : "base";
-    snprintf(info, sizeof(info), "%s v%s (%s, %d steps, guidance %.1f)",
+    snprintf(info, sizeof(info), "%s v%s (%s, %d step%s, guidance %.1f)",
              ctx->model_name, ctx->model_version,
              type,
-             ctx->default_steps, ctx->default_guidance);
+             ctx->default_steps, ctx->default_steps == 1 ? "" : "s", ctx->default_guidance);
     return info;
 }
 
@@ -2187,6 +2230,7 @@ float *iris_denoise_step(iris_ctx *ctx, const float *z, float t,
                          const float *text_emb, int text_len,
                          int latent_h, int latent_w) {
     if (!ctx || !z || !text_emb) return NULL;
+    if (!valid_rdm_context(ctx, text_len)) return NULL;
 
     /* Load transformer if not already loaded */
     if (!iris_load_transformer_if_needed(ctx)) {

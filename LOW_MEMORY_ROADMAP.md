@@ -29,7 +29,9 @@ kernels here and verify their use through both generation routes.
 Current status on the FLUX.2 Klein 4B hybrid build (`make cuda-offload`).
 The route columns describe the production FP32 and INT8 paths. The
 default CUDA stages run when the shapes, available weights, and workspace
-allow them.
+allow them. The editing column applies to ordinary Klein. Fast v1 is
+text-to-image only. It also uses the shared block schedules, with a
+48-row text path for Qwen3 and the transformer.
 
 | Optimization / Stage | FP32 (BF16 weights) | Expanded INT8 | Q4_K | txt2img | img2img / multi-ref | Status & reference |
 |---|---|---|---|---|---|---|
@@ -94,7 +96,13 @@ Keep sidecars for existing users while transitioning to standalone models.
 | Model | Size | Recipe and status |
 |---|---:|---|
 | Iris Lite Quality v1 | 6.87 GiB | Compact INT8 Qwen3 and 100 INT8 transformer projections, including double-block attention. Original tokenizer and VAE. [Release checks](docs/quantization.md#iris-lite-quality-v1) |
-| Iris Lite Small | 4.5–5 GiB target | [Q4_K single-block inputs](docs/quantization.md#small-trial-with-q4_k-single-block-inputs) reached 6.18 GiB and 3.79 GiB peak RSS with saved embeddings. Repeat timing on an idle laptop. [Further changes](docs/quantization.md#iris-lite-small-size-estimates) could bring the model to 4.93 GiB. |
+| [Iris Lite Fast v1](docs/fast.md) | 6.87 GiB | One-step RDM with the Quality INT8 recipe. The CLI selects 512×512 and 48 text positions. [Shared installation](docs/fast.md#sharing-and-verification) adds 3.79 GiB alongside Quality. |
+
+Keep lower-bit Small experiments as a future option for tighter RAM
+budgets. [Q4_K single-block inputs](docs/quantization.md#small-trial-with-q4_k-single-block-inputs)
+reached 6.18 GiB and 3.79 GiB peak RSS with saved embeddings. The
+[4.93 GiB estimate](docs/quantization.md#iris-lite-small-size-estimates)
+still needs speed and quality validation.
 
 The [first calibrated candidate](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights)
 reached an estimated 6.50 GiB. In the [shared-workspace benchmark](docs/quantization.md#shared-cuda-workspace-for-mixed-mlp-projections),
@@ -156,7 +164,7 @@ repeat pairs with host stalls before drawing wall-time conclusions.
 ### Smaller models and distillation
 
 1. **TAEF2 coverage.** [Automatic selection](docs/encoder-and-vae.md#taef2-integration) is implemented for FLUX.2. Check larger resolutions, intermediate predictions and repeated edits. Investigate GPU acceleration outside the hybrid CUDA build and smaller activation buffers when the workspace limit forces CPU decoding.
-2. **One-step transformer.** The [RDM evaluation](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) supports a standalone Fast option at 512×512 with the Quality INT8 recipe and TAEF2. Median fresh-prompt time was 11.24 s across four prompts. Hands and object geometry remain unreliable. Two-step Quality tracked four-step compositions more closely in the [original comparison](docs/mx330-baseline-and-setup.md#one-step-klein-on-the-mx330). For integration, identify RDM explicitly, select one step, warn before truncating the 48-row context, and isolate scheduling and embedding caches from ordinary Klein. Broaden the 384×384 and 768×768 checks before recommending those sizes.
+2. **One-step transformer.** [Fast v1](docs/fast.md) selects the RDM profile from transformer metadata. The [RDM evaluation](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) measured 11.24 s median across four fresh prompts with TAEF2. Hands and object geometry remain unreliable. Two-step Quality tracked four-step compositions more closely in the [original comparison](docs/mx330-baseline-and-setup.md#one-step-klein-on-the-mx330). Broaden the 384×384 and 768×768 checks before recommending those sizes.
 3. **TAEF2 encoder for edits.** Hold the decoder fixed and compare reference fidelity after encoding, one edit and repeated edits. Measure the input encoding cost separately. Decoder tests alone cannot establish editing quality.
 4. **Intermediate decoder option.** If TAEF2 loses important texture or lettering, compare [Black Forest Labs' small decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder) on the same saved latents. It retains the original encoder.
 5. **Smaller text encoder.** Investigate distilling Qwen3's three hidden-state outputs into a smaller network compatible with the 7,680-wide conditioning tensor. Measure fresh prompt latency, model size and image alignment. Cached prompts already bypass encoding.

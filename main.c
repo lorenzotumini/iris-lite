@@ -228,9 +228,9 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -p, --prompt TEXT     Text prompt for generation\n");
     fprintf(stderr, "  -o, --output PATH     Output image path (.png, .ppm)\n\n");
     fprintf(stderr, "Generation options:\n");
-    fprintf(stderr, "  -W, --width N         Output width (default: %d)\n", DEFAULT_WIDTH);
-    fprintf(stderr, "  -H, --height N        Output height (default: %d)\n", DEFAULT_HEIGHT);
-    fprintf(stderr, "  -s, --steps N         Sampling steps (default: auto, 4 distilled / 50 base / 9 zimage /\n");
+    fprintf(stderr, "  -W, --width N         Output width (default: %d, Fast: %d)\n", DEFAULT_WIDTH, IRIS_RDM_SIZE);
+    fprintf(stderr, "  -H, --height N        Output height (default: %d, Fast: %d)\n", DEFAULT_HEIGHT, IRIS_RDM_SIZE);
+    fprintf(stderr, "  -s, --steps N         Sampling steps (auto, 1 Fast / 4 Klein / 50 base / 9 zimage /\n");
     fprintf(stderr, "                        16 flux3 distilled / 50 flux3 base)\n");
     fprintf(stderr, "  -g, --guidance N      CFG guidance scale (default: auto, 1.0 distilled / 4.0 base / 0.0 zimage /\n");
     fprintf(stderr, "                        0.0 flux3 distilled / 3.5 flux3 base)\n");
@@ -504,8 +504,6 @@ int main(int argc, char *argv[]) {
     LOG_VERBOSE("Model: %s\n", model_dir);
     if (prompt) LOG_VERBOSE("Prompt: %s\n", prompt);
     LOG_VERBOSE("Output: %s\n", save_embeddings_path ? save_embeddings_path : output_path);
-    LOG_VERBOSE("Size: %dx%d\n", params.width, params.height);
-    LOG_VERBOSE("Steps: %d\n", params.num_steps);
     if (num_inputs > 0) {
         LOG_VERBOSE("Input images: %d\n", num_inputs);
         for (int i = 0; i < num_inputs; i++) {
@@ -533,10 +531,19 @@ int main(int argc, char *argv[]) {
 
     /* Override model type if --base was specified */
     if (force_base) {
+        if (iris_is_rdm(ctx)) {
+            fprintf(stderr, "\nError: Fast is a one-step distilled model and cannot use --base.\n");
+            iris_free(ctx);
+            return 1;
+        }
         iris_set_base_mode(ctx);
     }
 
     /* Resolve auto-parameters now that we know the model type */
+    if (iris_is_rdm(ctx)) {
+        if (!width_set) params.width = IRIS_RDM_SIZE;
+        if (!height_set) params.height = IRIS_RDM_SIZE;
+    }
     if (!steps_set || params.num_steps <= 0)
         params.num_steps = iris_default_steps(ctx);
     if (params.guidance <= 0)
@@ -546,6 +553,10 @@ int main(int argc, char *argv[]) {
     LOG_NORMAL(" done (%.1fs)\n", load_time);
     LOG_NORMAL("Model: %s\n", iris_model_info(ctx));
     LOG_NORMAL("Decoder: %s\n", iris_decoder_name(ctx));
+    LOG_VERBOSE("Size: %dx%d\n", params.width, params.height);
+    LOG_VERBOSE("Steps: %d\n", params.num_steps);
+    if (iris_is_rdm(ctx) && params.num_steps != 1)
+        fprintf(stderr, "Warning: Fast was trained for one step. Omit --steps for the recommended schedule.\n");
 
     /* License notice for models with usage restrictions (9B, FLUX.3) */
     const char *license = iris_license_notice(ctx);
@@ -652,6 +663,17 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         int text_seq = (int)((size_t)file_size / row_bytes);
+        int expected_rows = iris_text_rows(ctx);
+        if (iris_is_rdm(ctx) && text_seq != expected_rows) {
+            fprintf(stderr, "\nError: Expected %d embedding rows, got %d. Re-encode with this model.\n",
+                    expected_rows, text_seq);
+            fclose(emb_file);
+            iris_free(ctx);
+            return 1;
+        }
+        if (!iris_is_rdm(ctx) && expected_rows && text_seq == IRIS_RDM_SEQ_LEN)
+            fprintf(stderr, "\nWarning: This looks like a Fast embedding. Re-encode with this model for %d rows.\n",
+                    expected_rows);
 
         float *text_emb = malloc((size_t)file_size);
         if (!text_emb || fread(text_emb, 1, (size_t)file_size, emb_file) != (size_t)file_size) {

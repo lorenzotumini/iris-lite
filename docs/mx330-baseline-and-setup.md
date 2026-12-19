@@ -344,7 +344,8 @@ The local experiment is in `~/iris-lite-laptop/flux2-rdm.kohqVJ` in WSL.
 It contains the converter, scratch builds, model links, measurements,
 PNGs and a launcher. For example, from that directory run
 `./generate int8 831 'A woman in a yellow raincoat at a night market' draft.png`.
-The launcher also accepts `bf16`. The stock CLI has no RDM preset.
+The launcher also accepts `bf16`. The later [Fast v1 integration](fast.md)
+supports compact RDM directly in the stock CLI.
 
 ### RDM prompt and resolution checks
 

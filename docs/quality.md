@@ -4,6 +4,9 @@ This is the standalone 6.87 GiB conversion of the **distilled FLUX.2 Klein
 4B** model for Iris Lite. The [model card](../models/quality/README.md)
 describes the format, measurements and limitations.
 
+To add the one-step text-to-image model, [install Fast alongside Quality](fast.md#install-alongside-quality).
+Sharing the encoder, tokenizer and VAE saves 3.08 GiB.
+
 ## Use a prebuilt model
 
 Quality v1 retains the original VAE. [Installing TAEF2](../README.md#flux2-decoder-selection)

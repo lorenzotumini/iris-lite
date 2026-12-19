@@ -2273,7 +2273,7 @@ static void double_attention_projection(float *out, const float *x, const float 
     }
 #ifdef USE_CUDA_OFFLOAD
     if (iris_cuda_offload_linear_int8_weights(out, x, packed->weights, packed->scales,
-                                              rows, hidden, hidden)) return;
+                                              rows, hidden, hidden, 0)) return;
 #endif
     iris_linear_int8_cpu(out, x, packed->weights, packed->scales, rows, hidden, hidden,
                          tf->compact_projection_scratch);

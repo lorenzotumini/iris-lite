@@ -45,6 +45,8 @@ extern "C" {
 
 /* Tokenizer */
 #define IRIS_MAX_SEQ_LEN        512
+#define IRIS_RDM_SEQ_LEN         48  /* Fast v1, including the chat template */
+#define IRIS_RDM_SIZE           512  /* Fast v1 training resolution */
 #define IRIS_VOCAB_HASH_SIZE    150001
 
 /* Sampling */
@@ -85,7 +87,7 @@ enum {
 typedef struct {
     int width;              /* Output width (default: 256) */
     int height;             /* Output height (default: 256) */
-    int num_steps;          /* Inference steps (default: 4 distilled, 50 base) */
+    int num_steps;          /* 0 selects the checkpoint default, including 1 for Fast */
     int64_t seed;           /* Random seed (-1 for random) */
     float guidance;         /* CFG guidance scale (0 = auto from model type) */
     int schedule;           /* Schedule type (IRIS_SCHEDULE_*) */
@@ -140,10 +142,13 @@ void iris_release_text_encoder(iris_ctx *ctx);
 void iris_set_mmap(iris_ctx *ctx, int enable);
 
 /*
- * Check if model is distilled (4-step) or base (50-step with CFG).
+ * Check if model is distilled or base (with CFG).
  * Returns 1 for distilled, 0 for base.
  */
 int iris_is_distilled(iris_ctx *ctx);
+
+/* One-step FLUX.2 Klein RDM (Iris Lite Fast). */
+int iris_is_rdm(iris_ctx *ctx);
 
 /*
  * Check if model is Z-Image (S3-DiT architecture).
@@ -201,7 +206,7 @@ iris_image *iris_img2img_debug_py(iris_ctx *ctx, const iris_params *params);
 /*
  * Text-to-image generation with pre-computed embeddings.
  * text_emb: float array of shape [text_seq, text_dim]
- * text_seq: number of text tokens (typically 512)
+ * text_seq: number of text tokens (typically 512, exactly 48 for Fast)
  */
 iris_image *iris_generate_with_embeddings(iris_ctx *ctx,
                                            const float *text_emb, int text_seq,
@@ -275,6 +280,9 @@ const char *iris_model_info(iris_ctx *ctx);
  * Get text embedding dimension (7680 for 4B, varies by model).
  */
 int iris_text_dim(iris_ctx *ctx);
+
+/* Rows in a saved FLUX.2 prompt. Returns zero for variable-length models. */
+int iris_text_rows(iris_ctx *ctx);
 
 /*
  * Check if model has non-commercial license (e.g., 9B model).

@@ -9,6 +9,7 @@
  * - SwiGLU MLP
  */
 
+#include "iris.h"
 #include "iris_qwen3.h"
 #include "iris_safetensors.h"
 #include "iris_kernels.h"
@@ -208,7 +209,7 @@ static void qwen3_project(qwen3_model_t *model, float *y, const float *x,
 #ifdef USE_CUDA_OFFLOAD
         /* Row-wise activation quantization loses Qwen3 outliers. */
         if (iris_cuda_offload_linear_int8_weights(y, x, weight->int8, weight->scales,
-                                                  rows, in, out)) return;
+                                                  rows, in, out, model->extraction_mode == QWEN3_EXTRACT_RDM)) return;
 #endif
         iris_linear_int8_cpu(y, x, weight->int8, weight->scales, rows, in, out,
                              model->int8_scratch);
@@ -2122,7 +2123,7 @@ void qwen3_encoder_free(qwen3_encoder_t *enc) {
 }
 
 /* Main text encoding API. Tokenizes the prompt using Qwen3 chat template
- * (with <think> tags for Flux only), pads it (to 512 tokens, or for Flux3
+ * (with <think> tags for FLUX.2), pads it (to 512 tokens, 48 for RDM, or for Flux3
  * to the next multiple of 80), runs the forward pass, and returns the
  * extracted embeddings. Also returns the number of real (non-padding)
  * tokens via out_num_tokens, which Z-Image needs for its unpadded
@@ -2132,14 +2133,20 @@ float *qwen3_encode_text_ex(qwen3_encoder_t *enc, const char *prompt,
     if (!enc || !enc->tokenizer || !enc->model || !prompt) return NULL;
 
     int mode = enc->model->extraction_mode;
-    int max_len = (mode == QWEN3_EXTRACT_FLUX3) ? enc->model->max_seq_len
-                                                : QWEN3_MAX_SEQ_LEN;
+    int rdm = mode == QWEN3_EXTRACT_RDM;
+    int max_len = rdm ? IRIS_RDM_SEQ_LEN :
+                  mode == QWEN3_EXTRACT_FLUX3 ? enc->model->max_seq_len : QWEN3_MAX_SEQ_LEN;
 
-    /* Tokenize with chat template */
+    /* One extra token distinguishes truncation from an exact fit. */
     int num_tokens;
     int *tokens = qwen3_tokenize_chat(enc->tokenizer, prompt, &num_tokens,
-                                      max_len, mode != QWEN3_EXTRACT_FLUX);
+                                      max_len + rdm, !rdm && mode != QWEN3_EXTRACT_FLUX);
     if (!tokens) return NULL;
+    if (rdm && num_tokens > max_len) {
+        fprintf(stderr, "Warning: Fast truncated the prompt to %d tokens including the chat template. "
+                        "Shorten the prompt to preserve all details.\n", max_len);
+        num_tokens = max_len;
+    }
 
     int seq_len = max_len;
     if (mode == QWEN3_EXTRACT_FLUX3) {

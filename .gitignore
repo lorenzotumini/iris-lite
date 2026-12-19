@@ -8,6 +8,9 @@ flux
 
 # Model weights (large files)
 /iris-lite-quality/
+/iris-lite-fast/
+/flux2-klein-1step-rdm/
+/__pycache__/
 flux-klein-*/
 flux-3-klein*/
 zimage-*/

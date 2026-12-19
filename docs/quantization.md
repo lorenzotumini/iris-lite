@@ -3,6 +3,7 @@
 This document covers weight quantization experiments on the MX330 laptop for FLUX.2 Klein 4B, comparing Iris Lite INT8 sidecars, `stable-diffusion.cpp` GGUF models, and 4-bit (`Q4_K`) kernels.
 
 - [Iris Lite Quality v1](#iris-lite-quality-v1)
+- [Iris Lite Fast v1](#iris-lite-fast-v1)
 - [Iris Lite Small size estimates](#iris-lite-small-size-estimates)
 - [Small trial with Q4_K single-block inputs](#small-trial-with-q4_k-single-block-inputs)
 - [INT8 single-block projections](#int8-single-block-projections)
@@ -45,6 +46,33 @@ photograph”. Both the original BF16 and Quality images showed a kettle
 with two spouts. The composition remained similar, with small differences
 in shape and lighting. This single example illustrates a shared limitation.
 The comparison and packaging logs are in `~/iris-lite-laptop/quality-check.WUEx3l`.
+
+## Iris Lite Fast v1
+
+The [Fast packer](fast.md) rebuilt the pinned EPFL VITA one-step
+transformer with the same 100 INT8 projection choices as Quality. The
+4,074,429,521-byte file matched the [RDM prototype](mx330-baseline-and-setup.md#one-step-klein-on-the-mx330)
+by SHA-256. Hard-linking the Qwen3, tokenizer and VAE files shared
+3,302,225,660 bytes. Installing from the compact transformer with
+`--copy` produced an independent directory with identical checksums.
+
+On the MX330 the stock hybrid CLI produced the same seed 831 raincoat
+PNG as the scratch build with a fresh prompt and with a saved embedding.
+Quality's four-step saved-embedding PNG was also unchanged. At 512×512
+with TAEF2 and four OpenBLAS threads, the saved-embedding comparison
+took 8.30 s for Fast and 8.09 s for the prototype. Both peaked at
+4.12 GiB process RSS and 345 MiB sampled VRAM. All five double blocks
+and the 20-block single chain kept their intermediate states on CUDA.
+Fresh Fast runs varied with load. One took 17.26 s during a CPU build,
+another took 24.09 s with GPU utilization above 50% in only 24% of samples,
+and a repeat took 13.74 s. Treat these as individual checks.
+
+`make test` passed both FLUX.2 generations and the reference edit
+with the original VAE. [Fast profile checks](../debug/test_fast.py)
+covered sharing, defaults, exact-fit and truncated chat inputs, saved
+embeddings and a generation. Interactive mode reused a cached prompt
+and the fresh interactive TAEF2 pixels matched the normal CLI.
+Logs are in `~/iris-lite-laptop/flux2-rdm.kohqVJ/integrate`.
 
 ---
 

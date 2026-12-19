@@ -14,6 +14,7 @@ Supported model families:
 
 - **[FLUX.2 Klein](https://bfl.ai/models/flux-2-klein)** (by [Black Forest Labs](https://bfl.ai/)):
   - **4B distilled** (4 steps, auto guidance set to 1, very fast).
+  - **[Iris Lite Fast](docs/fast.md)** (one-step Klein 4B RDM, compact INT8, text-to-image).
   - **4B base** (50 steps for max quality, or less. Classifier-Free Diffusion Guidance, much slower but more generation variety).
   - **9B distilled** (4 steps, larger model, higher quality. Non-commercial license).
   - **9B base** (50 steps, CFG, highest quality. Non-commercial license).
@@ -47,8 +48,10 @@ After building, download the checkpoint and try a 256×256 image. Allow about 16
 
 The Python downloader is also available with `python -m pip install huggingface_hub` followed by `python download_model.py 4b`. Use `./iris --help` for CLI options. Start at a small resolution if memory is tight, then increase it as your system allows. Leave memory mapping enabled to reduce pressure on system RAM.
 
-For the smaller standalone **Iris Lite Quality v1** checkpoint (6.87 GiB),
-see [Quality setup](docs/quality.md). See [Model Download](#model-download)
+For compact INT8 inference, choose [Quality](docs/quality.md) for generation
+and edits or [Fast](docs/fast.md) for one-step text-to-image. Each takes
+6.87 GiB. [Installing them together](docs/fast.md#install-alongside-quality)
+uses 10.66 GiB with shared files. See [Model Download](#model-download)
 for the other checkpoints. [Install TAEF2 once](#flux2-decoder-selection)
 to enable faster decoding across your FLUX.2 models.
 
@@ -191,9 +194,9 @@ Done -> /tmp/iris-.../image-0003.png (ref $2)
 
 **Generation options:**
 ```
--W, --width N         Output width in pixels (default: 256)
--H, --height N        Output height in pixels (default: 256)
--s, --steps N         Sampling steps (default: auto, 4 distilled / 50 base / 9 zimage)
+-W, --width N         Output width in pixels (default: 256, Fast: 512)
+-H, --height N        Output height in pixels (default: 256, Fast: 512)
+-s, --steps N         Sampling steps (auto, 1 Fast / 4 Klein / 50 base / 9 zimage / 16 FLUX.3 distilled)
 -S, --seed N          Random seed for reproducibility
 -g, --guidance N      CFG guidance scale (default: auto, 1.0 distilled / 4.0 base / 0.0 zimage)
     --linear          Use linear timestep schedule (see below)
@@ -266,7 +269,8 @@ Library callers can keep `iris_load_dir()` for automatic selection or use
 
 For distilled models and Z-Image, encode a prompt once and reuse the FP32
 embeddings for text-to-image runs. Use the same model and encoder settings
-for export and generation. A FLUX.2 Klein 4B embedding file uses 15 MiB.
+for export and generation. Quality uses 512 rows (15 MiB) and Fast
+uses 48 rows (1.41 MiB). Keep their embedding files separate.
 
 ```bash
 ./iris -d ./flux-klein-4b -p "A red apple on a wooden table" --save-embeddings apple.f32

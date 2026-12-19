@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Check an installed Fast model and its companion Quality directory."""
+
+import argparse
+import struct
+import subprocess
+import tempfile
+from pathlib import Path
+
+
+def check(binary, fast, quality, shared):
+    def run(model, *args, fail=False):
+        result = subprocess.run([binary, "-d", model, "-v", *args],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if (result.returncode != 0) != fail:
+            raise RuntimeError(result.stdout)
+        return result.stdout
+
+    if shared:
+        for directory in ("text_encoder", "tokenizer", "vae"):
+            for path in (fast / directory).iterdir():
+                if path.name != "taef2.safetensors":
+                    assert not path.is_symlink() and path.samefile(quality / directory / path.name), path
+        for name in ("config.json", "diffusion_pytorch_model.safetensors"):
+            assert not (fast / "transformer" / name).samefile(quality / "transformer" / name)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        prompt = " ".join(["cat"] * 36)  # 36 single tokens plus 12 template tokens
+        exact = folder / "exact.f32"
+        over = folder / "over.f32"
+        normal = folder / "quality.f32"
+        output = folder / "result.png"
+        info = run(fast, "-p", prompt, "--save-embeddings", exact)
+        assert "Iris Lite Fast" in info and "Steps: 1\n" in info and "truncated" not in info, info
+        assert exact.stat().st_size == 48 * 7680 * 4
+        info = run(fast, "-p", prompt + " cat", "--save-embeddings", over)
+        assert "truncated" in info and over.stat().st_size == exact.stat().st_size, info
+        info = run(quality, "-p", prompt, "--save-embeddings", normal)
+        assert "Steps: 4\n" in info and normal.stat().st_size == 512 * 7680 * 4, info
+        info = run(fast, "-e", normal, "-o", output, fail=True)
+        assert "Expected 48 embedding rows" in info and not output.exists(), info
+        info = run(fast, "--base", "-p", prompt, "-o", output, fail=True)
+        assert "--base" in info and not output.exists(), info
+        info = run(fast, "-e", exact, "--seed", "42", "-o", output)
+        assert "Steps: 1\n" in info and struct.unpack(">II", output.read_bytes()[16:24]) == (512, 512), info
+    print("Fast and Quality profile checks passed.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("fast", type=Path)
+    parser.add_argument("quality", type=Path)
+    parser.add_argument("--binary", default="./iris")
+    parser.add_argument("--shared", action="store_true", help="Also check hard links")
+    args = parser.parse_args()
+    check(args.binary, args.fast, args.quality, args.shared)

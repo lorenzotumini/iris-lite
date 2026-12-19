@@ -26,7 +26,7 @@ int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
                              int rows, int in, int out);
 /* Stream row-scaled INT8 weights and keep activations and GEMM in FP32. */
 int iris_cuda_offload_linear_int8_weights(float *y, const float *x, const int8_t *weights,
-                                          const float *scales, int rows, int in, int out);
+                                          const float *scales, int rows, int in, int out, int rdm_text);
 /* Full, noncausal attention on FP32 [seq, heads, head_dim] tensors.
  * Return 1 after writing the result, or 0 to use CPU attention. */
 int iris_cuda_offload_attention(float *out, const float *q, const float *k,

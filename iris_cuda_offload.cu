@@ -211,7 +211,10 @@ static size_t capped_staging_bytes(size_t bytes) {
     return bytes < staging_limit ? bytes : staging_limit;
 }
 
-static bool projection_eligible(int rows, int in, int out) {
+static bool projection_eligible(int rows, int in, int out, bool short_text = false) {
+    // Keep RDM's short text stream resident without changing the cutoff for
+    // small images or ordinary Qwen3 prompts with 48 unmasked K/V rows.
+    if (short_text && rows == IRIS_RDM_SEQ_LEN && in >= 2560 && out >= 1024) return true;
     return rows >= 256 && in > 0 && out > 0 && (double)rows * in * out >= 2147483648.0;
 }
 
@@ -234,9 +237,9 @@ static int upload_f32(float *out, const float *input, size_t bytes) {
 }
 
 static int linear_f32(float *y, const float *x, const void *weights, const float *scales,
-                      int rows, int in, int out) {
+                      int rows, int in, int out, bool short_text) {
     // Keep latency-sensitive and low-arithmetic-intensity projections on CPU.
-    if (!projection_eligible(rows, in, out) || !iris_cuda_offload_available()) return 0;
+    if (!projection_eligible(rows, in, out, short_text) || !iris_cuda_offload_available()) return 0;
     size_t count = (size_t)in * out;
     if (count > workspace_limit / sizeof(float)) return 0;
     size_t x_bytes = (size_t)rows * in * sizeof(float);
@@ -278,12 +281,13 @@ static int linear_f32(float *y, const float *x, const void *weights, const float
 
 int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
                              int rows, int in, int out) {
-    return linear_f32(y, x, weights, nullptr, rows, in, out);
+    // Klein 4B's BF16 text input projection.
+    return linear_f32(y, x, weights, nullptr, rows, in, out, in == 7680 && out == 3072);
 }
 
 int iris_cuda_offload_linear_int8_weights(float *y, const float *x, const int8_t *weights,
-                                          const float *scales, int rows, int in, int out) {
-    return linear_f32(y, x, weights, scales, rows, in, out);
+                                          const float *scales, int rows, int in, int out, int rdm_text) {
+    return linear_f32(y, x, weights, scales, rows, in, out, rdm_text);
 }
 
 static const int attention_head_dim = 128;
@@ -911,8 +915,8 @@ static Int8ProjectionBuffers int8_projection_buffers(char *base, int rows, int i
     return { input, weights, accum, row_scale, weight_scale };
 }
 
-static int int8_project_eligible(int rows, int in, int out) {
-    return projection_eligible(rows, in, out) && in % 4 == 0 && in <= INT32_MAX / (127 * 127);
+static int int8_project_eligible(int rows, int in, int out, bool short_text = false) {
+    return projection_eligible(rows, in, out, short_text) && in % 4 == 0 && in <= INT32_MAX / (127 * 127);
 }
 
 static constexpr int weight_tile = 32;
@@ -1329,7 +1333,7 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
     const iris_cuda_double_stream_t *parts[] = {text, image};
     const bool int8_mlp = text->mlp_input != nullptr;
     for (const auto *part : parts) {
-        if (!projection_eligible(part->rows, hidden, hidden) ||
+        if (!projection_eligible(part->rows, hidden, hidden, part == text) ||
             !part->state || !part->mod || !part->cosine || !part->sine ||
             (!part->q && !part->attention_int8.q.weights) ||
             (!part->k && !part->attention_int8.k.weights) ||
@@ -1338,12 +1342,12 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
             !part->norm_q || !part->norm_k)
             return 0;
         if (int8_mlp) {
-            if (!int8_project_eligible(part->rows, hidden, mlp) ||
-                !int8_project_eligible(part->rows, mlp, hidden) ||
+            if (!int8_project_eligible(part->rows, hidden, mlp, part == text) ||
+                !int8_project_eligible(part->rows, mlp, hidden, part == text) ||
                 !part->mlp_input || !part->mlp_output || !part->mlp_input_scales || !part->mlp_output_scales)
                 return 0;
         } else if (!part->mlp_gate_bf16 || !part->mlp_up_bf16 || !part->mlp_down_bf16 ||
-                   !projection_eligible(part->rows, hidden, mlp)) {
+                   !projection_eligible(part->rows, hidden, mlp, part == text)) {
             return 0;
         }
     }

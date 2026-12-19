@@ -18,7 +18,6 @@
 
 #include "iris.h"
 #include "iris_kernels.h"
-#include "iris_qwen3.h"  /* For QWEN3_MAX_SEQ_LEN */
 #include "embcache.h"
 #include "linenoise.h"
 #include "terminals.h"
@@ -345,6 +344,30 @@ static void cli_prepare_next_generation(void) {
  * Generation
  * ====================================================================== */
 
+/* The interactive cache belongs to one model session. Check the full
+ * embedding shape before using a hit for either a single image or a batch. */
+static float *cached_prompt(const char *prompt, int *seq_len) {
+    int dim = iris_text_dim(state.ctx);
+    int rows = iris_text_rows(state.ctx);
+    int elements = 0;
+    float *embedding = emb_cache_lookup_ex(prompt, &elements);
+    if (embedding) {
+        if (dim > 0 && elements > 0 && elements % dim == 0 &&
+            (!rows || elements / dim == rows)) {
+            *seq_len = elements / dim;
+            printf("(using cached embedding)\n");
+            return embedding;
+        }
+        free(embedding);
+    }
+    embedding = iris_encode_text(state.ctx, prompt, seq_len);
+    if (embedding) {
+        emb_cache_store(prompt, embedding, *seq_len * dim);
+        iris_release_text_encoder(state.ctx);
+    }
+    return embedding;
+}
+
 static int generate_image(const char *prompt, const char *ref_image,
                           int explicit_width, int explicit_height) {
     iris_params params = IRIS_PARAMS_DEFAULT;
@@ -416,38 +439,10 @@ static int generate_image(const char *prompt, const char *ref_image,
              * (needs both conditioned and unconditioned text encoding). */
             img = iris_generate(state.ctx, prompt, &params);
         } else {
-            /* Distilled model: use embedding cache for faster repeat prompts */
-            int seq_len = QWEN3_MAX_SEQ_LEN;
-            int emb_elements = 0;
-            int text_dim = iris_text_dim(state.ctx);
-            float *embeddings = emb_cache_lookup_ex(prompt, &emb_elements);
-            if (embeddings) {
-                if (text_dim <= 0 || emb_elements <= 0 || (emb_elements % text_dim) != 0) {
-                    /* Cache metadata mismatch: treat as miss. */
-                    free(embeddings);
-                    embeddings = NULL;
-                } else {
-                    seq_len = emb_elements / text_dim;
-                }
-            }
-            if (embeddings) {
-                printf("(using cached embedding)\n");
-                img = iris_generate_with_embeddings(state.ctx, embeddings, seq_len, &params);
-                free(embeddings);
-            } else {
-                /* Encode and cache for next time */
-                embeddings = iris_encode_text(state.ctx, prompt, &seq_len);
-                if (embeddings) {
-                    emb_cache_store(prompt, embeddings,
-                                    seq_len * text_dim);
-                    iris_release_text_encoder(state.ctx);
-                    img = iris_generate_with_embeddings(state.ctx, embeddings,
-                                                         seq_len, &params);
-                    free(embeddings);
-                } else {
-                    img = NULL;
-                }
-            }
+            int seq_len;
+            float *embeddings = cached_prompt(prompt, &seq_len);
+            img = embeddings ? iris_generate_with_embeddings(state.ctx, embeddings, seq_len, &params) : NULL;
+            free(embeddings);
         }
     }
 
@@ -848,32 +843,12 @@ static void cmd_explore(char *arg) {
             }
         }
     } else {
-        /* Distilled model: use embedding cache for faster repeat prompts */
-        int text_dim = iris_text_dim(state.ctx);
-        int seq_len = QWEN3_MAX_SEQ_LEN;
-        int emb_elements = 0;
-        float *embeddings = emb_cache_lookup_ex(prompt, &emb_elements);
-
-        if (embeddings) {
-            if (text_dim <= 0 || emb_elements <= 0 || (emb_elements % text_dim) != 0) {
-                free(embeddings);
-                embeddings = NULL;
-            } else {
-                seq_len = emb_elements / text_dim;
-            }
-        }
-
-        if (embeddings) {
-            printf("(using cached embedding)\n");
-        } else {
-            embeddings = iris_encode_text(state.ctx, prompt, &seq_len);
-            if (!embeddings) {
-                fprintf(stderr, "Error: Failed to encode prompt.\n");
-                free(prompt_to_free);
-                return;
-            }
-            emb_cache_store(prompt, embeddings, seq_len * text_dim);
-            iris_release_text_encoder(state.ctx);
+        int seq_len;
+        float *embeddings = cached_prompt(prompt, &seq_len);
+        if (!embeddings) {
+            fprintf(stderr, "Error: Failed to encode prompt.\n");
+            free(prompt_to_free);
+            return;
         }
 
         for (int i = 0; i < count; i++) {
@@ -1099,7 +1074,9 @@ static void print_banner(void) {
         printf("Display: Images saved to %s/\n", state.tmpdir);
     }
 
-    if (iris_is_zimage(state.ctx)) {
+    if (iris_is_rdm(state.ctx)) {
+        printf("Type: Iris Lite Fast (one-step RDM, %d text positions)\n", iris_text_rows(state.ctx));
+    } else if (iris_is_zimage(state.ctx)) {
         printf("Type: Z-Image-Turbo (S3-DiT)\n");
     } else if (iris_is_flux3(state.ctx)) {
         printf("Type: FLUX.3 %s\n", iris_is_distilled(state.ctx) ? "distilled" : "base (CFG)");
@@ -1117,8 +1094,8 @@ int iris_cli_run(iris_ctx *ctx, const char *model_dir) {
     memset(&state, 0, sizeof(state));
     state.ctx = ctx;
     strncpy(state.model_dir, model_dir, sizeof(state.model_dir) - 1);
-    state.width = CLI_DEFAULT_WIDTH;
-    state.height = CLI_DEFAULT_HEIGHT;
+    state.width = iris_is_rdm(ctx) ? IRIS_RDM_SIZE : CLI_DEFAULT_WIDTH;
+    state.height = iris_is_rdm(ctx) ? IRIS_RDM_SIZE : CLI_DEFAULT_HEIGHT;
     /* Use model defaults for steps and guidance */
     state.steps = iris_default_steps(ctx);
     state.guidance = 0.0f;  /* 0 = auto from model type */
@@ -1127,6 +1104,7 @@ int iris_cli_run(iris_ctx *ctx, const char *model_dir) {
 
     /* Initialize embedding cache */
     emb_cache_init();
+    emb_cache_clear();
 
     /* Detect terminal graphics support */
     cli_term_proto = detect_terminal_graphics();
