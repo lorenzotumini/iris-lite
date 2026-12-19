@@ -11,6 +11,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Double-buffered weight upload (Dropped)](#double-buffered-weight-upload-dropped)
 - [Two, three, and four denoising steps](#two-three-and-four-denoising-steps)
 - [End-to-end baseline before compact checkpoints](#end-to-end-baseline-before-compact-checkpoints)
+- [One-step Klein on the MX330](#one-step-klein-on-the-mx330)
 
 ---
 
@@ -253,3 +254,93 @@ the time of peak usage and can vary with paging.
 Commands, logs, resource samples, and PNGs are in
 `~/iris-lite-laptop/flux2-pre-quant-baseline.MvKUqr`. The 640×640 runs are
 in its `long` subdirectory.
+
+---
+
+## One-step Klein on the MX330
+
+[EPFL VITA's RDM checkpoint](https://huggingface.co/epfl-vita/flux2-klein-1step-rdm/tree/1958ff2cfa9fc3bbab930a121dd0eb920bf6cc12)
+is a separately trained transformer. Selecting `--steps 1` on ordinary
+Klein produced a smeared face and an indistinct storefront. RDM recovered
+facial features and shop details in one step. The two-step Quality
+previews were closer to the framing and object placement of the four-step
+results on these two prompts.
+
+### Setup
+
+The scratch hybrid CUDA build used `c1c2fac`, four OpenBLAS threads,
+512×512 and TAEF2 throughout. The original source SHA-256 was
+`bc2d793ef21301c9f8a46e1c78bdb39a5d203e9604e664c1507652c4c3ffe8a1`.
+The [Diffusers conversion](https://github.com/huggingface/diffusers/blob/main/scripts/convert_flux2_to_diffusers.py)
+splits ten double-block QKV matrices and swaps the final modulation
+halves. The scratch converter checked all 149 source tensors against
+the 169 expected BF16 tensors and sampled bytes at the start, middle
+and end of each output tensor.
+
+The [reference encoder](https://github.com/vita-epfl/RDM/blob/7a61caebf5f3beb6f16801070dfd052b9000c9f7/rdm/representation/flux_text_context.py)
+uses 48 rows including the Qwen3 chat template, with thinking disabled,
+right padding and hidden states 9, 18 and 27. The
+[generator](https://github.com/vita-epfl/RDM/blob/7a61caebf5f3beb6f16801070dfd052b9000c9f7/rdm/representation/generators/flux_generator.py)
+takes one Euler step from 1 to 0 without CFG. We checked these settings
+against the source. We used local BF16 Qwen3 and Iris sampling, with
+no numerical comparison to the upstream Python pipeline. After the BF16
+checks, `iris-quantize --compact-attention` packed 100 RDM matrices
+into a 4,074,429,521-byte transformer file. It reused Quality's INT8
+Qwen3. Model storage is effectively the same as Quality for a standalone
+bundle. Installing both requires the additional transformer.
+
+The ordinary BF16 and RDM BF16 runs shared identical 48-row embeddings.
+Quality used its normal 512 rows. The scratch build also admitted CUDA
+projections with 48 rows, input width ≥ 2560 and output width ≥ 1024.
+With the normal cutoff, BF16 prompt export took 42–58 s and the five
+double blocks took 11.6–15.2 s on ordinary Klein. The exception brought
+export to 6.8–8.2 s and restored GPU residency for all five blocks
+(3.6–4.9 s). On both seeds the schedule change altered RGB values by
+at most one level with fixed embeddings. The 48-row exception applies
+only to the experimental binary.
+
+### Results
+
+- Seed 831, 37 tokens including template. “A woman in a yellow raincoat holding a transparent umbrella at a night market, candid portrait, rain and pink neon reflections.”
+- Seed 122, 40 tokens including template. “A corner flower shop with a green sign that reads BLOOM, red flowers in silver buckets, a bicycle outside, sunny street photograph.”
+
+Each cell below gives CLI wall time with a saved FP32 embedding, including
+model loading, decoding and PNG output. VRAM is sampled every 200 ms.
+
+| Model | Steps | Portrait | Shop | Peak VRAM |
+|---|---:|---:|---:|---:|
+| Quality | 4 | 36.75 s | 32.80 s | 439 MiB |
+| Quality | 2 | 20.01 s | 17.08 s | 439 MiB |
+| Quality | 1 | 10.52 s | 9.53 s | 439 MiB |
+| Ordinary Klein BF16, 48 rows | 1 | 19.90 s | 16.55 s | 543 MiB |
+| RDM BF16 | 1 | 20.98 s | 17.13 s | 543 MiB |
+| RDM with Quality INT8 recipe | 1 | 7.87 s | 9.79 s | 345 MiB |
+
+The ordinary control runs overlapped the checkpoint download. A repeat
+of the INT8 RDM shop run took 7.88 s and produced the same PNG. Treat
+the timings as spot checks. The first fresh portrait runs took 44.90 s
+for Quality and 13.76 s for INT8 RDM. We repeated the pair after the
+download, with both models encoding the prompt in a new CLI process.
+
+| Fresh portrait repeat | Encode | Denoise | Wall | Peak process RSS | Sampled peak VRAM |
+|---|---:|---:|---:|---:|---:|
+| Quality, four steps | 8.6 s | 32.78 s | 42.74 s | 4.19 GiB | 439 MiB |
+| INT8 RDM, one step | 3.2 s | 5.94 s | 11.11 s | 4.15 GiB | 345 MiB |
+
+Median active GPU clocks were 1708 MHz in both repeats. WSL recorded
+no swap-in and about 1.2 MiB of swap-out across the pair and the shop
+repeat. Each fresh portrait matched its saved-embedding PNG byte for
+byte. The speedup includes both the shorter context and fewer steps.
+The BF16 RDM runs with saved prompts peaked at 7.02–7.55 GiB RSS.
+
+Both RDM variants kept the raincoat, umbrella and pink lighting,
+but changed the face, gaze and hand position. Both showed two bicycles
+and a garbled sign. Four-step Quality showed one bicycle and also
+misspelled the sign. Use RDM as a candidate for fast independent drafts.
+The 48-row limit and changed composition matter for a preview workflow.
+
+The local experiment is in `~/iris-lite-laptop/flux2-rdm.kohqVJ` in WSL.
+It contains the converter, scratch builds, model links, measurements,
+PNGs and a launcher. For example, from that directory run
+`./generate int8 831 'A woman in a yellow raincoat at a night market' draft.png`.
+The launcher also accepts `bf16`. The stock CLI has no RDM preset.
