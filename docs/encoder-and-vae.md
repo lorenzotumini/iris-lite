@@ -10,6 +10,7 @@ This document covers the MX330 experiments outside the FLUX.2 transformer denois
 - [Tiled FP32 VAE decode](#tiled-fp32-vae-decode)
 - [TAEF2 preview decoder](#taef2-preview-decoder)
   - [Detail and two-step preview checks](#detail-and-two-step-preview-checks)
+  - [TAEF2 integration](#taef2-integration)
 - [Host RAM during final decode](#host-ram-during-final-decode)
 - [Chained FP32 VAE residual blocks (Dropped)](#chained-fp32-vae-residual-blocks-dropped)
 
@@ -340,11 +341,45 @@ gap was 0.22 s and swap counters stayed flat. Treat that as one observed
 run. The two Quality runs had different prompt caching and host load,
 so their wall times are unsuitable for comparing recipes.
 
-TAEF2 is a strong preview candidate and worth offering for final images.
-Keep the original VAE available for fine detail and reproducibility.
-Intermediate predictions, editing, other resolutions and the TAEF2
-encoder still need separate checks. The same scratch archive contains
+The same scratch archive contains
 `extended-build.sh`, `extended-run.sh`, the latents, PNGs and verification logs.
+
+### TAEF2 integration
+
+The [FLUX.2 decoder setting](../README.md#flux2-decoder-selection) applies
+to BF16 and quantized transformers. The context selects the decoder once.
+The [TAEF2 loader](../iris_taef2.c) validates tensor types, shapes and byte
+counts and copies just the FP32 decoder weights. CPU and hybrid CUDA
+execute the same layer sequence. The CUDA path uses a single weight upload,
+three reusable activation buffers and the original VAE's tiled convolution
+kernel. A failed offload restarts the same decoder on the CPU.
+
+Automatic selection prefers installed TAEF2 weights. Original VAE loading
+is deferred until the first reference image needs encoding. Selecting
+`original` bypasses TAEF2, including for `iris_decode_latent` and step images.
+The TAEF2 encoder remains untested and unused.
+
+MX330 checks with the 4B model:
+
+- All five 512×512 TAEF2 outputs agreed with the prototype within one
+  level per channel. The original apple and bookshop decodes matched
+  the archived RGB pixels exactly. CPU and CUDA matched at 144×80.
+  At 256×192 a 32 MiB workspace forced CPU fallback, with at most one
+  level of difference from CUDA.
+- For the Quality 256×256 oil painting edit, the same latent decoded
+  with the original VAE reproduced the previous Quality pixels exactly.
+  TAEF2 changed fine brushstrokes. Its mean absolute RGB difference from
+  the original Quality decode was 15.78/255. An independent NumPy TAEF2
+  decode differed by one level in seven channel values.
+- Against the repository's original VAE edit reference, Quality scored
+  11.96 with the original decoder and 20.21 with TAEF2, exceeding the
+  20.00 threshold. Reference tests now explicitly request the original
+  decoder and retain the threshold. All three passed on Quality.
+  `make test-taef2` checks automatic and explicit selection and a
+  separate 48×32 NumPy reference. The same check passed on hybrid CUDA.
+
+Integration logs and comparisons are in
+`~/iris-lite-laptop/taef2-engine.24FzHE`.
 
 ---
 

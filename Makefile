@@ -11,7 +11,7 @@ UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
 # Source files
-SRCS = iris.c iris_kernels.c iris_tokenizer.c iris_vae.c iris_transformer_flux.c iris_transformer_zimage.c iris_transformer_flux3.c iris_sample.c iris_image.c jpeg.c iris_safetensors.c iris_qwen3.c iris_qwen3_tokenizer.c terminals.c
+SRCS = iris.c iris_kernels.c iris_tokenizer.c iris_vae.c iris_taef2.c iris_transformer_flux.c iris_transformer_zimage.c iris_transformer_flux3.c iris_sample.c iris_image.c jpeg.c iris_safetensors.c iris_qwen3.c iris_qwen3_tokenizer.c terminals.c
 OBJS = $(SRCS:.c=.o)
 CLI_SRCS = iris_cli.c linenoise.c embcache.c
 CLI_OBJS = $(CLI_SRCS:.c=.o)
@@ -103,7 +103,7 @@ cuda-offload: clean
 		DEV_LDFLAGS="-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ -lopenblas"
 	@echo "Built with OpenBLAS and experimental CUDA offload"
 
-iris_cuda_offload.o: iris_cuda_offload.cu iris_cuda_offload.h
+iris_cuda_offload.o: iris_cuda_offload.cu iris_cuda_offload.h iris_taef2.h iris.h
 	$(DEV_CC) -c -o $@ $<
 
 rocm: clean
@@ -190,6 +190,13 @@ test:
 test-quick:
 	@python3 run_test.py --flux-binary ./$(TARGET) --quick
 
+.PHONY: test-taef2
+MODEL_DIR ?= flux-klein-4b
+test-taef2:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
+	$(CC) $(CFLAGS_BASE) -DGENERIC_BUILD -I. debug/test_taef2.c $(SRCS) $(LDFLAGS) -o "$$tmp/test"; \
+	"$$tmp/test" "$(MODEL_DIR)"
+
 pngtest:
 	@echo "Running PNG compression compare test..."
 	@$(CC) $(CFLAGS_BASE) -I. png_compare.c iris_image.c -lm -o /tmp/iris_png_compare
@@ -234,7 +241,9 @@ endif
 iris.o: iris.c iris.h iris_kernels.h iris_safetensors.h iris_qwen3.h
 iris_kernels.o: iris_kernels.c iris_kernels.h iris_cuda_offload.h
 iris_tokenizer.o: iris_tokenizer.c iris.h
-iris_vae.o: iris_vae.c iris.h iris_kernels.h
+iris_vae.o: iris_vae.c iris.h iris_kernels.h iris_taef2.h
+iris_taef2.o: iris_taef2.c iris.h iris_kernels.h iris_taef2.h iris_safetensors.h
+iris_vae.mps.o iris_taef2.mps.o: iris_taef2.h
 iris_transformer_flux.o: iris_transformer_flux.c iris.h iris_kernels.h iris_safetensors.h iris_dev.h iris_cuda_offload.h
 iris_transformer_zimage.o: iris_transformer_zimage.c iris.h iris_kernels.h iris_safetensors.h iris_dev.h
 iris_transformer_flux3.o: iris_transformer_flux3.c iris.h iris_kernels.h iris_safetensors.h iris_dev.h

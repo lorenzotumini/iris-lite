@@ -49,7 +49,8 @@ The Python downloader is also available with `python -m pip install huggingface_
 
 For the smaller standalone **Iris Lite Quality v1** checkpoint (6.87 GiB),
 see [Quality setup](docs/quality.md). See [Model Download](#model-download)
-for the other checkpoints.
+for the other checkpoints. [Install TAEF2 once](#flux2-decoder-selection)
+to enable faster decoding across your FLUX.2 models.
 
 ## Example Output
 
@@ -218,12 +219,48 @@ Done -> /tmp/iris-.../image-0003.png (ref $2)
 **Other options:**
 ```
 -m, --mmap            Memory-mapped weights (default, fastest on MPS)
+    --decoder MODE    FLUX.2 decoder: auto (default), taef2, original
     --no-mmap         Disable mmap, load all weights upfront
     --no-license-info Suppress non-commercial license warning (9B model)
 -e, --embeddings PATH Load pre-computed text embeddings (advanced)
     --save-embeddings PATH Save exact FP32 prompt embeddings and exit
 -h, --help            Show help
 ```
+
+### FLUX.2 decoder selection
+
+The default `--decoder auto` uses [TAEF2](https://huggingface.co/madebyollin/taef2)
+when installed. It falls back to the original VAE when TAEF2 is absent
+or invalid. Both BF16 and quantized models use this policy. The CLI
+prints the selected decoder at startup. Iris never downloads weights
+during generation.
+
+Install the 10.7 MB checkpoint once for all FLUX.2 models on Linux or WSL
+with the Hugging Face CLI:
+
+```bash
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/iris-lite"
+hf download madebyollin/taef2 taef2.safetensors \
+  --revision bd244ebfe4398c84fbf312a2f1c868c676b500e3 --local-dir "$cache"
+echo "701d31c0ecbef3b609fe236e2e3a65ffb17f3a94237acdd771e8ea3194df557a  $cache/taef2.safetensors" | sha256sum -c -
+```
+
+For a single model, put the same file at `vae/taef2.safetensors` in its
+directory instead. A local file takes precedence over the shared cache.
+Use `--decoder taef2` to require valid TAEF2 weights, or
+`--decoder original` to reproduce original VAE output, including older
+generations. TAEF2 can soften fine textures or change brushstrokes.
+It affects final images and step previews. Image editing still uses
+the original encoder, so retain the original VAE for edits.
+
+On `make cuda-offload`, TAEF2 keeps activations on the GPU when the
+workspace fits. It uses the CPU when offload is unavailable, when
+`IRIS_CUDA_VAE=0`, and on other builds. Z-Image and FLUX.3 retain
+their original decoders. See the [decoder checks](docs/encoder-and-vae.md#taef2-integration).
+
+Library callers can keep `iris_load_dir()` for automatic selection or use
+`iris_load_dir_with_decoder(dir, IRIS_DECODER_ORIGINAL)` or
+`IRIS_DECODER_TAEF2`. Query the choice with `iris_decoder_name(ctx)`.
 
 ### Reusing exact prompt embeddings
 
@@ -249,7 +286,8 @@ Seed: 1705612345
 Saving... out.png 256x256 (0.1s)
 ```
 
-To reproduce the same image, use the printed seed:
+To reproduce the same image, use the printed seed with the same model,
+decoder and generation settings:
 ```
 $ ./iris -d flux-klein-4b -p "a landscape" -o out.png -S 1705612345
 ```
@@ -436,11 +474,15 @@ make info       # Show available backends for this platform
 Run the test suite to verify your build produces correct output:
 
 ```bash
-make test        # Run all tests
+make test        # Compare with original-decoder references
 make test-quick  # Run only the quick 64x64 test
+make test-taef2 MODEL_DIR=flux-klein-4b  # CPU decoder test with TAEF2 installed
 ```
 
-The tests compare generated images against reference images in `test_vectors/`. A test passes if the maximum pixel difference is within tolerance (to allow for minor floating-point variations across platforms).
+The reference PNG tests select `--decoder original` and check mean absolute
+pixel difference against the existing tolerance. `make test-taef2` checks
+decoder selection and decodes a known rectangular latent without running
+the transformer.
 
 **Test cases:**
 | Test | Size | Steps | Purpose |

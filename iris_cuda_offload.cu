@@ -1,5 +1,6 @@
 /* CPU inference with selective CUDA projections and streamed BF16 or INT8 weights. */
 #include "iris_cuda_offload.h"
+#include "iris_taef2.h"
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -667,6 +668,24 @@ __global__ static void vae_add_bias(float *out, const float *bias, int pixels,
     if (index < elements) out[index] += bias[index / pixels];
 }
 
+/* Tiled 3x3 convolution shared by the streamed VAE and resident TAEF2. */
+static bool vae_conv_device(float *out, const float *in, const float *weight,
+                            int h, int w, int taps, int channels, float *columns, int tile) {
+    const float one = 1.0f, zero = 0.0f;
+    int pixels = h * w;
+    for (int start = 0; start < pixels; start += tile) {
+        int count = pixels - start < tile ? pixels - start : tile;
+        size_t elements = (size_t)count * taps;
+        vae_im2col<<<(unsigned)((elements + 255) / 256), 256, 0, stream>>>(
+            columns, in, h, w, start, count, elements);
+        if (cudaGetLastError() != cudaSuccess ||
+            cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, count, channels, taps, &one,
+                        columns, count, weight, taps, &zero, out + start,
+                        pixels) != CUBLAS_STATUS_SUCCESS) return false;
+    }
+    return true;
+}
+
 int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,
                                const float *bias, int in_ch, int out_ch, int h, int w) {
     if (in_ch < 64 || out_ch < 64 || h <= 0 || w <= 0) return 0;
@@ -698,24 +717,12 @@ int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,
     float *dw = dout + output_elements;
     float *columns = (float *)workspace + fixed_elements;
     float *db = dw + weight_elements;
-    const float one = 1.0f, zero = 0.0f;
     if (cudaMemcpyAsync(di, in, input_elements * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
         cudaMemcpyAsync(dw, weight, weight_elements * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
         (bias && cudaMemcpyAsync(db, bias, out_ch * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess))
         goto failed;
 
-    for (int start = 0; start < (int)pixels; start += tile) {
-        int count = (int)pixels - start < tile ? (int)pixels - start : tile;
-        size_t elements = (size_t)count * taps;
-        vae_im2col<<<(unsigned)((elements + 255) / 256), 256, 0, stream>>>(
-            columns, di, h, w, start, count, elements);
-        // [pixels, taps] x [taps, out_ch], with the full output plane as ldc.
-        if (cudaGetLastError() != cudaSuccess ||
-            cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, count, out_ch, taps, &one,
-                        columns, count, dw, taps, &zero, dout + start,
-                        (int)pixels) != CUBLAS_STATUS_SUCCESS)
-            goto failed;
-    }
+    if (!vae_conv_device(dout, di, dw, h, w, taps, out_ch, columns, tile)) goto failed;
 
     if (bias)
         vae_add_bias<<<(unsigned)((output_elements + 255) / 256), 256, 0, stream>>>(
@@ -730,6 +737,92 @@ int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,
 failed:
     // The CPU fallback overwrites the result once any pending copies finish.
     return abort_offload(false);
+}
+
+__global__ static void tae_finish(float *x, const float *bias, const float *skip,
+                                  int elements, int pixels, int relu) {
+    int i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= elements) return;
+    float v = x[i] + (bias ? bias[i / pixels] : 0) + (skip ? skip[i] : 0);
+    x[i] = relu ? fmaxf(v, 0.f) : v;
+}
+
+__global__ static void tae_upsample(float *out, const float *in, int w, int elements) {
+    int i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i < elements) out[i] = in[(i / (2*w) / 2) * w + (i % (2*w)) / 2];
+}
+
+/* Four groups of 64 channels at the lowest spatial resolution. */
+__global__ static void tae_group_norm(float *x, const float *gamma, const float *beta, int pixels) {
+    __shared__ float buf[256];
+    int lane = threadIdx.x;
+    int start = blockIdx.x * 64 * pixels, end = start + 64 * pixels;
+    float mean = 0.f;
+    for (int pass = 0; pass < 2; pass++) {
+        float sum = 0.f;
+        for (int i = start + lane; i < end; i += 256) {
+            float v = x[i] - mean;
+            sum += pass ? v * v : v;
+        }
+        buf[lane] = sum;
+        __syncthreads();
+        for (int k = 128; k; k /= 2) {
+            if (lane < k) buf[lane] += buf[lane + k];
+            __syncthreads();
+        }
+        if (!pass) mean = buf[0] / (64 * pixels);
+        __syncthreads();
+    }
+    float inv = rsqrtf(buf[0] / (64 * pixels) + 1.e-5f);
+    for (int i = start + lane; i < end; i += 256)
+        x[i] = fmaxf(0.f, (x[i] - mean) * inv * gamma[i / pixels] + beta[i / pixels]);
+}
+
+int iris_cuda_offload_taef2(const iris_taef2 *net, const float *input, float *rgb, int h, int w) {
+    if (!iris_cuda_offload_available() || !vae_enabled) return 0;
+    const int tile = 4096;
+    const size_t stride = (size_t)h * w * 8 * 8 * 64;
+    size_t bytes = (3 * stride + tile * 64 * 9 + net->nweights) * sizeof(float);
+    if (bytes > workspace_limit || !prepare(bytes, 0)) return 0;
+    float *base = (float *)workspace;
+    float *buf[] = {base, base + stride, base + 2 * stride};
+    float *columns = base + 3 * stride;
+    float *weights = columns + tile * 64 * 9;
+    if (!upload_f32(weights, net->weights, net->nweights * sizeof(float)) ||
+        !upload_f32(base, input, (size_t)h * w * 32 * sizeof(float))) return abort_offload(false);
+    for (int i = 0; i < net->count; i++) {
+        const iris_tae_op *op = net->ops + i;
+        float *x = buf[op->a], *y = buf[op->b];
+        const float *weight = weights + op->weight;
+        const float *bias = op->bias >= 0 ? weights + op->bias : nullptr;
+        int pixels = h * w, elements = pixels * op->out;
+        if (op->kind == TAE_UP) {
+            elements = pixels * 4 * 64;
+            tae_upsample<<<(elements + 255)/256, 256, 0, stream>>>(y, x, w, elements);
+            h *= 2;
+            w *= 2;
+        } else if (op->kind == TAE_NORM) {
+            tae_group_norm<<<4, 256, 0, stream>>>(y, weight, bias, pixels);
+        } else {
+            if (op->kernel == 1) {
+                const float one = 1.f, zero = 0.f;
+                if (cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, pixels, op->out, op->in,
+                                &one, x, pixels, weight, op->in, &zero, y, pixels) != CUBLAS_STATUS_SUCCESS)
+                    return abort_offload(false);
+            } else if (!vae_conv_device(y, x, weight, h, w, op->in * 9, op->out, columns, tile)) {
+                return abort_offload(false);
+            }
+            const float *skip = op->skip >= 0 ? buf[op->skip] : nullptr;
+            if (bias || skip || op->relu)
+                tae_finish<<<(elements + 255)/256, 256, 0, stream>>>(y, bias, skip, elements, pixels, op->relu);
+        }
+        if (cudaGetLastError() != cudaSuccess) return abort_offload(false);
+    }
+    if (cudaMemcpyAsync(rgb, buf[net->ops[net->count-1].b], (size_t)3 * h * w * sizeof(float),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) return abort_offload(false);
+    if (iris_verbose) fprintf(stderr, "CUDA offload: TAEF2 %dx%d decode\n", w, h);
+    return 1;
 }
 
 __global__ static void quantize_rows(int8_t *dst, float *scales, const float *src, int cols) {

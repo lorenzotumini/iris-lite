@@ -49,7 +49,8 @@ allow them.
 | **Qwen3 token lookup** | Mapped rows | Mapped rows | Same encoder | Yes | Yes | Default in mmap mode on original and packed encoders. [Memory measurements](docs/encoder-and-vae.md#mapped-token-lookup-and-packed-flux2-encoder) |
 | **Qwen3 INT8 weights** | Optional | Optional | Independent | Yes | Yes | `pack_flux2_encoder.py --int8` quantizes the token table and 189 projections. Hybrid CUDA uses FP32 activations and GEMMs. [Encoder measurements](docs/encoder-and-vae.md#int8-qwen3-weights) |
 | **CLI exact embeddings (`-e`)** | Supported | Supported | Used in scratch | Yes | — | Saved about 14 s in the apple run · [Encoder](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
-| **VAE decoder — tiled 3×3 GPU convolutions** | Default | Default (FP32) | Same decoder | Yes | Yes | `IRIS_CUDA_VAE=0` disables · [VAE](docs/encoder-and-vae.md#tiled-fp32-vae-decode) |
+| **TAEF2 output decoder** | Auto when installed | Auto when installed | Same selection | Yes | Yes | Final images and step previews share the decoder. Edits use the original encoder. [Selection and checks](docs/encoder-and-vae.md#taef2-integration) |
+| **Original VAE — tiled 3×3 GPU convolutions** | Optional | Optional (FP32) | Same decoder | Yes | Yes | `--decoder original` or automatic fallback. `IRIS_CUDA_VAE=0` disables GPU decoding for both decoders. [VAE](docs/encoder-and-vae.md#tiled-fp32-vae-decode) |
 | **Host RAM during decode** | Default | Default | Untested | Yes | Yes | Linux drops resident transformer pages after sampling. VAE scratch lasts one pass and RGB convolution uses 32 MiB tiles. [Measurements](docs/encoder-and-vae.md#host-ram-during-final-decode) |
 
 ## Current bottlenecks on the MX330 baseline
@@ -154,7 +155,7 @@ repeat pairs with host stalls before drawing wall-time conclusions.
 
 ### Smaller models and distillation
 
-1. **TAEF2 decoder for Small and Quality.** The [detail and two-step preview checks](docs/encoder-and-vae.md#detail-and-two-step-preview-checks) preserved small lettering and composition, with softer portrait texture. Whole-run sampled VRAM reached 405 MiB on Small and 439 MiB on Quality. Evaluate an optional fast decoder for previews and finals, avoid loading an unused VAE and check other resolutions and editing before changing defaults. Keep the original VAE available for fine detail and reproducibility.
+1. **TAEF2 coverage.** [Automatic selection](docs/encoder-and-vae.md#taef2-integration) is implemented for FLUX.2. Check larger resolutions, intermediate predictions and repeated edits. Investigate GPU acceleration outside the hybrid CUDA build and smaller activation buffers when the workspace limit forces CPU decoding.
 2. **One-step transformer.** Evaluate [EPFL VITA's one-step Klein 4B](https://huggingface.co/epfl-vita/flux2-klein-1step-rdm) at 512×512 on held-out prompts. Verify weight layout, conditioning length and sampling against its reference before quantization. Compare with four-step Quality and one step of the existing checkpoint. Test whether a preview predicts the final composition at the same seed.
 3. **TAEF2 encoder for edits.** Hold the decoder fixed and compare reference fidelity after encoding, one edit and repeated edits. Measure the input encoding cost separately. Decoder tests alone cannot establish editing quality.
 4. **Intermediate decoder option.** If TAEF2 loses important texture or lettering, compare [Black Forest Labs' small decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder) on the same saved latents. It retains the original encoder.

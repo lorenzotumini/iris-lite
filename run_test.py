@@ -174,6 +174,11 @@ def run_test(binary: str, test: dict, model_dir: str) -> tuple[bool, str]:
         "-o", output_path,
     ]
 
+    # These regression PNGs were decoded with the original VAE. Installing
+    # optional weights must not silently change the reference configuration.
+    if "reference" in test:
+        cmd.extend(["--decoder", "original"])
+
     # Add input image for img2img tests
     if "input" in test:
         cmd.extend(["-i", test["input"]])

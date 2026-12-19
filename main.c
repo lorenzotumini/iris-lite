@@ -258,6 +258,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "      --no-mmap         Disable mmap, load all weights upfront\n");
     fprintf(stderr, "      --no-license-info Suppress non-commercial license warning\n");
     fprintf(stderr, "      --blas-threads N  Set number of BLAS threads (OpenBLAS only)\n");
+    fprintf(stderr, "      --decoder MODE    FLUX.2 output decoder: auto (default), taef2, original\n");
     fprintf(stderr, "  -h, --help            Show this help\n\n");
     fprintf(stderr, "Examples:\n");
     fprintf(stderr, "  %s -d model/ -p \"a cat on a rainbow\" -o cat.png\n", prog);
@@ -309,11 +310,13 @@ int main(int argc, char *argv[]) {
         {"debug-py",   no_argument,       0, 'D'},
         {"no-license-info", no_argument, 0, 258},
         {"blas-threads",required_argument, 0, 259},
+        {"decoder",    required_argument, 0, 263},
         {0, 0, 0, 0}
     };
 
     /* Parse arguments */
     char *model_dir = NULL;
+    iris_decoder decoder = IRIS_DECODER_AUTO;
     char *prompt = NULL;
     char *output_path = NULL;
     char *input_paths[MAX_INPUT_IMAGES] = {NULL};
@@ -383,6 +386,15 @@ int main(int argc, char *argv[]) {
             case 258: no_license_info = 1; break;
             case 'D': debug_py = 1; break;
             case 259: blas_threads = atoi(optarg); break;
+            case 263:
+                if (!strcmp(optarg, "auto")) decoder = IRIS_DECODER_AUTO;
+                else if (!strcmp(optarg, "original")) decoder = IRIS_DECODER_ORIGINAL;
+                else if (!strcmp(optarg, "taef2")) decoder = IRIS_DECODER_TAEF2;
+                else {
+                    fprintf(stderr, "Invalid --decoder '%s' (choose auto, taef2 or original)\n", optarg);
+                    return 1;
+                }
+                break;
             default:
                 print_usage(argv[0]);
                 return 1;
@@ -507,7 +519,7 @@ int main(int argc, char *argv[]) {
     if (output_level >= OUTPUT_NORMAL) fflush(stderr);
     timer_begin();
 
-    iris_ctx *ctx = iris_load_dir(model_dir);
+    iris_ctx *ctx = iris_load_dir_with_decoder(model_dir, decoder);
     if (!ctx) {
         fprintf(stderr, "\nError: Failed to load model: %s\n", iris_get_error());
         return 1;
@@ -533,6 +545,7 @@ int main(int argc, char *argv[]) {
     double load_time = timer_end();
     LOG_NORMAL(" done (%.1fs)\n", load_time);
     LOG_NORMAL("Model: %s\n", iris_model_info(ctx));
+    LOG_NORMAL("Decoder: %s\n", iris_decoder_name(ctx));
 
     /* License notice for models with usage restrictions (9B, FLUX.3) */
     const char *license = iris_license_notice(ctx);

@@ -6,6 +6,10 @@ describes the format, measurements and limitations.
 
 ## Use a prebuilt model
 
+Quality v1 retains the original VAE. [Installing TAEF2](../README.md#flux2-decoder-selection)
+in the shared cache enables automatic fast decoding without modifying
+the release directory. Use `--decoder original` for the release reference images.
+
 Copy the published model ID from Hugging Face into `MODEL_ID`. Run from
 the directory containing the [Iris Lite executable](../README.md#quick-start).
 

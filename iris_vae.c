@@ -14,6 +14,7 @@
 #include "iris.h"
 #include "iris_kernels.h"
 #include "iris_safetensors.h"
+#include "iris_taef2.h"
 #ifdef USE_CUDA_OFFLOAD
 #include "iris_cuda_offload.h"
 #endif
@@ -69,6 +70,11 @@ typedef struct {
 
 /* VAE context */
 typedef struct iris_vae {
+    /* A TAEF2 context only opens the original VAE when encoding a reference. */
+    iris_taef2 *tiny;
+    char *original_path;
+    struct iris_vae *original;
+
     /* Configuration */
     int z_channels;         /* 32 (Flux) or 16 (Z-Image) */
     int latent_channels;    /* z_channels * 4: 128 (Flux) or 64 (Z-Image) */
@@ -132,6 +138,21 @@ typedef struct iris_vae {
 
 /* Forward declarations */
 void iris_vae_free(iris_vae_t *vae);
+iris_vae_t *iris_vae_load_safetensors(safetensors_file_t *sf);
+
+iris_vae_t *iris_vae_load_taef2(const char *path, const char *original) {
+    iris_vae_t *vae = calloc(1, sizeof(*vae));
+    if (!vae) return NULL;
+    vae->tiny = iris_taef2_load(path);
+    vae->original_path = malloc(strlen(original) + 1);
+    if (!vae->tiny || !vae->original_path) {
+        iris_vae_free(vae);
+        return NULL;
+    }
+    strcpy(vae->original_path, original);
+    return vae;
+}
+
 #ifdef VAE_DEV
 static float *vae_encode_dev(iris_vae_t *vae, const float *img, int H, int W,
                              int *out_h, int *out_w);
@@ -438,6 +459,16 @@ static float *vae_finish_latent(iris_vae_t *vae, const float *moments, int batch
 float *iris_vae_encode(iris_vae_t *vae, const float *img,
                        int batch, int H, int W,
                        int *out_h, int *out_w) {
+    if (vae->tiny) {
+        if (!vae->original) {
+            safetensors_file_t *sf = safetensors_open(vae->original_path);
+            if (!sf) return NULL;
+            vae->original = iris_vae_load_safetensors(sf);
+            safetensors_close(sf);
+            if (!vae->original) return NULL;
+        }
+        vae = vae->original;
+    }
     /*
      * Encoder path:
      * [B, 3, H, W] -> conv_in -> down_blocks -> mid_block -> norm -> conv_out
@@ -1381,6 +1412,8 @@ static float *vae_encode_dev(iris_vae_t *vae, const float *img, int H, int W,
 iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
                                        int batch, int latent_h, int latent_w,
                                        int (*release_memory)(void *), void *opaque) {
+    if (vae->tiny)
+        return batch == 1 ? iris_taef2_decode(vae->tiny, latent, latent_h, latent_w) : NULL;
 #if !defined(VAE_DEV)
     (void)release_memory;
     (void)opaque;
@@ -1735,6 +1768,10 @@ error:
 
 void iris_vae_free(iris_vae_t *vae) {
     if (!vae) return;
+
+    iris_taef2_free(vae->tiny);
+    free(vae->original_path);
+    iris_vae_free(vae->original);
 
     free(vae->enc_conv_in_weight);
     free(vae->enc_conv_in_bias);
