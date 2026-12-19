@@ -12,6 +12,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Two, three, and four denoising steps](#two-three-and-four-denoising-steps)
 - [End-to-end baseline before compact checkpoints](#end-to-end-baseline-before-compact-checkpoints)
 - [One-step Klein on the MX330](#one-step-klein-on-the-mx330)
+  - [RDM prompt and resolution checks](#rdm-prompt-and-resolution-checks)
 
 ---
 
@@ -344,3 +345,62 @@ It contains the converter, scratch builds, model links, measurements,
 PNGs and a launcher. For example, from that directory run
 `./generate int8 831 'A woman in a yellow raincoat at a night market' draft.png`.
 The launcher also accepts `bf16`. The stock CLI has no RDM preset.
+
+### RDM prompt and resolution checks
+
+Four additional prompts used the same INT8 RDM prototype and stock
+two-step Quality. Both used TAEF2, 512×512 and fresh prompts. The
+times include encoding, denoising, decoding and PNG output in a new
+CLI process. Both models used the same seed within each pair.
+
+| Prompt | Seed | RDM | Quality | What changed |
+|---|---:|---:|---:|---|
+| Watercolor | 294 | 11.17 s | 25.16 s | Both captured the snowy square, yellow tram, umbrellas and tower. RDM placed a pedestrian directly in front of the tram. |
+| Poster | 608 | 10.84 s | 25.90 s | RDM showed three books as requested. Quality showed two. Both kept the colors and crescent moon. |
+| Tea | 731 | 13.75 s | 25.75 s | Both put two blue cups to the left of the pot. Only Quality showed a spout. |
+| Violin | 416 | 11.31 s | 25.23 s | Both showed three hands and a malformed bow. |
+
+- Watercolor of a yellow tram crossing a snowy European square at dusk, people with umbrellas, warm shop windows and a church tower.
+- A flat vector poster of a black cat sitting on three stacked books, a white crescent moon above it, solid orange background.
+- Exactly two blue cups to the left of one red teapot on a bare white table, soft studio photograph, no other objects.
+- Close photograph of a violinist playing on stage, left fingertips on the strings, right hand holding the bow, both hands visible.
+
+Median wall time across these four pairs was **11.24 s for RDM** and
+**25.49 s for Quality**. Sampled VRAM peaked at 345 and 439 MiB,
+respectively. Peak process RSS was 4.15–4.16 and 4.19 GiB. We repeated
+the violin pair on mains power after starting on battery. Both PNGs
+matched the battery runs byte for byte. Only mains timings appear above.
+Median active GPU clocks were 1708–1721 MHz and WSL swap-out stayed
+below 7 MiB per run. These are spot checks with one timed run per cell.
+
+Two additional RDM seeds tested specific failures. Seed 732 restored
+the teapot spout but lost the handle. Seed 417 showed two hands, neither
+holding the bow. The watercolor and poster make RDM promising as a fast
+standalone option. Check object geometry and hand placement before
+choosing an image for final use.
+
+All four prompts fit in 38–39 tokens including the 12-token chat
+template. As a separate tokenizer check, two 62-token requests ending
+in different teapot colors yielded identical first 48 tokens. An RDM
+preset should warn when truncation would drop part of the prompt or
+template.
+
+The raincoat prompt used the original saved 48-row embedding and seed
+831. The 512×512 baseline comes from the earlier run. Changing the
+latent dimensions changes the noise pattern even with the seed fixed.
+
+| RDM INT8 | Denoise | Wall | Peak process RSS | Sampled peak VRAM |
+|---|---:|---:|---:|---:|
+| 384×384 | 4.60 s | 5.95 s | 4.11 GiB | 255 MiB |
+| 512×512 | 6.18 s | 7.87 s | 4.12 GiB | 345 MiB |
+| 768×768 | 11.93 s | 14.15 s | 4.16 GiB | 605 MiB |
+
+All sizes retained the yellow raincoat and neon reflections. The 768×768
+image showed individual raindrops and more fabric detail, with a break
+in the umbrella shaft across the face. The 384×384 hands merged. All
+sizes kept five double blocks and the chain of 20 single blocks on
+CUDA. One seed per size establishes that these paths ran on the MX330.
+Use 512×512 as the starting point for further quality checks.
+
+The same WSL experiment directory holds `eval.sh`, `mains.sh`,
+`alternate.sh`, `checktokens.sh`, the PNGs and per-run resource logs.
