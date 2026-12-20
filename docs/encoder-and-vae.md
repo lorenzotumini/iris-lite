@@ -1,8 +1,9 @@
 # Text encoder (Qwen3) and VAE decoder optimizations
 
-This document covers the MX330 experiments outside the FLUX.2 transformer denoiser: Qwen3 prompt encoding and FP32 VAE decoding.
+This document covers Qwen3 prompt encoding, text conditioning and image decoding on the MX330.
 
 - [Qwen3 padding skip and exact embedding reuse](#qwen3-padding-skip-and-exact-embedding-reuse)
+- [Shorter Quality text conditioning](#shorter-quality-text-conditioning)
 - [Mapped token lookup and packed FLUX.2 encoder](#mapped-token-lookup-and-packed-flux2-encoder)
 - [INT8 Qwen3 weights](#int8-qwen3-weights)
 - [Q6_K gate and up weights in Qwen3](#q6_k-gate-and-up-weights-in-qwen3)
@@ -41,6 +42,95 @@ Paired savings ranged from 2.18–4.91 s (apple) and 1.51–2.84 s (workshop).
 
 The CLI loads saved embeddings with `-e` for text-to-image. Reference-image
 generation encodes its prompt and uses the same Qwen3 padding skip.
+
+---
+
+## Shorter Quality text conditioning
+
+The lossless Qwen3 optimization above still produces 512 rows. The
+FLUX.2 transformer attends to all of them, including contextualized padding.
+Removing rows can therefore change the image even when every prompt token
+fits. These tests kept the Quality weights, 512×512 canvas, four-step
+schedule, seed per scene and TAEF2 decoder fixed.
+
+### Saved embeddings
+
+On the MX330, the hybrid build at `e717998` used four OpenBLAS threads.
+The [raincoat and flower shop prompts](mx330-baseline-and-setup.md#one-step-klein-on-the-mx330)
+used seeds 831 and 122 and occupied 37 and 40 rows including the template.
+Both fresh 512-row exports and both reference PNGs reproduced the earlier
+files byte for byte. Each shorter input was the first `rows × 7680 × 4`
+bytes of that scene's FP32 export. The 48-row CLI warning is expected
+because the file has the same size as a Fast embedding.
+
+After warming the file cache, run order was 512, 128, 256, 48 for the
+portrait and the reverse for the shop. Each cell below shows **denoising /
+wall time** in seconds in a new CLI process. Wall time excludes encoding.
+VRAM is the sampled device peak at 200 ms intervals.
+
+| Quality rows | Portrait | Shop | Peak RSS | VRAM |
+|---|---:|---:|---:|---:|
+| 512 | 30.54 / 32.13 | 31.49 / 32.98 | 4.16 GiB | 439 MiB |
+| 256 | 26.26 / 27.92 | 26.19 / 27.79 | 4.15 GiB | 387 MiB |
+| 128, stock | 35.11 / 36.74 | 36.89 / 38.49 | 4.38 GiB | 363 MiB |
+| 128, CUDA experiment | 24.93 / 26.58 | 23.90 / 25.78 | 4.14 GiB | 363 MiB |
+| 48 | 23.36 / 24.99 | 24.13 / 25.80 | 4.13 GiB | 345 MiB |
+
+The stock CUDA projection cutoff requires at least 256 rows with an
+exception for 48-row text. At 128 rows, all 20 double-block calls lost
+within-block residency. The separate CUDA build extended the short-text
+exception in `projection_eligible` to 128 rows. Retesting the shop and
+then the portrait restored all 20 calls and reduced double-block time
+from 17.88–19.06 s to 8.28–8.75 s. All runs chained the single blocks.
+
+Both scenes remained recognizable. The portrait changed expression,
+hood and hand position. The shop kept the flowers, bicycle and green sign.
+The shorter runs spelled BLOOM more clearly on the front, but the
+48-row result simplified the storefront. Mean absolute RGB differences
+from 512 rows were 19.32 / 27.37 at 256, 26.67 / 32.42 at 128 with CUDA
+residency and 37.84 / 47.48 at 48 (portrait / shop, 0–255). These measure
+how much the images changed, not their quality.
+
+### Direct encoding
+
+A second scratch change shortened Qwen3 padding after tokenization only
+when the entire chat input fit. It allowed the same short-text CUDA
+exception for full-length Qwen3 projections. In separate export processes,
+wall times for the two prompts were 7.78–8.39 s at 512, 5.05–5.06 s at
+256, 3.59–3.65 s at 128 and 3.25–3.30 s at 48. The 256- and 128-row
+exports matched the corresponding 512-row prefixes byte for byte on
+both prompts. At 48 rows the relative L2 difference was below 0.00008%.
+
+### Fresh four-step generation
+
+The [watercolor tram prompt](mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks)
+used 39 tokens with the template and seed 294. One warm-cache run per
+length included prompt encoding, denoising, decoding and PNG output,
+in the order shown. The 512-row baseline used the stock binary.
+
+| Rows | Encode | Denoise | Wall | Peak RSS | Sampled VRAM |
+|---|---:|---:|---:|---:|---:|
+| 512 | 7.5 s | 31.13 s | 39.70 s | 4.19 GiB | 439 MiB |
+| 128 | 3.9 s | 24.32 s | 29.55 s | 4.16 GiB | 363 MiB |
+| 48 | 3.3 s | 23.49 s | 28.22 s | 4.16 GiB | 345 MiB |
+
+All three kept the yellow tram, umbrellas, church tower, lit windows
+and snowy street. The 128-row run saved 10.15 s (25.6%). The 48-row run
+saved another 1.33 s and changed the tram's angle and the skyline more.
+Across the three scenes, 128 rows consistently stayed closer to the
+512-row image than 48 did. Three short prompts cannot establish equivalent
+quality or predict adherence on longer requests.
+
+The laptop stayed on AC with at least 8.2 GiB available to Windows and
+no WSL swap I/O during the runs. Median active GPU clocks were 1,708 MHz
+and temperatures reached 71 °C. Windows CPU load varied. No GPU sampling
+gap exceeded 0.3 s. Treat the wall times as spot checks.
+
+Keep the 512-row default. Validate 128 rows on longer prompts, late details,
+edits and multiple seeds before considering an option. A shorter mode must
+preserve the complete prompt and distinguish cached lengths. Scripts,
+scratch diffs, logs, embeddings and PNGs are in
+`~/iris-lite-laptop/quality-context.cC28OY` on WSL.
 
 ---
 

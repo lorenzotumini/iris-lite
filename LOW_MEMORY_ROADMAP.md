@@ -44,7 +44,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
-1. **Shorter Quality conditioning.** Compare 512, 256, 128 and 48 rows using copies of saved FP32 embeddings. Keep the seed and schedule fixed and use prompts whose full chat templates fit. Removing contextualized padding can change attention. Check composition, detail, prompt adherence and denoising time before changing Qwen3 encoding or cache compatibility. [Lossless padding skip](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse)
+1. **Validate 128-row Quality conditioning.** The [first comparison](docs/encoder-and-vae.md#shorter-quality-text-conditioning) covered 512, 256, 128 and 48 rows. Keeping short text on CUDA reduced one fresh four-step run from 39.70 to 29.55 s at 128 rows. Images changed, so keep 512 as the default. Check longer prompts, late details, multiple seeds and edits. Any opt-in mode should retain the full prompt, fall back to longer contexts when needed and keep caches separate by length.
 2. **Transposed INT8 double-block MLPs.** Include streamed weight transposition in the measurement. Check both generation and editing against the existing single-block optimizations. Investigate recurring WSL timing gaps of about three seconds before interpreting small differences.
 
 ### Planned
@@ -62,6 +62,8 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Deferred
 
+- **Desktop GUI.** Build on the preview workflow once it is validated in the CLI. Keep cached prompts separate for Quality and Fast, and let users preview a Quality run before deciding whether to finish it.
+- **Example gallery.** Show Fast, two-step Quality and four-step Quality side by side. Record the prompt, seed, resolution, decoder and generation time. Include examples where Fast changes the composition.
 - **Iris Lite Small and further quantization.** Revisit for a concrete RAM or speed target. The [Q4_K input trial](docs/quantization.md#small-trial-with-q4_k-single-block-inputs) chained all 20 single blocks, reduced disk size from 6.87 to 6.18 GiB and lowered saved-embedding peak RSS from 4.48 to 3.79 GiB. Overall VRAM stayed at 599 MiB with the original VAE. If resumed, test outputs in the shared workspace, rerun idle timing pairs and compare several seeds against Quality. [Estimates down to 4.93 GiB](docs/quantization.md#iris-lite-small-size-estimates) remain untested.
 - **4 GiB GPUs.** Test compact streaming and partial residency when hardware and device support are available. The 3.79 GiB INT8 transformer alone leaves too little room for the [current 2 GiB reserve](iris_dev.h). Consider full residency only after measuring workspace needs and evaluating smaller weights.
 - **Platform validation.** Run full-checkpoint FLUX.3 inference and test Metal and ROCm when hardware and weights are available. Record the model, memory budget and fallback behavior.
