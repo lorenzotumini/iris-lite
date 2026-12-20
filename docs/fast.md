@@ -7,7 +7,19 @@ and [MX330 comparisons](mx330-baseline-and-setup.md#rdm-prompt-and-resolution-ch
 
 ## Run Fast
 
+**The Fast Hub upload is pending.** For now, [install Quality](quality.md#use-a-prebuilt-model)
+and [build Fast from the original RDM transformer](#from-the-original-rdm-transformer).
+Then run the `./iris` command below.
+
+After [building Iris Lite](../README.md#quick-start), use the
+[Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)
+to download the [complete Fast model](https://huggingface.co/lorenzotumini/iris-lite-fast).
+If you already have Quality, skip the full download and follow
+[Install alongside Quality](#install-alongside-quality) instead.
+
 ```bash
+hf download lorenzotumini/iris-lite-fast --local-dir iris-lite-fast
+(cd iris-lite-fast && sha256sum -c SHA256SUMS)
 ./iris -d ./iris-lite-fast -p "Watercolor of a yellow tram crossing a snowy square at dusk" \
   --seed 294 -o tram.png
 ```
@@ -43,6 +55,31 @@ the required assets against pinned hashes. It never needs the Quality
 transformer itself. Choose one of the following sources and a new
 destination directory. Run from the Iris Lite checkout.
 
+### From a prepacked Fast v1 transformer
+
+Download only the Fast transformer (3.79 GiB). The packer recognizes
+the reference file by SHA-256 and skips conversion. No quantizer or
+BF16 weights are required. The following commands run from the project
+root and use a temporary directory for the download. Allow 7.6 GiB
+of free space during installation. After the temporary copy is released,
+Fast adds 3.79 GiB to the Quality installation.
+
+```bash
+python3 - <<'PY'
+import subprocess
+import tempfile
+from pathlib import Path
+
+filename = "transformer/diffusion_pytorch_model.safetensors"
+with tempfile.TemporaryDirectory(dir=".") as tmp:
+    subprocess.run(["hf", "download", "lorenzotumini/iris-lite-fast", filename,
+                    "--local-dir", tmp], check=True)
+    subprocess.run(["python3", "pack_flux2_fast.py", "iris-lite-quality",
+                    Path(tmp) / filename, "iris-lite-fast"], check=True)
+PY
+(cd iris-lite-fast && sha256sum -c SHA256SUMS)
+```
+
 ### From the original RDM transformer
 
 Use an existing BF16 RDM file or download just the pinned transformer.
@@ -60,16 +97,6 @@ The packer splits double-block QKV, swaps the two halves of the final
 modulation and runs `iris-quantize --compact-attention`. The conversion
 uses the Python standard library. The source and Quality files remain
 unchanged.
-
-### From a prepacked Fast v1 transformer
-
-If you have the reference Fast v1 transformer, only this file needs to
-be transferred in addition to Quality. The packer recognizes it by
-SHA-256 and skips conversion. No quantizer or BF16 weights are required.
-
-```bash
-python3 pack_flux2_fast.py ./iris-lite-quality /path/to/fast/transformer/diffusion_pytorch_model.safetensors ./iris-lite-fast
-```
 
 | File | SHA-256 |
 |---|---|

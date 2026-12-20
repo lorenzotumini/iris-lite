@@ -22,15 +22,24 @@ modulation order. Use the Iris Lite loader with Fast support.
 
 ## Generate
 
-From the Iris Lite directory, with this model in `iris-lite-fast`, run
+Use Linux or WSL with Git, Make, a C compiler, OpenBLAS development
+files and the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli).
+For an older NVIDIA GPU with a compatible CUDA toolkit, replace `make blas`
+with [`make cuda-offload`](https://github.com/lorenzotumini/iris-lite#cuda-hybrid-offload).
 
 ```bash
+git clone https://github.com/lorenzotumini/iris-lite.git
+cd iris-lite
+make blas
+hf download lorenzotumini/iris-lite-fast --local-dir iris-lite-fast
+(cd iris-lite-fast && sha256sum -c SHA256SUMS)
 ./iris -d iris-lite-fast -p "Watercolor of a yellow tram crossing a snowy square at dusk" \
   -W 512 -H 512 --seed 294 -o tram.png
 ```
 
-The model includes the original VAE. Iris Lite selects the optional
-TAEF2 decoder automatically when installed. Keep the transformer config
+The 6.87 GiB model includes the original VAE. Iris Lite selects the optional
+[TAEF2 decoder](https://github.com/lorenzotumini/iris-lite#flux2-decoder-selection)
+automatically when installed. Keep the transformer config
 with the weights so Iris selects one step and 48 text positions.
 
 ## Limits
@@ -39,6 +48,14 @@ Use short prompts. The 48 positions include 12 chat template tokens.
 Late details can be truncated. Hands, lettering, object counts and geometry
 can be unreliable. A seed can produce a different composition in Quality.
 Evaluation focused on 512×512 text-to-image generation.
+
+## License
+
+This independent conversion is distributed under the
+[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+The download includes the license in `LICENSE.md`.
+Iris Lite repacked the first 27 Qwen3 layers, updated the encoder configuration
+and added the RDM variant to the transformer configuration.
 
 See the [build recipe and shared installation](https://github.com/lorenzotumini/iris-lite/blob/main/docs/fast.md)
 and [MX330 evaluation](https://github.com/lorenzotumini/iris-lite/blob/main/docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks).

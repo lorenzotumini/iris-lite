@@ -13,15 +13,15 @@ Quality v1 retains the original VAE. [Installing TAEF2](../README.md#flux2-decod
 in the shared cache enables automatic fast decoding without modifying
 the release directory. Use `--decoder original` for the release reference images.
 
-Copy the published model ID from Hugging Face into `MODEL_ID`. Run from
-the directory containing the [Iris Lite executable](../README.md#quick-start).
+Run from the [Iris Lite directory](../README.md#quick-start) after building.
+The [Quality v1 download](https://huggingface.co/lorenzotumini/iris-lite-quality)
+includes all weights for generation and editing.
 
 ```bash
-MODEL_ID=owner/iris-lite-quality
-hf download "$MODEL_ID" --local-dir iris-lite-quality
+hf download lorenzotumini/iris-lite-quality --local-dir iris-lite-quality
 (cd iris-lite-quality && sha256sum -c SHA256SUMS)
 ./iris -d iris-lite-quality -p "A red apple on a wooden table" \
-  -W 512 -H 512 --steps 4 --seed 123 -o apple.png
+  -W 512 -H 512 --seed 123 -o apple.png
 ```
 
 The [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)
@@ -68,31 +68,4 @@ fb3e021e51b8dd6ef3952c5870d4844f889480f2ffb7062b3fdabb7b59a5efdf  transformer/di
 ca70d2202afe6415bdbcb8793ba8cd99fd159cfe6192381504d6c4d3036e0f04  vae/diffusion_pytorch_model.safetensors
 ```
 
-## Release checklist for maintainers
-
-1. Compare the three standard FLUX.2 test images against the validated
-   Quality outputs. Check a new prompt at the same seed against the original
-   model. Review the [quantization results](quantization.md) and record
-   any limitations. Ensure the source recipe is available at the link in
-   the model card.
-2. Create a **private** model repository on the
-   [Hub](https://huggingface.co/new) named `iris-lite-quality`. Select the
-   Apache 2.0 license. Use a [fine-grained token](https://huggingface.co/settings/tokens)
-   with write permission for that repository. Enter it at the interactive
-   login prompt. Keep tokens out of files and command arguments.
-3. Check the account and repository visibility. Upload only the standalone
-   model folder, with its `README.md` at the repository root.
-
-```bash
-MODEL_ID=owner/iris-lite-quality
-hf auth login
-hf auth whoami
-hf upload "$MODEL_ID" ./iris-lite-quality . --commit-message "Iris Lite Quality v1"
-```
-
-4. Download the private copy into a new directory, verify `SHA256SUMS`
-   and generate the apple example with the downloaded files. Review the
-   rendered card and file list. Change visibility in
-   [repository settings](https://huggingface.co/docs/hub/repositories-settings)
-   when ready. Replace the example model ID in the quick start with the
-   public ID and record the Hub commit for reproducible downloads.
+For release checks and publication, see the [maintainer checklist](model-releases.md).

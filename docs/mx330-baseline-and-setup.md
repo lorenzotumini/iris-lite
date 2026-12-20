@@ -340,12 +340,10 @@ and a garbled sign. Four-step Quality showed one bicycle and also
 misspelled the sign. Use RDM as a candidate for fast independent drafts.
 The 48-row limit and changed composition matter for a preview workflow.
 
-The local experiment is in `~/iris-lite-laptop/flux2-rdm.kohqVJ` in WSL.
-It contains the converter, scratch builds, model links, measurements,
-PNGs and a launcher. For example, from that directory run
-`./generate int8 831 'A woman in a yellow raincoat at a night market' draft.png`.
-The launcher also accepts `bf16`. The later [Fast v1 integration](fast.md)
-supports compact RDM directly in the stock CLI.
+The original WSL experiment in `~/iris-lite-laptop/flux2-rdm.kohqVJ`
+used a scratch launcher and temporary weights. The measurements and
+PNGs remain archived. To run compact RDM now, use [Fast v1](fast.md)
+with the stock CLI.
 
 ### RDM prompt and resolution checks
 

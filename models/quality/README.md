@@ -22,14 +22,16 @@ the packed projections.
 
 ## Generate an image
 
-Build [Iris Lite](https://github.com/lorenzotumini/iris-lite#quick-start)
-with `make cuda-offload` for hybrid NVIDIA inference on Linux or WSL, or
-`make blas` for CPU inference. Copy the full model ID from this page
-into `MODEL_ID`. Run these commands from the Iris Lite directory.
+Use Linux or WSL with Git, Make, a C compiler, OpenBLAS development
+files and the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli).
+For an older NVIDIA GPU with a compatible CUDA toolkit, replace `make blas`
+with [`make cuda-offload`](https://github.com/lorenzotumini/iris-lite#cuda-hybrid-offload).
 
 ```bash
-MODEL_ID=owner/iris-lite-quality
-hf download "$MODEL_ID" --local-dir iris-lite-quality
+git clone https://github.com/lorenzotumini/iris-lite.git
+cd iris-lite
+make blas
+hf download lorenzotumini/iris-lite-quality --local-dir iris-lite-quality
 (cd iris-lite-quality && sha256sum -c SHA256SUMS)
 ./iris -d iris-lite-quality -p "A red apple on a wooden table" \
   -W 512 -H 512 --steps 4 --seed 123 -o apple.png
@@ -39,6 +41,9 @@ For editing, add `-i input.png` and describe the desired change in the prompt.
 Keep memory mapping enabled. Four steps are recommended for finished images.
 Two steps can give a rough preview.
 
+The original VAE is included. For faster decoding, [install TAEF2 once](https://github.com/lorenzotumini/iris-lite#flux2-decoder-selection).
+Use `--decoder original` to select the original VAE explicitly.
+
 ## What changed
 
 The source is [FLUX.2 Klein 4B, revision e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294).
@@ -47,7 +52,7 @@ updated the encoder configuration. The token table, 189 encoder projections
 and 100 transformer projections use symmetric INT8 weights with one FP32
 scale per row. The remaining retained weights keep their source precision.
 The tokenizer and VAE are unchanged. The hybrid CUDA path uses FP32
-activations and matrix multiplication.
+activations for Qwen3. Transformer projections can use INT8 arithmetic.
 
 ## Measurements and limitations
 
