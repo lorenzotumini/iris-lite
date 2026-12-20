@@ -261,9 +261,9 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "      --decoder MODE    FLUX.2 output decoder: auto (default), taef2, original\n");
     fprintf(stderr, "  -h, --help            Show this help\n\n");
     fprintf(stderr, "Examples:\n");
-    fprintf(stderr, "  %s -d model/ -p \"a cat on a rainbow\" -o cat.png\n", prog);
-    fprintf(stderr, "  %s -d model/ -p \"oil painting\" -i photo.png -o art.png\n", prog);
-    fprintf(stderr, "  %s -d model/ -p \"combine them\" -i car.png -i beach.png -o result.png\n", prog);
+    fprintf(stderr, "  %s -d iris-lite-fast -p \"a cat on a rainbow\" -o draft.png\n", prog);
+    fprintf(stderr, "  %s -d iris-lite-quality -p \"oil painting\" -i photo.png -o art.png\n", prog);
+    fprintf(stderr, "  %s -d iris-lite-quality -p \"combine them\" -i car.png -i beach.png -o result.png\n", prog);
 }
 
 /* ========================================================================

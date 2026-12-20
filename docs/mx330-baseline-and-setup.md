@@ -342,7 +342,7 @@ The 48-row limit and changed composition matter for a preview workflow.
 
 The original WSL experiment in `~/iris-lite-laptop/flux2-rdm.kohqVJ`
 used a scratch launcher and temporary weights. The measurements and
-PNGs remain archived. To run compact RDM now, use [Fast v1](models.md#iris-lite-fast-v1)
+PNGs remain archived. To run compact RDM now, use [Fast](models.md#iris-lite-fast)
 with the stock CLI.
 
 ### RDM prompt and resolution checks

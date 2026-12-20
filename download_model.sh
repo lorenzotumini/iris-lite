@@ -8,8 +8,8 @@ show_usage() {
     echo ""
     echo "Compact INT8 models (recommended for low-memory systems):"
     echo ""
-    echo "  quality       Iris Lite Quality v1 (FLUX.2 Klein 4B INT8, 4 steps, t2i + edit, 6.87 GiB)"
-    echo "  fast          Iris Lite Fast v1 (Klein 4B RDM INT8, 1 step, t2i only, 6.87 GiB)"
+    echo "  quality       Iris Lite Quality (FLUX.2 Klein 4B INT8, 4 steps, t2i + edit, 6.87 GiB)"
+    echo "  fast          Iris Lite Fast (Klein 4B RDM INT8, 1 step, t2i only, 6.87 GiB)"
     echo ""
     echo "Original BF16 models:"
     echo ""
@@ -26,7 +26,7 @@ show_usage() {
     echo ""
     echo "If this is your first time, we suggest downloading \"quality\":"
     echo "  $0 quality"
-    exit 1
+    exit "${1:-1}"
 }
 
 # Need at least one argument
@@ -40,6 +40,9 @@ shift
 
 # Map model name to repo and output directory
 case "$MODEL" in
+    -h|--help)
+        show_usage 0
+        ;;
     quality)
         ORG="lorenzotumini"
         REPO="iris-lite-quality"
@@ -152,27 +155,51 @@ dl() {
 }
 
 if [ -n "$COMPACT" ]; then
-    # Compact Iris Lite releases ship a SHA256SUMS manifest listing all files
+    if command -v sha256sum >/dev/null 2>&1; then
+        hash=(sha256sum)
+    elif command -v shasum >/dev/null 2>&1; then
+        hash=(shasum -a 256)
+    else
+        echo "Error: install sha256sum or shasum to verify the model." >&2
+        exit 1
+    fi
     mkdir -p "$OUT"
-    dl "$OUT/SHA256SUMS" "$BASE/SHA256SUMS"
-    while IFS= read -r line || [ -n "$line" ]; do
-        line="${line%$'\r'}"
-        [ -z "$line" ] && continue
-        file="${line#*  }"
-        if [ -z "$file" ] || [ "$file" = "$line" ]; then
-            echo "Error: malformed SHA256SUMS entry: $line"
+    tmp=$(mktemp -d "$OUT/.download.XXXXXX")
+    trap 'rm -f "$tmp/file" "$tmp/SHA256SUMS"; rmdir "$tmp"' EXIT
+    dl "$tmp/SHA256SUMS" "$BASE/SHA256SUMS"
+    # Validate the remote file list before using it to construct local paths.
+    entry='^[0-9a-f]{64}  (README\.md|LICENSE\.md|model_index\.json|(text_encoder|tokenizer|transformer|vae)/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)$'
+    if LC_ALL=C grep -Evq "$entry" "$tmp/SHA256SUMS"; then
+        echo "Error: malformed SHA256SUMS." >&2
+        exit 1
+    fi
+    for file in model_index.json transformer/config.json transformer/diffusion_pytorch_model.safetensors \
+                text_encoder/model.safetensors tokenizer/tokenizer.json vae/diffusion_pytorch_model.safetensors; do
+        if ! cut -c 67- "$tmp/SHA256SUMS" | grep -Fxq "$file"; then
+            echo "Error: SHA256SUMS missing $file" >&2
             exit 1
         fi
-        mkdir -p "$(dirname "$OUT/$file")"
-        dl "$OUT/$file" "$BASE/$file"
-    done < "$OUT/SHA256SUMS"
-    if command -v sha256sum >/dev/null 2>&1; then
-        (cd "$OUT" && sha256sum -c SHA256SUMS)
-    elif command -v shasum >/dev/null 2>&1; then
-        (cd "$OUT" && shasum -a 256 -c SHA256SUMS)
-    else
-        echo "Warning: sha256sum not found; skipped checksum verification."
-    fi
+    done
+    while read -r expected file || [ -n "$file" ]; do
+        target="$OUT/$file"
+        if [ -L "$(dirname "$target")" ] || [ -L "$target" ] || [ -d "$target" ]; then
+            echo "Error: unexpected link or directory at $target" >&2
+            exit 1
+        fi
+        # A file may be hard-linked to the other model. Never write through it.
+        if [ -f "$target" ] && [[ $("${hash[@]}" "$target") == "$expected "* ]]; then
+            echo "$file: already verified"
+            continue
+        fi
+        mkdir -p "$(dirname "$target")"
+        dl "$tmp/file" "$BASE/$file"
+        if [[ $("${hash[@]}" "$tmp/file") != "$expected "* ]]; then
+            echo "Error: checksum mismatch for $file" >&2
+            exit 1
+        fi
+        mv "$tmp/file" "$target"
+    done < "$tmp/SHA256SUMS"
+    mv "$tmp/SHA256SUMS" "$OUT/SHA256SUMS"
     echo "Done. -> $OUT"
     exit 0
 fi

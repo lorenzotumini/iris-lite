@@ -45,8 +45,8 @@ extern "C" {
 
 /* Tokenizer */
 #define IRIS_MAX_SEQ_LEN        512
-#define IRIS_RDM_SEQ_LEN         48  /* Fast v1, including the chat template */
-#define IRIS_RDM_SIZE           512  /* Fast v1 training resolution */
+#define IRIS_RDM_SEQ_LEN         48  /* Fast, including the chat template */
+#define IRIS_RDM_SIZE           512  /* Fast training resolution */
 #define IRIS_VOCAB_HASH_SIZE    150001
 
 /* Sampling */

@@ -2,8 +2,8 @@
 
 This document covers weight quantization experiments on the MX330 laptop for FLUX.2 Klein 4B, comparing Iris Lite INT8 sidecars, `stable-diffusion.cpp` GGUF models, and 4-bit (`Q4_K`) kernels.
 
-- [Iris Lite Quality v1](#iris-lite-quality-v1)
-- [Iris Lite Fast v1](#iris-lite-fast-v1)
+- [Iris Lite Quality](#iris-lite-quality)
+- [Iris Lite Fast](#iris-lite-fast)
 - [Iris Lite Small size estimates](#iris-lite-small-size-estimates)
 - [Small trial with Q4_K single-block inputs](#small-trial-with-q4_k-single-block-inputs)
 - [INT8 single-block projections](#int8-single-block-projections)
@@ -22,12 +22,12 @@ This document covers weight quantization experiments on the MX330 laptop for FLU
 
 ---
 
-## Iris Lite Quality v1
+## Iris Lite Quality
 
-The [standalone release recipe](models.md#iris-lite-quality-v1) freezes the 6.87 GiB compact
+The [standalone release recipe](models.md#iris-lite-quality) freezes the 6.87 GiB compact
 INT8 model. The [6.48 GiB mixed trial](#fused-int8-single-blocks-with-q5_k-double-blocks-and-q6_k-qwen3)
 showed no clear wall-time advantage and altered the violin geometry on
-one seed. Quality v1 keeps the fused INT8 single-block inputs and the
+one seed. Quality keeps the fused INT8 single-block inputs and the
 INT8 double-block MLP, attention and Qwen3 projections. The original
 VAE and tokenizer are included.
 
@@ -48,9 +48,9 @@ with two spouts. The composition remained similar, with small differences
 in shape and lighting. This single example illustrates a shared limitation.
 The comparison and packaging logs are in `~/iris-lite-laptop/quality-check.WUEx3l`.
 
-## Iris Lite Fast v1
+## Iris Lite Fast
 
-The [Fast packer](models.md#iris-lite-fast-v1) rebuilt the pinned EPFL VITA one-step
+The [Fast packer](models.md#iris-lite-fast) rebuilt the pinned EPFL VITA one-step
 transformer with the same 100 INT8 projection choices as Quality. The
 4,074,429,521-byte file matched the [RDM prototype](mx330-baseline-and-setup.md#one-step-klein-on-the-mx330)
 by SHA-256. Hard-linking the Qwen3, tokenizer and VAE files shared
@@ -79,7 +79,7 @@ Logs are in `~/iris-lite-laptop/flux2-rdm.kohqVJ/integrate`.
 
 ## Iris Lite Small size estimates
 
-These are projected directory sizes from the Quality v1 tensor shapes.
+These are projected directory sizes from the Quality tensor shapes.
 Each row adds one change to the preceding row. The estimates replace
 one INT8 byte per weight plus four bytes per row with 144 bytes per
 256 weights for Q4_K or 176 for Q5_K. Every selected row is divisible
@@ -87,7 +87,7 @@ by 256. Header changes and packing alignment are excluded.
 
 | Cumulative change | Estimated size | Additional saving |
 |---|---:|---:|
-| Quality v1 | 6.87 GiB | — |
+| Quality | 6.87 GiB | — |
 | Q4_K on 20 fused single-block inputs (QKV, gate and up) | 6.18 GiB | 711 MiB |
 | Q4_K on 20 single-block outputs | 5.87 GiB | 315 MiB |
 | Q4_K on 20 double-block MLP matrices | 5.52 GiB | 355 MiB |
@@ -107,7 +107,7 @@ and up matrices with Q4_K packed directly from the BF16 source. Each
 matrix stayed fused in one ggml CUDA matrix multiply with Q8_1
 activations. The adapter reused the Iris Lite workspace and ran SwiGLU
 on the GPU. Output projections, double blocks, Qwen3 and the VAE kept
-the Quality v1 recipe. This experiment requires the scratch loader.
+the Quality recipe. This experiment requires the scratch loader.
 
 The transformer file shrank from 4,074,429,673 to 3,329,036,937 bytes
 (711 MiB saved). Model sizes below count the unchanged components once.
@@ -115,7 +115,7 @@ The test directory links to those components in Quality.
 
 | Model | Model size | Peak process RSS | Sampled VRAM during denoising | Sampled peak VRAM overall |
 |---|---:|---:|---:|---:|
-| Quality v1 | 6.87 GiB | 4.48 GiB | 439 MiB | 599 MiB |
+| Quality | 6.87 GiB | 4.48 GiB | 439 MiB | 599 MiB |
 | Q4_K fused inputs | 6.18 GiB | 3.79 GiB | 405 MiB | 599 MiB |
 
 Each row held at both two and four steps on the MX330 with the same
@@ -673,7 +673,7 @@ Archive: `~/iris-lite-laptop/flux2-resident-q4k.c40mlb`.
 
 ## Historical intermediate recipes and legacy sidecars
 
-Use [Quality v1 or Fast v1](models.md) for normal inference. The commands
+Use [Quality or Fast](models.md) for normal inference. The commands
 below reproduce intermediate checkpoints and the legacy INT8 sidecar format
 used during development. Run them from the Iris Lite directory on Linux or
 WSL with a fresh destination directory for each comparison.

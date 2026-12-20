@@ -9,10 +9,10 @@ a model is downloaded.
 If you have limited memory, start with the two compact INT8 **FLUX.2 Klein 4B**
 models shipped by Iris Lite:
 
-- **Iris Lite Quality v1** (6.87 GiB, 4 steps): recommended default for
+- **[Iris Lite Quality](https://huggingface.co/lorenzotumini/iris-lite-quality)** (6.87 GiB, 4 steps): recommended default for
   finished images, editing (`-i`), and multi-reference generation. Use
   `--steps 2` for a quick preview of a 4-step Quality image.
-- **Iris Lite Fast v1** (6.87 GiB, 1 step): built on EPFL VITA's RDM
+- **[Iris Lite Fast](https://huggingface.co/lorenzotumini/iris-lite-fast)** (6.87 GiB, 1 step): built on EPFL VITA's RDM
   transformer for fast text-to-image drafts at 512×512. Keep prompts short
   (48 Qwen3 tokens including chat template; longer prompts are truncated).
   Because it uses a separately trained transformer, the same seed can produce
@@ -25,7 +25,7 @@ install both together in **10.66 GiB** total using hard links (see
 All original BF16 model families remain supported:
 
 - **FLUX.2 Klein** (Black Forest Labs):
-  - **4B distilled** (4 steps, auto guidance 1.0, fast; base for Quality v1).
+  - **4B distilled** (4 steps, auto guidance 1.0, fast; base for Quality).
   - **4B base** (50 steps default, CFG, slower with more variety).
   - **9B distilled** (4 steps, higher quality, non-commercial license).
   - **9B base** (50 steps, CFG, highest quality, non-commercial license).
@@ -59,9 +59,9 @@ cd iris-lite
 
 ### Generate your first image
 
-These commands use the CPU build; substitute `make cuda-offload` for hybrid
-NVIDIA inference. The downloader fetches **Iris Lite Quality v1** (6.87 GiB)
-and verifies `SHA256SUMS`:
+These commands use the CPU build. Substitute `make cuda-offload` for hybrid
+NVIDIA inference. The download script uses curl and `sha256sum` or `shasum`
+to fetch and verify **Iris Lite Quality** (6.87 GiB).
 
 ```bash
 make blas
@@ -70,7 +70,7 @@ make blas
   -W 512 -H 512 --seed 123 -o apple.png
 ```
 
-For one-step text-to-image drafts, download **Fast v1** instead:
+For one-step text-to-image drafts, download **Fast** instead:
 
 ```bash
 ./download_model.sh fast
@@ -78,8 +78,9 @@ For one-step text-to-image drafts, download **Fast v1** instead:
   --seed 294 -o tram.png
 ```
 
-If you prefer the Python downloader, use `python download_model.py quality`
-(or `fast`). Fast defaults to 512×512 and 1 step automatically. For faster
+For the Python downloader, install `huggingface_hub` and run
+`python3 download_model.py quality` or `python3 download_model.py fast`.
+Fast defaults to 512×512 and 1 step automatically. For faster
 decoding on both models, install TAEF2 once (see [FLUX.2 decoder selection](#flux2-decoder-selection)
 below). Keep memory mapping enabled to reduce RAM use, and run `./iris --help`
 for all options.
@@ -364,7 +365,7 @@ The device backend keeps weights resident when there is room and streams them wh
 
 `make cuda-offload` defaults to `GPU_ARCH=sm_61` for Pascal and needs a Pascal-compatible toolkit such as CUDA 12.4 for that target. It uses CUDA for large projections in the FLUX.2 pipeline, eligible transformer attention, and large VAE decoder convolutions. Eligible double blocks keep their activations on the GPU within each block.
 
-The hybrid build keeps activations on the GPU across consecutive single blocks by default when the workspace fits. This applies to both FP32 (BF16 weights) and compact INT8 checkpoints (Quality and Fast), for text-to-image and reference-image generation. Reference tokens increase the workspace required. The engine can fall back to one resident block at a time, then to separate CUDA or CPU operations. The verbose log reports completed GPU-resident single-block sequences and peak device workspace.
+The hybrid build keeps activations on the GPU across consecutive single blocks by default when the workspace fits. This works with BF16 weights, Quality and Fast. Reference images in ordinary Klein and Quality increase the workspace required. Fast supports text-to-image only. The engine can fall back to one resident block at a time, then to separate CUDA or CPU operations. The verbose log reports completed GPU-resident single-block sequences and peak device workspace.
 
 | Setting | Effect |
 | --- | --- |
@@ -382,7 +383,7 @@ The hybrid build keeps activations on the GPU across consecutive single blocks b
 
 ### Quantization
 
-Both **Quality v1** and **Fast v1** are self-contained **6.87 GiB** compact
+Both **Quality** and **Fast** are self-contained **6.87 GiB** compact
 INT8 checkpoints. Each packs:
 - the first 27 Qwen3 encoder layers (the token table and 189 projections in
   row-wise symmetric INT8 with FP32 scales; normalization weights kept BF16),
@@ -395,7 +396,7 @@ opened with `./iris -d`. Hybrid CUDA keeps Qwen3 activations in FP32 and runs
 transformer projections with INT8 kernels where supported; CPU fallback
 dequantizes tiles on demand. Keep memory mapping enabled.
 
-To rebuild Quality v1 or Fast v1 from upstream BF16 weights—or hard-link
+To rebuild Quality or Fast from upstream BF16 weights—or hard-link
 both models to share the encoder, tokenizer, and VAE (10.66 GiB total)—see
 [docs/models.md](docs/models.md). For quantization benchmarks, GGUF/Q4_K
 trials, and historical intermediate recipes, see
@@ -420,7 +421,9 @@ make info       # Show available backends for this platform
 
 ## Testing
 
-Run the test suite to verify your build produces correct output:
+The reference tests use the original BF16 `flux-klein-4b` checkpoint.
+If you installed both compact models, run their [profile checks](docs/models.md#verification)
+with `python3 debug/test_fast.py iris-lite-fast iris-lite-quality` instead.
 
 ```bash
 make test        # Compare with original-decoder references
@@ -436,7 +439,7 @@ the transformer.
 **Test cases:**
 | Test | Size | Steps | Purpose |
 |------|------|-------|---------|
-| Quick | 64x64 | 2 | Fast txt2img sanity check |
+| Quick | 64x64 | 2 | Basic txt2img sanity check |
 | Full | 512x512 | 4 | Validates txt2img at larger resolution |
 | img2img | 256x256 | 4 | Validates image-to-image transformation |
 | Z-Image | 256x256 | 2 | Z-Image smoke test (auto-detected) |
@@ -462,7 +465,8 @@ for both the compact Iris Lite models and the original upstream checkpoints.
 # or: python download_model.py fast
 ```
 
-Both scripts verify `SHA256SUMS` after download. To install Fast alongside
+Both scripts verify the files against `SHA256SUMS`. Rerunning the shell
+script skips files whose checksums already match. To install Fast alongside
 Quality with hard-linked shared files (10.66 GiB total instead of 13.74 GiB),
 see [docs/models.md](docs/models.md#install-alongside-quality).
 
@@ -504,8 +508,8 @@ pip install huggingface_hub && python download_model.py zimage-turbo
 
 | Model | Directory | Size | Components |
 |-------|-----------|------|------------|
-| Quality v1 (INT8) | `./iris-lite-quality` | 6.87 GiB | VAE, INT8 transformer (~3.8 GiB), INT8 Qwen3-4B (~2.9 GiB) |
-| Fast v1 (INT8 RDM) | `./iris-lite-fast` | 6.87 GiB | VAE, INT8 RDM transformer (~3.8 GiB), INT8 Qwen3-4B (~2.9 GiB) |
+| Quality (INT8) | `./iris-lite-quality` | 6.87 GiB | VAE, INT8 transformer (~3.8 GiB), INT8 Qwen3-4B (~2.9 GiB) |
+| Fast (INT8 RDM) | `./iris-lite-fast` | 6.87 GiB | VAE, INT8 RDM transformer (~3.8 GiB), INT8 Qwen3-4B (~2.9 GiB) |
 | 4B distilled | `./flux-klein-4b` | ~16GB | VAE, transformer (~8GB), Qwen3-4B (~8GB) |
 | 4B base | `./flux-klein-4b-base` | ~16GB | VAE, transformer (~8GB), Qwen3-4B (~8GB) |
 | 9B distilled | `./flux-klein-9b` | ~30GB | VAE (~300MB), Transformer (~17GB), Qwen3-8B (~15GB) |
@@ -522,9 +526,9 @@ loading, decoding, and PNG output):
 
 | Model | Steps | Fresh prompt | Sampled peak VRAM | Notes |
 | --- | ---: | ---: | ---: | --- |
-| Fast v1 | 1 | 11.24 s | 345 MiB | Median of 4 prompts |
-| Quality v1 | 2 | 25.49 s | 439 MiB | Same 4 prompts (preview) |
-| Quality v1 | 4 | 42.74 s | 439 MiB | Portrait repeat |
+| Fast | 1 | 11.24 s | 345 MiB | Median of 4 prompts |
+| Quality | 2 | 25.49 s | 439 MiB | Same 4 prompts (preview) |
+| Quality | 4 | 42.74 s | 439 MiB | Portrait repeat |
 
 File cache, laptop power mode, and background load affect wall time (an
 individual Fast integration check ran as slow as 24.09 s). Without TAEF2,
@@ -740,18 +744,18 @@ on the MX330 laptop (WSL2, `make cuda-offload`). They exclude the operating
 system, other apps, and GPU memory. Model size on disk and peak RAM are
 different measurements.
 
-### FLUX.2 Klein 4B (Quality v1, Fast v1, and BF16)
+### FLUX.2 Klein 4B (Quality, Fast, and BF16)
 
 | Checkpoint | Text encoding phase | Full run (with TAEF2) | Full run (original VAE) |
 | --- | --- | --- | --- |
-| **Fast v1** (INT8, 1 step) | — (48 rows) | ~4.15 GiB | — |
-| **Quality v1** (INT8, 4 steps) | ~3.21 GiB | ~4.19 GiB | ~4.50 GiB |
+| **Fast** (INT8, 1 step) | — (48 rows) | ~4.15 GiB | — |
+| **Quality** (INT8, 4 steps) | ~3.21 GiB | ~4.19 GiB | ~4.50 GiB |
 | **Original BF16** (4 steps, pre-compact baseline) | ~5.79 GiB (mapped lookup) | — | ~10.63 GiB |
 
 With `--no-mmap` on an original BF16 4B model, expect roughly **16 GiB+** of
 host RAM when keeping all weights resident upfront. Larger images, editing
 references, and uncompressed weights raise memory requirements further.
-Fast v1 uses the same encoder and VAE sizes as Quality v1 with a shorter
+Fast uses the same encoder and VAE sizes as Quality with a shorter
 48-token text context.
 
 ### 9B model

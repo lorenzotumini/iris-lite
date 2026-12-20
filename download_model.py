@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Download FLUX.2-klein model files from HuggingFace.
+Download Iris Lite and upstream model files from Hugging Face.
 
 Usage:
     python download_model.py MODEL [--token TOKEN] [--output-dir DIR]
@@ -35,8 +35,8 @@ Usage: python download_model.py MODEL [--token TOKEN] [--output-dir DIR]
 
 Compact INT8 models (recommended for low-memory systems):
 
-  quality       Iris Lite Quality v1 (FLUX.2 Klein 4B INT8, 4 steps, t2i + edit, 6.87 GiB)
-  fast          Iris Lite Fast v1 (Klein 4B RDM INT8, 1 step, t2i only, 6.87 GiB)
+  quality       Iris Lite Quality (FLUX.2 Klein 4B INT8, 4 steps, t2i + edit, 6.87 GiB)
+  fast          Iris Lite Fast (Klein 4B RDM INT8, 1 step, t2i only, 6.87 GiB)
 
 Original BF16 models:
 
@@ -57,16 +57,26 @@ If this is your first time, we suggest downloading "quality":
 
 def verify_checksums(model_dir: Path) -> bool:
     manifest = model_dir / "SHA256SUMS"
-    if not manifest.exists():
-        return True
+    if not manifest.is_file():
+        print("  MISSING: SHA256SUMS")
+        return False
+    required = {
+        "model_index.json", "transformer/config.json",
+        "transformer/diffusion_pytorch_model.safetensors",
+        "text_encoder/model.safetensors", "tokenizer/tokenizer.json",
+        "vae/diffusion_pytorch_model.safetensors",
+    }
     print("Verifying SHA256SUMS...")
     for line in manifest.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line:
             continue
-        expected, rel_path = line.split(None, 1)
+        expected, _, rel_path = line.partition("  ")
         target = model_dir / rel_path
-        if not target.exists():
+        if not rel_path or not target.resolve().is_relative_to(model_dir.resolve()):
+            print(f"  Invalid SHA256SUMS entry: {line}")
+            return False
+        if not target.is_file():
             print(f"  MISSING: {rel_path}")
             return False
         digest = hashlib.sha256()
@@ -76,6 +86,10 @@ def verify_checksums(model_dir: Path) -> bool:
         if digest.hexdigest() != expected:
             print(f"  MISMATCH: {rel_path}")
             return False
+        required.discard(rel_path)
+    if required:
+        print("  Missing from SHA256SUMS:", ", ".join(sorted(required)))
+        return False
     print("  All checksums OK.")
     return True
 
@@ -83,7 +97,7 @@ def verify_checksums(model_dir: Path) -> bool:
 def main():
     if len(sys.argv) < 2 or sys.argv[1].startswith('-'):
         print(USAGE_TEXT)
-        return 1
+        return 0 if sys.argv[1:] in (["-h"], ["--help"]) else 1
 
     parser = argparse.ArgumentParser(
         description='Download Iris Lite model files from HuggingFace'
@@ -168,13 +182,11 @@ def main():
             ignore_patterns=["*.bin", "*.pt", "*.pth"],  # Skip pytorch format
             token=token,
         )
-        print()
-        print("Download complete!")
-        print(f"Model saved to: {model_dir}")
-        print()
-
         if args.model in ("quality", "fast") and not verify_checksums(output_dir):
             return 1
+        print()
+        print(f"Download complete! Model saved to: {model_dir}")
+        print()
 
         # Show file sizes
         vae_path = output_dir / "vae" / "diffusion_pytorch_model.safetensors"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Iris Lite Fast v1 from Quality v1 components and the pinned RDM transformer."""
+"""Build Iris Lite Fast from Quality components and the pinned RDM transformer."""
 
 import argparse
 import json
@@ -105,7 +105,7 @@ def install_components(quality, model, copy):
         src = (quality / name).resolve(strict=True)
         dst = model / name
         if sha256(src) != expected:
-            raise ValueError(f"Expected Quality v1 component: {name}")
+            raise ValueError(f"Expected Quality component: {name}")
         dst.parent.mkdir(exist_ok=True)
         if name == CONFIG:
             config = json.loads(src.read_bytes())
@@ -126,7 +126,7 @@ def build(quality, source, destination, copy=False):
     print("Checking RDM transformer...", flush=True)
     digest = sha256(source)
     if digest not in (RDM_SHA, PACKED_SHA):
-        raise ValueError("Expected the pinned BF16 RDM or Fast v1 INT8 transformer. See docs/models.md.")
+        raise ValueError("Expected the pinned BF16 RDM or Fast INT8 transformer. See docs/models.md.")
     quantizer = ROOT / "iris-quantize"
     if digest == RDM_SHA and not quantizer.is_file():
         raise FileNotFoundError("Run 'make iris-quantize' first")
@@ -135,7 +135,7 @@ def build(quality, source, destination, copy=False):
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
         model = Path(temp) / "iris-lite-fast"
         model.mkdir()
-        print("Checking and installing Quality v1 components...", flush=True)
+        print("Checking and installing Quality components...", flush=True)
         install_components(quality, model, copy)
         if digest == PACKED_SHA:
             shutil.copyfile(source, model / TRANSFORMER)
@@ -145,13 +145,13 @@ def build(quality, source, destination, copy=False):
             convert_rdm(source, bf16)
             subprocess.run([quantizer, "--compact-attention", model / TRANSFORMER, bf16], check=True)
         finish_model(model, destination, ROOT / "models" / "fast")
-    print(f"Iris Lite Fast v1 is ready in {destination}")
+    print(f"Iris Lite Fast is ready in {destination}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("quality", type=Path, help="Quality v1 directory")
-    parser.add_argument("transformer", type=Path, help="BF16 RDM or prepacked Fast v1 transformer file")
+    parser.add_argument("quality", type=Path, help="Quality directory")
+    parser.add_argument("transformer", type=Path, help="BF16 RDM or prepacked Fast transformer file")
     parser.add_argument("destination", type=Path, help="New directory for Fast")
     parser.add_argument("--copy", action="store_true", help="Copy shared files instead of hard-linking them")
     args = parser.parse_args()

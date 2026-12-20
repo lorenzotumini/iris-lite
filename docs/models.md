@@ -1,7 +1,7 @@
 # Iris Lite model recipes and releases
 
-Iris Lite ships two compact INT8 **FLUX.2 Klein 4B** models: **Quality v1**
-(4-step general generation, editing, and multi-reference) and **Fast v1**
+Iris Lite ships two compact INT8 **FLUX.2 Klein 4B** models: **Quality**
+(4-step general generation, editing, and multi-reference) and **Fast**
 (1-step text-to-image using EPFL VITA's RDM transformer). Both share the
 same INT8 Qwen3 encoder, tokenizer, and original VAE.
 
@@ -11,9 +11,9 @@ into the Hugging Face downloads live in
 [models/quality/README.md](../models/quality/README.md) and
 [models/fast/README.md](../models/fast/README.md).
 
-## Iris Lite Quality v1
+## Iris Lite Quality
 
-Quality v1 converts the distilled FLUX.2 Klein 4B checkpoint into a
+Quality converts the distilled FLUX.2 Klein 4B checkpoint into a
 standalone **6.87 GiB** directory. It keeps the original VAE and tokenizer;
 installing TAEF2 in the shared cache enables faster decoding without
 modifying the model directory (use `--decoder original` for the release
@@ -51,7 +51,7 @@ encoder before transformer conversion) and runs
 weights, model card, Apache 2.0 license, and checksums are written. The
 script does not upload anything.
 
-Reference SHA-256 digests for v1 (`SHA256SUMS` also covers config,
+Reference SHA-256 digests (`SHA256SUMS` also covers config,
 tokenizer, model card, and license):
 
 ```text
@@ -60,10 +60,10 @@ fb3e021e51b8dd6ef3952c5870d4844f889480f2ffb7062b3fdabb7b59a5efdf  transformer/di
 ca70d2202afe6415bdbcb8793ba8cd99fd159cfe6192381504d6c4d3036e0f04  vae/diffusion_pytorch_model.safetensors
 ```
 
-## Iris Lite Fast v1
+## Iris Lite Fast
 
-Fast v1 pairs [EPFL VITA's RDM transformer](https://huggingface.co/epfl-vita/flux2-klein-1step-rdm)
-with the Quality v1 INT8 recipe. See the
+Fast pairs [EPFL VITA's RDM transformer](https://huggingface.co/epfl-vita/flux2-klein-1step-rdm)
+with the Quality INT8 recipe. See the
 [MX330 evaluation](mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks)
 for prompt and resolution checks.
 
@@ -76,7 +76,7 @@ Key behavioral differences from Quality:
 
 ### Install alongside Quality
 
-If you already have a Quality v1 directory, you can save **3.08 GiB** by
+If you already have a Quality directory, you can save **3.08 GiB** by
 hard-linking its Qwen3 encoder, tokenizer, and VAE into Fast (total
 **10.66 GiB** instead of 13.74 GiB). The packer verifies the shared assets
 against pinned hashes and never needs the Quality transformer.
@@ -87,7 +87,7 @@ both models. Either directory can be moved or removed independently.
 Copying, archiving, or uploading directories separately can duplicate the
 shared bytes. Use `--copy` for independent files or across filesystems.
 
-**From a prepacked Fast v1 transformer** (downloads 3.79 GiB, no quantizer or BF16 weights needed; allow ~7.6 GiB free during install):
+**From a prepacked Fast transformer** (downloads 3.79 GiB, no quantizer or BF16 weights needed; allow ~7.6 GiB free during install):
 
 ```bash
 python3 - <<'PY'
@@ -121,7 +121,7 @@ Quality files remain unchanged.
 | File | SHA-256 |
 | --- | --- |
 | Pinned RDM BF16 | `bc2d793ef21301c9f8a46e1c78bdb39a5d203e9604e664c1507652c4c3ffe8a1` |
-| Reference Fast v1 transformer | `704b7f2d32347612c24de7aec0b04961a7a302671c8a2864970094033d8b5056` |
+| Reference Fast transformer | `704b7f2d32347612c24de7aec0b04961a7a302671c8a2864970094033d8b5056` |
 
 ### Verification
 
@@ -137,14 +137,14 @@ counts hard-linked files once, in the first directory listed.
 
 ## Releases and maintainer checklist
 
-The recipes, model cards, and checksums above describe specific v1
+The recipes, model cards, and checksums above identify the exact
 weights. Keep a record of the engine commit and Hugging Face revision used
 for each verification.
 
 | Model | Engine | Hugging Face revision | SHA-256 of `SHA256SUMS` |
 | --- | --- | --- | --- |
-| Quality v1 | `90c742d` | [f784a15](https://huggingface.co/lorenzotumini/iris-lite-quality/tree/f784a15bf6006d1d563d2c7fe2fab290c6ff249a) | `be5c53fd65ca20990df7ff80e2bf33c20d370da24a5edaac286669cf4ad8c71c` |
-| Fast v1 | `90c742d` | [8437f75](https://huggingface.co/lorenzotumini/iris-lite-fast/tree/8437f7591f60ba65c4a6b6b5cd009446b96df398) | `1d6c91f73e04a9db483e8b7362977d1474a96e1ca6d5999d8fc06b3ba5a19a9d` |
+| Quality | `90c742d` | [a9eb4e9](https://huggingface.co/lorenzotumini/iris-lite-quality/tree/a9eb4e9bf1ffb22c522f83605263f44cbdbc62be) | `7fb836cb50b083c216eb1af006cfa31786ef128e36143be8b4e5f427c8e6e048` |
+| Fast | `90c742d` | [6ead901](https://huggingface.co/lorenzotumini/iris-lite-fast/tree/6ead9013219dfa4f773e1bcef08e82c123d0b7ec) | `9c0951ec2e23ea8a722865b6a306eb019ec25aad96d159eb58b16b69f07a0517` |
 
 ### Prepare a release
 
@@ -152,7 +152,7 @@ for each verification.
    `SHA256SUMS` entries, the model card, source attribution, license, and
    variant configuration.
 2. Run `make test` with the original Klein weights and compare Quality
-   against the [reference results](quantization.md#iris-lite-quality-v1).
+   against the [reference results](quantization.md#iris-lite-quality).
    For the pair, run `python3 debug/test_fast.py ./iris-lite-fast ./iris-lite-quality --shared`
    (omit `--shared` for independent copies). Check a fresh prompt, a saved
    embedding, and a Quality edit.
@@ -171,7 +171,7 @@ the project root:
 model=iris-lite-quality  # or iris-lite-fast
 repo="lorenzotumini/$model"
 (cd "$model" && sha256sum -c SHA256SUMS)
-hf upload "$repo" "$model" . --commit-message "Release $model v1"
+hf upload "$repo" "$model" . --commit-message "Release $model"
 ```
 
 Record the resulting commit and verify remote file names, sizes, and

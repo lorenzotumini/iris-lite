@@ -11,7 +11,7 @@ tags:
   - safetensors
 ---
 
-# Iris Lite Quality v1
+# Iris Lite Quality
 
 Generate and edit images locally with [Iris Lite](https://github.com/lorenzotumini/iris-lite).
 This community conversion of Black Forest Labs' distilled FLUX.2 Klein 4B
@@ -23,7 +23,7 @@ the packed projections.
 ## Generate an image
 
 Use Linux or WSL with Git, Make, a C compiler, OpenBLAS development
-files and the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli).
+files, curl and sha256sum. The download script verifies the files.
 For an older NVIDIA GPU with a compatible CUDA toolkit, replace `make blas`
 with [`make cuda-offload`](https://github.com/lorenzotumini/iris-lite#cuda-hybrid-offload).
 
@@ -31,15 +31,15 @@ with [`make cuda-offload`](https://github.com/lorenzotumini/iris-lite#cuda-hybri
 git clone https://github.com/lorenzotumini/iris-lite.git
 cd iris-lite
 make blas
-hf download lorenzotumini/iris-lite-quality --local-dir iris-lite-quality
-(cd iris-lite-quality && sha256sum -c SHA256SUMS)
+./download_model.sh quality
 ./iris -d iris-lite-quality -p "A red apple on a wooden table" \
   -W 512 -H 512 --steps 4 --seed 123 -o apple.png
 ```
 
 For editing, add `-i input.png` and describe the desired change in the prompt.
 Keep memory mapping enabled. Four steps are recommended for finished images.
-Two steps can give a rough preview.
+Use `--steps 2` to preview a composition. For one-step drafts with a
+different transformer, try [Iris Lite Fast](https://huggingface.co/lorenzotumini/iris-lite-fast).
 
 The original VAE is included. For faster decoding, [install TAEF2 once](https://github.com/lorenzotumini/iris-lite#flux2-decoder-selection).
 Use `--decoder original` to select the original VAE explicitly.
@@ -71,5 +71,5 @@ uses and limitations.
 
 Distributed under the [Apache License 2.0](LICENSE.md). Black Forest Labs
 created the original model. This is an independent conversion for Iris Lite.
-The [Quality recipe](https://github.com/lorenzotumini/iris-lite/blob/main/docs/models.md#iris-lite-quality-v1)
+The [Quality recipe](https://github.com/lorenzotumini/iris-lite/blob/main/docs/models.md)
 describes the source checksums and local build.

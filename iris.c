@@ -215,7 +215,7 @@ struct iris_ctx {
     int default_steps;
     float default_guidance;
     int is_distilled;  /* 1 = distilled, 0 = base with CFG */
-    int is_rdm;        /* Fast v1 uses a different transformer and text context */
+    int is_rdm;        /* Fast uses a different transformer and text context */
     int text_dim;      /* Text embedding dimension (7680 for 4B, varies for 9B) */
     int is_non_commercial; /* 1 if model has non-commercial license (9B) */
     int num_heads;     /* Transformer attention heads (24 for 4B, 32 for 9B) */

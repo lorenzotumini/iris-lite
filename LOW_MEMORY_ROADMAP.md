@@ -11,8 +11,8 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 ### Done (shipped)
 
 - **Compact INT8 models ([recipes and releases](docs/models.md)):**
-  - **Iris Lite Quality v1** (6.87 GiB): 4-step distilled FLUX.2 Klein 4B with INT8 Qwen3 (27 layers), 100 INT8 transformer projections (including double-block attention), original tokenizer and VAE. Text-to-image, editing, and multi-reference.
-  - **Iris Lite Fast v1** (6.87 GiB standalone, **+3.79 GiB** hard-linked alongside Quality): 1-step EPFL VITA RDM transformer with the same INT8 recipe, 512×512 default, 48 text positions. Text-to-image only.
+  - **Iris Lite Quality** (6.87 GiB): 4-step distilled FLUX.2 Klein 4B with INT8 Qwen3 (27 layers), 100 INT8 transformer projections (including double-block attention), original tokenizer and VAE. Text-to-image, editing, and multi-reference.
+  - **Iris Lite Fast** (6.87 GiB standalone, **+3.79 GiB** hard-linked alongside Quality): 1-step EPFL VITA RDM transformer with the same INT8 recipe, 512×512 default, 48 text positions. Text-to-image only.
 - **Hybrid CUDA execution (`make cuda-offload`, FLUX.2 Klein 4B):**
   - Within-block residency for double blocks and across-block chaining for single blocks (`IRIS_CUDA_SINGLE_CHAIN`) across txt2img, img2img, and multi-ref.
   - Fused INT8 SwiGLU epilogue and transposed INT8 weights on Pascal SM 6.1 (≥512 tokens) for both single-block projections.
@@ -42,7 +42,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 - **Chained FP32 VAE residual blocks:** Saved only 0.43 s in blocks / 0.63 s full decode. [Log](docs/encoder-and-vae.md#chained-fp32-vae-residual-blocks-dropped)
 - **Qwen3 MLP chaining:** Estimated ~0.64 s saving while requiring GPU SwiGLU. [Log](docs/encoder-and-vae.md#qwen3-projection-profile-mlp-chaining-dropped)
 - **4-bit unpack-to-INT8 on device:** Slower, higher VRAM, and ~3× worse SwiGLU L2 error than direct `Q4_K`. [Microbenchmark](docs/quantization.md#full-size-4-bit-mlp-projection-microbenchmark)
-- **Legacy INT8 sidecars (`IRIS_CUDA_INT8_WEIGHTS`):** Retained in code for compatibility while standalone compact checkpoints (Quality v1 / Fast v1) are the supported path. [Historical recipes](docs/quantization.md#historical-intermediate-recipes-and-legacy-sidecars)
+- **Legacy INT8 sidecars (`IRIS_CUDA_INT8_WEIGHTS`):** Retained in code for compatibility while standalone compact checkpoints (Quality / Fast) are the supported path. [Historical recipes](docs/quantization.md#historical-intermediate-recipes-and-legacy-sidecars)
 
 ## Planned work
 
@@ -74,7 +74,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 ### Smaller models and distillation
 
 1. **TAEF2 coverage:** Test larger resolutions, intermediate predictions, repeated edits, GPU acceleration outside `make cuda-offload`, and smaller activation buffers when workspace limits force CPU fallback.
-2. **Fast v1 breadth:** Broaden 384×384 and 768×768 checks before recommending those sizes; hands and object geometry remain unreliable.
+2. **Fast breadth:** Broaden 384×384 and 768×768 checks before recommending those sizes; hands and object geometry remain unreliable.
 3. **TAEF2 encoder for edits:** Measure input encoding cost and reference fidelity after one and repeated edits (decoder checks alone do not validate editing).
 4. **Intermediate decoder:** If TAEF2 softens important texture/lettering, benchmark [Black Forest Labs' small decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder) on saved latents.
 5. **Smaller text encoder:** Investigate distilling Qwen3's three extracted hidden states into a smaller network matching the 7,680-wide conditioning tensor.
@@ -91,9 +91,9 @@ Compact runs use TAEF2; pre-compact runs use the original VAE.
 
 | Model / configuration | Steps | Fresh wall time | Peak RSS | Sampled peak VRAM |
 | --- | ---: | ---: | ---: | ---: |
-| Fast v1 (compact INT8 RDM) | 1 | 11.24 s (median, 4 prompts) | ~4.15–4.16 GiB | 345 MiB |
-| Quality v1 (compact INT8) | 2 | 25.49 s (median, 4 prompts) | ~4.19 GiB | 439 MiB |
-| Quality v1 (compact INT8) | 4 | 42.74 s (portrait repeat) | ~4.19 GiB (4.50 GiB orig. VAE) | 439 MiB (599 MiB orig. VAE) |
+| Fast (compact INT8 RDM) | 1 | 11.24 s (median, 4 prompts) | ~4.15–4.16 GiB | 345 MiB |
+| Quality (compact INT8) | 2 | 25.49 s (median, 4 prompts) | ~4.19 GiB | 439 MiB |
+| Quality (compact INT8) | 4 | 42.74 s (portrait repeat) | ~4.19 GiB (4.50 GiB orig. VAE) | 439 MiB (599 MiB orig. VAE) |
 | Expanded INT8 (pre-compact, orig. VAE) | 4 | 67.66 s (2-run avg) | 7.93 GiB | 599 MiB |
 | BF16 / FP32 (pre-compact, orig. VAE) | 4 | 119.23 s (2-run avg) | 10.63 GiB | 603 MiB |
 
@@ -114,7 +114,7 @@ Key hybrid files:
 
 ### Optimization coverage matrix (FLUX.2 Klein 4B, `make cuda-offload`)
 
-The editing column applies to ordinary Klein; Fast v1 is text-to-image only
+The editing column applies to ordinary Klein; Fast is text-to-image only
 and shares the same block schedules with a 48-row text path.
 
 | Optimization / Stage | FP32 (BF16) | Compact / INT8 | Q4_K | txt2img | img2img / multi-ref | Notes |

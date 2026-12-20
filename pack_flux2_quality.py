@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Iris Lite Quality v1 from the original distilled FLUX.2 Klein 4B model."""
+"""Build Iris Lite Quality from the original distilled FLUX.2 Klein 4B model."""
 
 import argparse
 import hashlib
@@ -76,7 +76,7 @@ def build(source, destination):
         subprocess.run([quantizer, "--compact-attention", model / TRANSFORMER,
                         source / TRANSFORMER], check=True)
         finish_model(model, destination, RECIPE)
-    print(f"Iris Lite Quality v1 is ready in {destination}")
+    print(f"Iris Lite Quality is ready in {destination}")
 
 
 if __name__ == "__main__":
