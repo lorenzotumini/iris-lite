@@ -2,11 +2,16 @@
 set -e
 
 show_usage() {
-    echo "FLUX.2-klein Model Downloader"
+    echo "Iris Lite Model Downloader"
     echo ""
     echo "Usage: $0 MODEL [--token TOKEN]"
     echo ""
-    echo "Available models:"
+    echo "Compact INT8 models (recommended for low-memory systems):"
+    echo ""
+    echo "  quality       Iris Lite Quality v1 (FLUX.2 Klein 4B INT8, 4 steps, t2i + edit, 6.87 GiB)"
+    echo "  fast          Iris Lite Fast v1 (Klein 4B RDM INT8, 1 step, t2i only, 6.87 GiB)"
+    echo ""
+    echo "Original BF16 models:"
     echo ""
     echo "  4b            Distilled 4B (4 steps, fast, ~16 GB disk)"
     echo "  4b-base       Base 4B (50 steps, CFG, higher quality, ~16 GB disk)"
@@ -19,8 +24,8 @@ show_usage() {
     echo "By default this implementation uses mmap() so inference is often"
     echo "possible with less RAM than the model size."
     echo ""
-    echo "If this is your first time, we suggest downloading the \"4b\" model:"
-    echo "  $0 4b"
+    echo "If this is your first time, we suggest downloading \"quality\":"
+    echo "  $0 quality"
     exit 1
 }
 
@@ -35,6 +40,18 @@ shift
 
 # Map model name to repo and output directory
 case "$MODEL" in
+    quality)
+        ORG="lorenzotumini"
+        REPO="iris-lite-quality"
+        OUT="./iris-lite-quality"
+        COMPACT=1
+        ;;
+    fast)
+        ORG="lorenzotumini"
+        REPO="iris-lite-fast"
+        OUT="./iris-lite-fast"
+        COMPACT=1
+        ;;
     4b)
         REPO="FLUX.2-klein-4B"
         OUT="./flux-klein-4b"
@@ -133,6 +150,32 @@ dl() {
         exit 1
     fi
 }
+
+if [ -n "$COMPACT" ]; then
+    # Compact Iris Lite releases ship a SHA256SUMS manifest listing all files
+    mkdir -p "$OUT"
+    dl "$OUT/SHA256SUMS" "$BASE/SHA256SUMS"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        [ -z "$line" ] && continue
+        file="${line#*  }"
+        if [ -z "$file" ] || [ "$file" = "$line" ]; then
+            echo "Error: malformed SHA256SUMS entry: $line"
+            exit 1
+        fi
+        mkdir -p "$(dirname "$OUT/$file")"
+        dl "$OUT/$file" "$BASE/$file"
+    done < "$OUT/SHA256SUMS"
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "$OUT" && sha256sum -c SHA256SUMS)
+    elif command -v shasum >/dev/null 2>&1; then
+        (cd "$OUT" && shasum -a 256 -c SHA256SUMS)
+    else
+        echo "Warning: sha256sum not found; skipped checksum verification."
+    fi
+    echo "Done. -> $OUT"
+    exit 0
+fi
 
 if [ -n "$FLUX3" ]; then
     # FLUX.3 ships a modular pipeline index and keeps the tokenizer in text_encoder/

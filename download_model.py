@@ -12,10 +12,13 @@ This downloads the VAE, transformer, and Qwen3 text encoder needed for inference
 """
 
 import argparse
+import hashlib
 import sys
 from pathlib import Path
 
 MODELS = {
+    "quality": ("lorenzotumini/iris-lite-quality", "./iris-lite-quality"),
+    "fast": ("lorenzotumini/iris-lite-fast", "./iris-lite-fast"),
     "4b": ("black-forest-labs/FLUX.2-klein-4B", "./flux-klein-4b"),
     "4b-base": ("black-forest-labs/FLUX.2-klein-base-4B", "./flux-klein-4b-base"),
     "9b": ("black-forest-labs/FLUX.2-klein-9B", "./flux-klein-9b"),
@@ -26,11 +29,16 @@ MODELS = {
 }
 
 USAGE_TEXT = """\
-FLUX.2-klein Model Downloader
+Iris Lite Model Downloader
 
 Usage: python download_model.py MODEL [--token TOKEN] [--output-dir DIR]
 
-Available models:
+Compact INT8 models (recommended for low-memory systems):
+
+  quality       Iris Lite Quality v1 (FLUX.2 Klein 4B INT8, 4 steps, t2i + edit, 6.87 GiB)
+  fast          Iris Lite Fast v1 (Klein 4B RDM INT8, 1 step, t2i only, 6.87 GiB)
+
+Original BF16 models:
 
   4b            Distilled 4B (4 steps, fast, ~16 GB disk)
   4b-base       Base 4B (50 steps, CFG, higher quality, ~16 GB disk)
@@ -43,8 +51,33 @@ Available models:
 By default this implementation uses mmap() so inference is often
 possible with less RAM than the model size.
 
-If this is your first time, we suggest downloading the "4b" model:
-  python download_model.py 4b"""
+If this is your first time, we suggest downloading "quality":
+  python download_model.py quality"""
+
+
+def verify_checksums(model_dir: Path) -> bool:
+    manifest = model_dir / "SHA256SUMS"
+    if not manifest.exists():
+        return True
+    print("Verifying SHA256SUMS...")
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        expected, rel_path = line.split(None, 1)
+        target = model_dir / rel_path
+        if not target.exists():
+            print(f"  MISSING: {rel_path}")
+            return False
+        digest = hashlib.sha256()
+        with target.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != expected:
+            print(f"  MISMATCH: {rel_path}")
+            return False
+    print("  All checksums OK.")
+    return True
 
 
 def main():
@@ -53,12 +86,12 @@ def main():
         return 1
 
     parser = argparse.ArgumentParser(
-        description='Download FLUX.2-klein model files from HuggingFace'
+        description='Download Iris Lite model files from HuggingFace'
     )
     parser.add_argument(
         'model',
         choices=list(MODELS.keys()),
-        help='Model to download (4b, 4b-base, 9b, 9b-base)'
+        help='Model to download (quality, fast, 4b, 4b-base, 9b, 9b-base, zimage-turbo, flux3, flux3-base)'
     )
     parser.add_argument(
         '--output-dir', '-o',
@@ -88,7 +121,7 @@ def main():
     repo_id, default_dir = MODELS[args.model]
     output_dir = Path(args.output_dir if args.output_dir else default_dir)
 
-    print(f"FLUX.2 Model Downloader")
+    print(f"Iris Lite Model Downloader")
     print("================================")
     print()
     print(f"Repository: {repo_id}")
@@ -97,17 +130,31 @@ def main():
         print(f"Auth: using token")
     print()
 
-    # Files to download - VAE, transformer, Qwen3 text encoder, and model_index.json
-    patterns = [
-        "model_index.json",
-        "modular_model_index.json",
-        "vae/*.safetensors",
-        "vae/*.json",
-        "transformer/*.safetensors",
-        "transformer/*.json",
-        "text_encoder/*",
-        "tokenizer/*",
-    ]
+    # Files to download - VAE, transformer, Qwen3 text encoder, and model metadata
+    if args.model in ("quality", "fast"):
+        patterns = [
+            "README.md",
+            "LICENSE.md",
+            "SHA256SUMS",
+            "model_index.json",
+            "vae/*.safetensors",
+            "vae/*.json",
+            "transformer/*.safetensors",
+            "transformer/*.json",
+            "text_encoder/*",
+            "tokenizer/*",
+        ]
+    else:
+        patterns = [
+            "model_index.json",
+            "modular_model_index.json",
+            "vae/*.safetensors",
+            "vae/*.json",
+            "transformer/*.safetensors",
+            "transformer/*.json",
+            "text_encoder/*",
+            "tokenizer/*",
+        ]
 
     print("Downloading files...")
     print("(This may take a while depending on your connection)")
@@ -125,6 +172,9 @@ def main():
         print("Download complete!")
         print(f"Model saved to: {model_dir}")
         print()
+
+        if args.model in ("quality", "fast") and not verify_checksums(output_dir):
+            return 1
 
         # Show file sizes
         vae_path = output_dir / "vae" / "diffusion_pytorch_model.safetensors"
@@ -149,7 +199,7 @@ def main():
             print(f"  Total:        {total_size / 1024 / 1024 / 1024:.2f} GB")
         print()
         print("Usage:")
-        print(f"  ./flux -d {output_dir} -p \"your prompt\" -o output.png")
+        print(f"  ./iris -d {output_dir} -p \"your prompt\" -W 512 -H 512 -o output.png")
         print()
 
     except Exception as e:
