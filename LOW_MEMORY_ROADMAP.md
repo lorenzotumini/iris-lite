@@ -20,21 +20,17 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
   - Shared forward pass (`flux_forward_internal`) and unified single-block runner (`iris_cuda_offload_single_block`).
 - **Text encoder and decoder:**
   - Qwen3 padding skip (saved 2.0–2.8 s), mapped token lookup (encoding RSS 7.93 → 5.79 GiB), INT8 Qwen3 weights with FP32 activations (encoding RSS 5.76 → 3.21 GiB), and exact FP32 embedding export/reuse (`-e` / `--save-embeddings`).
-  - Automatic **TAEF2** decoder selection (`--decoder auto`, falling back to the original VAE; ~10 s faster decode and lower VRAM peak at 512×512). Original VAE keeps tiled 3×3 GPU convolutions (`IRIS_CUDA_VAE=0` disables GPU decode).
+  - **TAEF2** is selected automatically when installed for compatible FLUX.2 models, with the original VAE as fallback. It saved about 10 s of decode time and lowered peak VRAM at 512×512. Edits use the original encoder. Z-Image and FLUX.3 keep their original decoders. The hybrid build tiles 3×3 VAE convolutions on GPU unless `IRIS_CUDA_VAE=0`.
 - **Host RAM reductions:**
   - Transformer page release after sampling (`madvise(MADV_DONTNEED)` on Linux), one-pass VAE scratch, and 32 MiB RGB convolution tiles (peak RSS 7.36 → 5.46 GiB).
   - Mapped shared transformer weights and 512-row tiled FP32 modulation (4-step 512×512 peak RSS 5.46 → **4.47 GiB** saved embedding, **4.50 GiB** fresh prompt; **~4.2 GiB** with TAEF2).
 - **Device CUDA backend (`make cuda`):**
   - Free-VRAM checks before loading weights, layer/block streaming when residency would leave <2 GiB free, direct BF16 uploads, and OOM retry for GPU VAE decode after releasing the transformer.
 
-### In progress / experimental (scratch, not default)
-
-- **Iris Lite Small (`Q4_K` single-block inputs):** Reduced model size from 6.87 → 6.18 GiB and saved-embedding peak RSS from 4.48 → 3.79 GiB while keeping 599 MiB overall VRAM peak. **Open:** clean idle-laptop speed comparison and multi-seed preview quality checks; testing `Q4_K` single-block outputs in the shared workspace. Further [estimates down to 4.93 GiB](docs/quantization.md#iris-lite-small-size-estimates) are untested. [Trial log](docs/quantization.md#small-trial-with-q4_k-single-block-inputs)
-- **Across-block chaining for double blocks:** Scratch build saved ~0.24 s (FP32) and ~0.44 s (INT8) over 4 steps on MX330. Kept per-block schedule for now. [Log](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks)
-- **Mixed Q5_K / Q6_K MLP precision:** Splitting single-block inputs cost ~3.85 s over 4 steps; keeping single-block inputs fused INT8 with Q5_K double MLPs + Q6_K Qwen3 reached ~6.48 GiB estimated size with no clear wall-time win and geometry regressions on one seed. Releasing the extra Q6_K mapping cut RSS to 7.21 GiB in one check. [Calibration](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights) · [Combined runs](docs/quantization.md#fused-int8-single-blocks-with-q5_k-double-blocks-and-q6_k-qwen3)
-
 ### Dropped or superseded
 
+- **Chaining double blocks.** The estimated four-step saving was 0.24 s in FP32 and 0.44 s in INT8. Keep activations on CUDA within each double block and hand off to the host between blocks. [Trial](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks)
+- **Mixed Q5_K / Q6_K MLPs.** Splitting single-block inputs cost about 3.85 s over four steps. Keeping those inputs fused in INT8 with Q5_K double MLPs and Q6_K Qwen3 gave an estimated 6.48 GiB model, no clear speed gain and worse geometry on one seed. Keep the shipped INT8 recipe. [Calibration](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights) · [Combined runs](docs/quantization.md#fused-int8-single-blocks-with-q5_k-double-blocks-and-q6_k-qwen3)
 - **VRAM weight caching across steps (BF16 / INT8):** Retaining up to 847 MiB skipped ~2.5 GiB of uploads but added no gain in BF16 and ≤0.55 s in INT8 at +504–878 MiB VRAM. [VRAM controls](docs/quantization.md#fixed-precision-vram-controls)
 - **Double-buffered weight upload:** Saved 2.54 s in two projections, swamped by end-to-end variance. [Log](docs/mx330-baseline-and-setup.md#double-buffered-weight-upload-dropped)
 - **Prefetching next single-block projection (2nd stream):** Saved 1.57 s (1.5%) at +72 MiB VRAM and +72 MiB pinned staging. [Log](docs/block-residency-and-chaining.md#prefetching-the-next-single-block-projection-dropped)
@@ -44,45 +40,31 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 - **4-bit unpack-to-INT8 on device:** Slower, higher VRAM, and ~3× worse SwiGLU L2 error than direct `Q4_K`. [Microbenchmark](docs/quantization.md#full-size-4-bit-mlp-projection-microbenchmark)
 - **Legacy INT8 sidecars (`IRIS_CUDA_INT8_WEIGHTS`):** Retained in code for compatibility while standalone compact checkpoints (Quality / Fast) are the supported path. [Historical recipes](docs/quantization.md#historical-intermediate-recipes-and-legacy-sidecars)
 
-## Planned work
+## Performance roadmap
 
-### Hybrid CUDA and CPU (laptop target)
+### Next
 
-- **Transposed INT8 double-block MLPs:** Benchmark including streamed transpose cost (both single-block projections already use transposed INT8 at eligible shapes).
-- **Direct `Q4_K` in the shared workspace:** Test single-block outputs alongside inputs; rerun idle-laptop timing pairs; evaluate 2- and 3-step Small previews vs. 4-step Quality across more seeds (and consider showing a predicted clean latent mid-run).
-- **Offload cutoffs:** Profile smaller projections separately, including Intel Iris Plus / DirectML.
-- **Investigate WSL timing gaps:** Diagnose the recurring ~3 s sampling gaps before attributing small speed differences to kernel changes.
+1. **Shorter Quality conditioning.** Compare 512, 256, 128 and 48 rows using copies of saved FP32 embeddings. Keep the seed and schedule fixed and use prompts whose full chat templates fit. Removing contextualized padding can change attention. Check composition, detail, prompt adherence and denoising time before changing Qwen3 encoding or cache compatibility. [Lossless padding skip](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse)
+2. **Transposed INT8 double-block MLPs.** Include streamed weight transposition in the measurement. Check both generation and editing against the existing single-block optimizations. Investigate recurring WSL timing gaps of about three seconds before interpreting small differences.
 
-### Discrete GPU (`make cuda`)
+### Planned
 
-- **Partial weight retention budgets:** Compare keeping select weights resident alongside streamed blocks (leaving room for activations, workspace, and VAE decode) instead of all-or-nothing residency.
-- **Upload prefetch & profiling:** Profile weight uploads before overlapping next-block transfers on a second stream (weigh host RAM cost).
-- **VAE memory at higher resolutions:** Shrink VAE workspace to reduce transformer eviction/reload on OOM retries; measure fresh-process vs. in-process repeats.
-- **4 GiB GPU testing:** Compare streaming vs. full residency of quantized FLUX.2 Klein 4B when hardware is available.
+- **TAEF2 coverage.** Check larger resolutions, intermediate predictions and repeated edits. Measure the original encoder separately before testing a TAEF2 encoder for reference images. Investigate smaller activation buffers when the workspace limit forces CPU decode and GPU acceleration outside the hybrid build.
+- **Fast resolution coverage.** Broaden the [384×384 and 768×768 checks](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) before recommending those sizes. Check hands and object geometry.
+- **Preview workflow.** Use Fast for independent drafts and two-step Quality to approximate a four-step composition. Reuse prompt embeddings within each model. Compare time to first image and composition with displaying a predicted clean latent during a Quality run that can continue without restarting.
+- **Compact weights on the device backend.** The current `make cuda` transformer and Qwen3 paths bypass device execution for compact INT8 weights. Implement and measure compact streaming and residency separately from the hybrid backend. Profile uploads, partial retention, prefetch and host memory cost. Compare first and repeated generations, including high-resolution VAE decode and transformer eviction.
 
-### Faster modes (may change image output)
+### Research backlog
 
-| Technique | Idea and tradeoff |
-| --- | --- |
-| **Expand or mix quantization** | Keep sensitive matrices higher precision while compressing large MLPs/encoders to INT8 or `Q4_K`. Compare details, speed, VRAM, and RSS. |
-| **Fewer denoising steps** | 3 steps saved 20.4% wall time and 2 steps saved 41.3% (pre-chaining expanded INT8) at identical VRAM. Test alternate grids and editing across more seeds. |
-| **Generate smaller and upscale** | Render at 384×384 and upscale to 512×512 to cut transformer and VAE cost. |
-| **Reuse denoiser results** | Evaluate Cache-DiT-style reuse separately for 4-step Klein vs. simply running fewer steps. |
-| **Shorter text conditioning (Quality)** | Compare 512, 256, 128, and 48 rows on Quality (truncating saved FP32 embeddings first) before changing Qwen3 encoding or cache compatibility. |
-| **Selective block skipping** | Skip individual blocks at chosen timesteps and compare against fewer steps at matched runtime. |
+- **Alternative sampling.** Three and two steps saved 20.4% and 41.3% in [earlier expanded INT8 runs](docs/mx330-baseline-and-setup.md#two-three-and-four-denoising-steps). Evaluate alternate grids and edits. Compare selective block skipping or Cache-DiT-style reuse against fewer steps at matched runtime.
+- **Smaller networks and images.** Try generating at 384×384 and upscaling to 512×512. If TAEF2 loses important texture or lettering, compare [Black Forest Labs' small decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder) on saved latents. A distilled text encoder would need to reproduce the three Qwen3 hidden states used for 7,680-wide conditioning.
+- **Offload cutoffs.** Profile smaller projections separately. Treat Intel Iris Plus / DirectML as a separate backend investigation.
 
-### Smaller models and distillation
+### Deferred
 
-1. **TAEF2 coverage:** Test larger resolutions, intermediate predictions, repeated edits, GPU acceleration outside `make cuda-offload`, and smaller activation buffers when workspace limits force CPU fallback.
-2. **Fast breadth:** Broaden 384×384 and 768×768 checks before recommending those sizes; hands and object geometry remain unreliable.
-3. **TAEF2 encoder for edits:** Measure input encoding cost and reference fidelity after one and repeated edits (decoder checks alone do not validate editing).
-4. **Intermediate decoder:** If TAEF2 softens important texture/lettering, benchmark [Black Forest Labs' small decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder) on saved latents.
-5. **Smaller text encoder:** Investigate distilling Qwen3's three extracted hidden states into a smaller network matching the 7,680-wide conditioning tensor.
-
-### Platform validation
-
-- Full-checkpoint **FLUX.3** inference validation.
-- Runtime testing of **Metal (`make mps`)** and **ROCm (`make rocm`)** in this fork, recording model, memory budget, and fallback behavior.
+- **Iris Lite Small and further quantization.** Revisit for a concrete RAM or speed target. The [Q4_K input trial](docs/quantization.md#small-trial-with-q4_k-single-block-inputs) chained all 20 single blocks, reduced disk size from 6.87 to 6.18 GiB and lowered saved-embedding peak RSS from 4.48 to 3.79 GiB. Overall VRAM stayed at 599 MiB with the original VAE. If resumed, test outputs in the shared workspace, rerun idle timing pairs and compare several seeds against Quality. [Estimates down to 4.93 GiB](docs/quantization.md#iris-lite-small-size-estimates) remain untested.
+- **4 GiB GPUs.** Test compact streaming and partial residency when hardware and device support are available. The 3.79 GiB INT8 transformer alone leaves too little room for the [current 2 GiB reserve](iris_dev.h). Consider full residency only after measuring workspace needs and evaluating smaller weights.
+- **Platform validation.** Run full-checkpoint FLUX.3 inference and test Metal and ROCm when hardware and weights are available. Record the model, memory budget and fallback behavior.
 
 ## Current MX330 baseline snapshot
 
@@ -120,7 +102,7 @@ and shares the same block schedules with a 48-row text path.
 | Optimization / Stage | FP32 (BF16) | Compact / INT8 | Q4_K | txt2img | img2img / multi-ref | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | Single blocks — within-block residency | Default | Default | Scratch | Yes | Yes | [Log](docs/block-residency-and-chaining.md#within-block-activation-residency--single-blocks) |
-| Single blocks — across-block chaining | Default | Default | Untested | Yes | Yes | `IRIS_CUDA_SINGLE_CHAIN=0` disables · [Log](docs/block-residency-and-chaining.md#across-block-chaining--single-blocks--cuda-event-profiling) |
+| Single blocks — across-block chaining | Default | Default | [Scratch, inputs only](docs/quantization.md#small-trial-with-q4_k-single-block-inputs) | Yes | Yes | `IRIS_CUDA_SINGLE_CHAIN=0` disables · [Log](docs/block-residency-and-chaining.md#across-block-chaining--single-blocks--cuda-event-profiling) |
 | Single blocks — fused INT8 SwiGLU | N/A | Default | N/A | Yes | Yes | `IRIS_CUDA_SINGLE_BLOCK=0` selects CPU SwiGLU · [Log](docs/block-residency-and-chaining.md#chained-int8-single-block-swiglu) |
 | Transposed INT8 fused input & output | — | Default (SM 6.1, ≥512 tok) | — | Yes | Yes | [Input](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights) · [Output](docs/block-residency-and-chaining.md#transposed-int8-single-block-output-weights) |
 | Double blocks — within-block residency | Default | Default | No | Yes | Yes | Enabled when workspace fits · [Log](docs/block-residency-and-chaining.md#within-block-activation-residency--double-blocks) |
