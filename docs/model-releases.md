@@ -10,6 +10,7 @@ for verification.
 | Model | Engine | Hugging Face revision | SHA-256 of `SHA256SUMS` |
 | --- | --- | --- | --- |
 | Quality v1 | `90c742d` | [f784a15](https://huggingface.co/lorenzotumini/iris-lite-quality/tree/f784a15bf6006d1d563d2c7fe2fab290c6ff249a) | `be5c53fd65ca20990df7ff80e2bf33c20d370da24a5edaac286669cf4ad8c71c` |
+| Fast v1 | `90c742d` | [8437f75](https://huggingface.co/lorenzotumini/iris-lite-fast/tree/8437f7591f60ba65c4a6b6b5cd009446b96df398) | `1d6c91f73e04a9db483e8b7362977d1474a96e1ca6d5999d8fc06b3ba5a19a9d` |
 
 ## Prepare a release
 

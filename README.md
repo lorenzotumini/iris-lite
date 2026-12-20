@@ -9,16 +9,13 @@ Once the model is installed, generation works offline.
 
 | Model | Best for | Default steps | Download |
 | --- | --- | ---: | ---: |
-| [Quality](docs/quality.md) | Finished images, edits and multi-reference prompts. Use two steps for a preview. | 4 | 6.87 GiB |
-| [Fast](docs/fast.md) | One-step drafts and illustrations from short prompts. Text-to-image only. | 1 | 6.87 GiB |
+| [Quality](docs/quality.md) | Finished images, edits and multi-reference prompts. Use two steps for a preview. | 4 | [6.87 GiB](https://huggingface.co/lorenzotumini/iris-lite-quality) |
+| [Fast](docs/fast.md) | One-step drafts and illustrations from short prompts. Text-to-image only. | 1 | [6.87 GiB](https://huggingface.co/lorenzotumini/iris-lite-fast) |
 
 Both use compact INT8 weights. [Install both with shared files](docs/fast.md#install-alongside-quality)
 for **10.66 GiB** total. Fast uses a separately trained transformer, so
 the same seed can produce different compositions. For a preview of a
 Quality image, use Quality with `--steps 2`.
-
-The [Quality download](https://huggingface.co/lorenzotumini/iris-lite-quality) is available now.
-While the Fast upload is pending, [build Fast from the original RDM transformer](docs/fast.md#from-the-original-rdm-transformer).
 
 [Quick start](#quick-start) · [Examples](#example-output) · [Performance](#how-fast-is-it) ·
 [Other models](#model-download) · [Roadmap](LOW_MEMORY_ROADMAP.md)

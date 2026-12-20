@@ -7,10 +7,6 @@ and [MX330 comparisons](mx330-baseline-and-setup.md#rdm-prompt-and-resolution-ch
 
 ## Run Fast
 
-**The Fast Hub upload is pending.** For now, [install Quality](quality.md#use-a-prebuilt-model)
-and [build Fast from the original RDM transformer](#from-the-original-rdm-transformer).
-Then run the `./iris` command below.
-
 After [building Iris Lite](../README.md#quick-start), use the
 [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)
 to download the [complete Fast model](https://huggingface.co/lorenzotumini/iris-lite-fast).
