@@ -18,9 +18,9 @@ models shipped by Iris Lite:
   Because it uses a separately trained transformer, the same seed can produce
   different compositions than Quality.
 
-Both share the same INT8 Qwen3 encoder, tokenizer, and original VAE—you can
-install both together in **10.66 GiB** total using hard links (see
-[docs/models.md](docs/models.md#install-alongside-quality)).
+Run `./download_model.sh lite` to install both models in **10.66 GiB**
+using [hard links](docs/models.md#install-alongside-quality) and add
+the 10.7 MB TAEF2 decoder to the shared cache.
 
 All original BF16 model families remain supported:
 
@@ -78,12 +78,10 @@ For one-step text-to-image drafts, download **Fast** instead:
   --seed 294 -o tram.png
 ```
 
-For the Python downloader, install `huggingface_hub` and run
-`python3 download_model.py quality` or `python3 download_model.py fast`.
-Fast defaults to 512×512 and 1 step automatically. For faster
-decoding on both models, install TAEF2 once (see [FLUX.2 decoder selection](#flux2-decoder-selection)
-below). Keep memory mapping enabled to reduce RAM use, and run `./iris --help`
-for all options.
+Fast defaults to 512×512 and one step. If you downloaded either model
+individually, run `./download_model.sh taef2` once for [faster decoding](#flux2-decoder-selection).
+The [Python downloader](#model-download) accepts the same model names.
+Keep memory mapping enabled to reduce RAM use and run `./iris --help` for all options.
 
 The examples below also apply to upstream checkpoints—substitute your
 installed model directory for `flux-klein-4b`. Use Quality for editing and
@@ -271,14 +269,13 @@ or invalid. Both BF16 and quantized models use this policy. The CLI
 prints the selected decoder at startup. Iris never downloads weights
 during generation.
 
-Install the 10.7 MB checkpoint once for all FLUX.2 models on Linux or WSL
-with the Hugging Face CLI:
+The `lite` bundle includes TAEF2. To install it separately on Linux or WSL,
+run either command below. Both verify the [pinned checkpoint](https://huggingface.co/madebyollin/taef2/tree/bd244ebfe4398c84fbf312a2f1c868c676b500e3)
+and save it to `${XDG_CACHE_HOME:-$HOME/.cache}/iris-lite/taef2.safetensors`.
 
 ```bash
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/iris-lite"
-hf download madebyollin/taef2 taef2.safetensors \
-  --revision bd244ebfe4398c84fbf312a2f1c868c676b500e3 --local-dir "$cache"
-echo "701d31c0ecbef3b609fe236e2e3a65ffb17f3a94237acdd771e8ea3194df557a  $cache/taef2.safetensors" | sha256sum -c -
+./download_model.sh taef2
+# or: python3 download_model.py taef2
 ```
 
 For a single model, put the same file at `vae/taef2.safetensors` in its
@@ -421,11 +418,13 @@ make info       # Show available backends for this platform
 
 ## Testing
 
+After building Iris Lite, choose the tests for your installation.
+The [compact checks](docs/models.md#verification) use Quality and Fast.
 The reference tests use the original BF16 `flux-klein-4b` checkpoint.
-If you installed both compact models, run their [profile checks](docs/models.md#verification)
-with `python3 debug/test_fast.py iris-lite-fast iris-lite-quality` instead.
 
 ```bash
+make test-compact    # Exercise both compact models
+make test-downloads  # Offline installer checks, no weights or build needed
 make test        # Compare with original-decoder references
 make test-quick  # Run only the quick 64x64 test
 make test-taef2 MODEL_DIR=flux-klein-4b  # CPU decoder test with TAEF2 installed
@@ -454,21 +453,22 @@ python3 run_test.py --flux-binary ./iris --model-dir /path/to/model
 
 ## Model Download
 
-Use `./download_model.sh` (curl) or `python download_model.py` (`huggingface_hub`)
-for both the compact Iris Lite models and the original upstream checkpoints.
+Use `./download_model.sh` with curl or install `huggingface_hub` and use
+`python3 download_model.py` for the same downloads.
 
 **Compact INT8 models (recommended for low-memory systems):**
 ```bash
+./download_model.sh lite      # Quality + Fast + shared TAEF2 decoder
 ./download_model.sh quality   # 6.87 GiB, 4 steps, txt2img + edit + multi-ref
 ./download_model.sh fast      # 6.87 GiB, 1 step, txt2img only (48-token prompt limit)
-# or: python download_model.py quality
-# or: python download_model.py fast
+./download_model.sh taef2     # Decoder only
+# Python example: python3 download_model.py lite
 ```
 
-Both scripts verify the files against `SHA256SUMS`. Rerunning the shell
-script skips files whose checksums already match. To install Fast alongside
-Quality with hard-linked shared files (10.66 GiB total instead of 13.74 GiB),
-see [docs/models.md](docs/models.md#install-alongside-quality).
+Both scripts verify compact files against `SHA256SUMS`. After an interruption,
+rerun the same command to reuse completed files. If you already have one model,
+`lite` [shares matching files](docs/models.md#install-alongside-quality)
+with the other and downloads only missing or changed files.
 
 **4B Distilled model** (~16GB, fast 4-step inference):
 ```bash

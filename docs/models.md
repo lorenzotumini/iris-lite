@@ -76,33 +76,38 @@ Key behavioral differences from Quality:
 
 ### Install alongside Quality
 
-If you already have a Quality directory, you can save **3.08 GiB** by
-hard-linking its Qwen3 encoder, tokenizer, and VAE into Fast (total
-**10.66 GiB** instead of 13.74 GiB). The packer verifies the shared assets
-against pinned hashes and never needs the Quality transformer.
-
-By default the packer hard-links shared files on the same filesystem.
-**Treat shared files as read-only**—editing a linked file in place affects
-both models. Either directory can be moved or removed independently.
-Copying, archiving, or uploading directories separately can duplicate the
-shared bytes. Use `--copy` for independent files or across filesystems.
-
-**From a prepacked Fast transformer** (downloads 3.79 GiB, no quantizer or BF16 weights needed; allow ~7.6 GiB free during install):
+For a new install or to add the missing model to an existing installation, run
+one of these commands from the project directory.
 
 ```bash
-python3 - <<'PY'
-import subprocess
-import tempfile
-from pathlib import Path
+./download_model.sh lite
+# or: python3 download_model.py lite
+```
 
-filename = "transformer/diffusion_pytorch_model.safetensors"
-with tempfile.TemporaryDirectory(dir=".") as tmp:
-    subprocess.run(["hf", "download", "lorenzotumini/iris-lite-fast", filename,
-                    "--local-dir", tmp], check=True)
-    subprocess.run(["python3", "pack_flux2_fast.py", "iris-lite-quality",
-                    Path(tmp) / filename, "iris-lite-fast"], check=True)
-PY
-(cd iris-lite-fast && sha256sum -c SHA256SUMS)
+The installer creates `iris-lite-quality` and `iris-lite-fast` in the current
+directory. Use `lite --output-dir ~/models` with either downloader to put both
+folders under `~/models`. The [TAEF2 decoder](../README.md#flux2-decoder-selection)
+goes in the shared cache even with a custom model directory.
+
+The pair takes **10.66 GiB** plus 10.7 MB for TAEF2. The installer verifies
+both manifests and hard-links matching encoder, tokenizer and VAE files,
+including when you already have Fast. Adding Fast to Quality downloads
+only the 3.79 GiB transformer and small metadata files. On filesystems
+without hard links, the installer warns and copies the shared files
+instead. Allow **13.74 GiB** for separate copies.
+
+**Treat hard-linked files as read-only.** Editing one in place affects both
+models. Either model directory can be removed independently. Rerunning the
+installer verifies completed files and replaces changed files individually.
+
+#### Build Fast locally
+
+If you already have a prepacked Fast transformer, you can build Fast offline.
+The packer verifies the shared components against pinned hashes. Use a new
+destination and add `--copy` for independent files or across filesystems.
+
+```bash
+python3 pack_flux2_fast.py ./iris-lite-quality /path/to/transformer/diffusion_pytorch_model.safetensors ./iris-lite-fast
 ```
 
 **From the original BF16 RDM transformer** (requires ~11.1 GiB working space beyond source files for temporary layout conversion and INT8 output):
@@ -128,12 +133,15 @@ Quality files remain unchanged.
 ```bash
 (cd iris-lite-fast && sha256sum -c SHA256SUMS)
 du -sh iris-lite-quality iris-lite-fast
-python3 debug/test_fast.py ./iris-lite-fast ./iris-lite-quality --shared
+make test-compact SHARED=1
 ```
 
-`debug/test_fast.py` checks defaults, prompt truncation, saved embedding
-dimensions, and a generation. Omit `--shared` for a standalone copy. `du`
-counts hard-linked files once, in the first directory listed.
+The compact test checks defaults, prompt truncation, saved embedding
+dimensions and generation with each transformer. Fast runs at its default
+512×512 and Quality uses 64×64 to keep the check short. Omit `SHARED=1`
+for independent copies. `du` counts linked files once, in the first directory.
+For a custom location, use
+`make test-compact FAST_DIR=~/models/iris-lite-fast QUALITY_DIR=~/models/iris-lite-quality`.
 
 ## Releases and maintainer checklist
 
@@ -153,8 +161,8 @@ for each verification.
    variant configuration.
 2. Run `make test` with the original Klein weights and compare Quality
    against the [reference results](quantization.md#iris-lite-quality).
-   For the pair, run `python3 debug/test_fast.py ./iris-lite-fast ./iris-lite-quality --shared`
-   (omit `--shared` for independent copies). Check a fresh prompt, a saved
+   For the pair, run `make test-compact SHARED=1`
+   (omit `SHARED=1` for independent copies). Check a fresh prompt, a saved
    embedding, and a Quality edit.
 3. Confirm only intended files are included (17 files listed in
    `SHA256SUMS` plus the manifest itself). Exclude caches, credentials,

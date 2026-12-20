@@ -9,6 +9,10 @@ from pathlib import Path
 
 
 def check(binary, fast, quality, shared):
+    for model in (fast, quality):
+        if not (model / "model_index.json").is_file():
+            raise SystemExit(f"Missing model in {model}. Run ./download_model.sh lite or specify model directories.")
+
     def run(model, *args, fail=False):
         result = subprocess.run([binary, "-d", model, "-v", *args],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -44,6 +48,10 @@ def check(binary, fast, quality, shared):
         assert "--base" in info and not output.exists(), info
         info = run(fast, "-e", exact, "--seed", "42", "-o", output)
         assert "Steps: 1\n" in info and struct.unpack(">II", output.read_bytes()[16:24]) == (512, 512), info
+        # Exercise the Quality transformer with the saved prompt at minimal resolution.
+        output = folder / "quality.png"
+        info = run(quality, "-e", normal, "--seed", "42", "-W", "64", "-H", "64", "-o", output)
+        assert "Steps: 4\n" in info and struct.unpack(">II", output.read_bytes()[16:24]) == (64, 64), info
     print("Fast and Quality profile checks passed.")
 
 

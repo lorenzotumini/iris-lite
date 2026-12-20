@@ -46,6 +46,8 @@ endif
 	@echo "Other targets:"
 	@echo "  make clean    - Remove build artifacts"
 	@echo "  make test     - Run inference test"
+	@echo "  make test-compact - Check installed Quality and Fast models"
+	@echo "  make test-downloads - Test the downloaders offline (no weights needed)"
 	@echo "  make iris-quantize - Build the FLUX.2 INT8 checkpoint and sidecar packer"
 	@echo "  make pngtest  - Compare PNG load on compressed image"
 	@echo "  make info     - Show build configuration"
@@ -190,7 +192,15 @@ test:
 test-quick:
 	@python3 run_test.py --flux-binary ./$(TARGET) --quick
 
-.PHONY: test-taef2
+.PHONY: test-compact test-downloads test-taef2
+QUALITY_DIR ?= iris-lite-quality
+FAST_DIR ?= iris-lite-fast
+test-compact:
+	@python3 debug/test_fast.py "$(FAST_DIR)" "$(QUALITY_DIR)" --binary ./$(TARGET) $(if $(filter 1,$(SHARED)),--shared)
+
+test-downloads:
+	@python3 debug/test_download.py
+
 MODEL_DIR ?= flux-klein-4b
 test-taef2:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \

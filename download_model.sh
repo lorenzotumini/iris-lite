@@ -4,12 +4,17 @@ set -e
 show_usage() {
     echo "Iris Lite Model Downloader"
     echo ""
-    echo "Usage: $0 MODEL [--token TOKEN]"
+    echo "Usage: $0 MODEL [--token TOKEN] [--output-dir DIR]"
     echo ""
     echo "Compact INT8 models (recommended for low-memory systems):"
     echo ""
+    echo "  lite          Quality + Fast with shared files (10.66 GiB) and cached TAEF2"
     echo "  quality       Iris Lite Quality (FLUX.2 Klein 4B INT8, 4 steps, t2i + edit, 6.87 GiB)"
     echo "  fast          Iris Lite Fast (Klein 4B RDM INT8, 1 step, t2i only, 6.87 GiB)"
+    echo "  taef2         Optional FLUX.2 decoder (10.7 MB, shared cache)"
+    echo ""
+    echo "For lite, DIR is the parent of both model folders. TAEF2 stays in the cache."
+    echo "For quality, fast and taef2, DIR is the destination directory."
     echo ""
     echo "Original BF16 models:"
     echo ""
@@ -36,6 +41,8 @@ fi
 
 # First positional argument is the model name
 MODEL="$1"
+ORG="black-forest-labs"
+FLUX3=""
 shift
 
 # Map model name to repo and output directory
@@ -43,17 +50,8 @@ case "$MODEL" in
     -h|--help)
         show_usage 0
         ;;
-    quality)
-        ORG="lorenzotumini"
-        REPO="iris-lite-quality"
-        OUT="./iris-lite-quality"
-        COMPACT=1
-        ;;
-    fast)
-        ORG="lorenzotumini"
-        REPO="iris-lite-fast"
-        OUT="./iris-lite-fast"
-        COMPACT=1
+    lite|quality|fast|taef2)
+        OUT=""
         ;;
     4b)
         REPO="FLUX.2-klein-4B"
@@ -97,8 +95,15 @@ esac
 TOKEN=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --token)
+        --token|-t)
+            [ -n "$2" ] || show_usage
             TOKEN="$2"
+            shift
+            ;;
+        --output-dir|-o)
+            case "$MODEL" in lite|quality|fast|taef2) ;; *) show_usage ;; esac
+            [ -n "$2" ] || show_usage
+            OUT="$2"
             shift
             ;;
         *)
@@ -119,11 +124,6 @@ if [ -n "$TOKEN" ]; then
     echo "Using authentication token"
 fi
 
-echo "Downloading $REPO..."
-
-ORG="${ORG:-black-forest-labs}"
-BASE="https://huggingface.co/$ORG/$REPO/resolve/main"
-
 # Helper function to download with optional auth
 dl() {
     local rc=0
@@ -137,7 +137,9 @@ dl() {
         echo "Error: failed to download $(basename "$1")"
         echo "URL: $2"
         echo ""
-        if [ -z "$TOKEN" ]; then
+        if [[ "$MODEL" == lite || "$MODEL" == taef2 || "$MODEL" == fast || "$MODEL" == quality ]]; then
+            echo "Rerun the same command to reuse verified files."
+        elif [ -z "$TOKEN" ]; then
             echo "This may be a gated model that requires authentication."
             echo "  1. Accept the license at https://huggingface.co/$ORG/$REPO"
             echo "  2. Get your token from https://huggingface.co/settings/tokens"
@@ -154,19 +156,56 @@ dl() {
     fi
 }
 
-if [ -n "$COMPACT" ]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-        hash=(sha256sum)
-    elif command -v shasum >/dev/null 2>&1; then
-        hash=(shasum -a 256)
-    else
-        echo "Error: install sha256sum or shasum to verify the model." >&2
+# Stage beside the destination so replacement never writes through a hard link.
+verified() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [[ $("${hash[@]}" "$1") == "$2 "* ]]
+}
+
+install_file() {
+    local file="$1" expected="$2" target="$out/$1" source="$peer/$1"
+    if [ -L "$target" ] || [ -d "$target" ] || [ -L "$(dirname "$target")" ]; then
+        echo "Error: unexpected link or directory at $target" >&2
         exit 1
     fi
-    mkdir -p "$OUT"
-    tmp=$(mktemp -d "$OUT/.download.XXXXXX")
+    mkdir -p "$(dirname "$target")"
+    # Either model may already be installed. Share only matching components.
+    if [[ -n "$peer" && "$file" =~ ^(text_encoder|tokenizer|vae)/ &&
+          ! "$target" -ef "$source" && ! -L "$(dirname "$source")" ]] &&
+          verified "$source" "$expected"; then
+        if ! ln "$source" "$tmp/file" 2>/dev/null; then
+            echo "Hard links unavailable, using a separate copy of $file." >&2
+            verified "$target" "$expected" && return 0
+            cp "$source" "$tmp/file"
+        fi
+    elif verified "$target" "$expected"; then
+        echo "$file: already verified"
+        return 0
+    else
+        echo "Downloading $file..."
+        dl "$tmp/file" "$base/$file"
+        if ! verified "$tmp/file" "$expected"; then
+            echo "Error: checksum mismatch for $file" >&2
+            exit 1
+        fi
+    fi
+    mv "$tmp/file" "$target"
+}
+
+install_compact() (
+    local kind="$1" out="$2" peer="$3" tmp base file expected
+    echo "Installing $kind in $out..."
+    mkdir -p "$out"
+    tmp=$(mktemp -d "$out/.download.XXXXXX")
     trap 'rm -f "$tmp/file" "$tmp/SHA256SUMS"; rmdir "$tmp"' EXIT
-    dl "$tmp/SHA256SUMS" "$BASE/SHA256SUMS"
+    if [ "$kind" = taef2 ]; then
+        base="https://huggingface.co/madebyollin/taef2/resolve/bd244ebfe4398c84fbf312a2f1c868c676b500e3"
+        install_file taef2.safetensors 701d31c0ecbef3b609fe236e2e3a65ffb17f3a94237acdd771e8ea3194df557a
+        echo "TAEF2 ready in $out"
+        exit 0
+    fi
+
+    base="https://huggingface.co/lorenzotumini/iris-lite-$kind/resolve/main"
+    dl "$tmp/SHA256SUMS" "$base/SHA256SUMS"
     # Validate the remote file list before using it to construct local paths.
     entry='^[0-9a-f]{64}  (README\.md|LICENSE\.md|model_index\.json|(text_encoder|tokenizer|transformer|vae)/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)$'
     if LC_ALL=C grep -Evq "$entry" "$tmp/SHA256SUMS"; then
@@ -181,28 +220,41 @@ if [ -n "$COMPACT" ]; then
         fi
     done
     while read -r expected file || [ -n "$file" ]; do
-        target="$OUT/$file"
-        if [ -L "$(dirname "$target")" ] || [ -L "$target" ] || [ -d "$target" ]; then
-            echo "Error: unexpected link or directory at $target" >&2
-            exit 1
-        fi
-        # A file may be hard-linked to the other model. Never write through it.
-        if [ -f "$target" ] && [[ $("${hash[@]}" "$target") == "$expected "* ]]; then
-            echo "$file: already verified"
-            continue
-        fi
-        mkdir -p "$(dirname "$target")"
-        dl "$tmp/file" "$BASE/$file"
-        if [[ $("${hash[@]}" "$tmp/file") != "$expected "* ]]; then
-            echo "Error: checksum mismatch for $file" >&2
-            exit 1
-        fi
-        mv "$tmp/file" "$target"
+        install_file "$file" "$expected"
     done < "$tmp/SHA256SUMS"
-    mv "$tmp/SHA256SUMS" "$OUT/SHA256SUMS"
-    echo "Done. -> $OUT"
-    exit 0
-fi
+    mv "$tmp/SHA256SUMS" "$out/SHA256SUMS"
+    echo "Done. -> $out"
+)
+
+case "$MODEL" in
+    lite|quality|fast|taef2)
+        if command -v sha256sum >/dev/null 2>&1; then
+            hash=(sha256sum)
+        elif command -v shasum >/dev/null 2>&1; then
+            hash=(shasum -a 256)
+        else
+            echo "Error: install sha256sum or shasum to verify the model." >&2
+            exit 1
+        fi
+        cache="${XDG_CACHE_HOME:-$HOME/.cache}/iris-lite"
+        case "$MODEL" in
+            lite)
+                root="${OUT:-.}"
+                quality="$root/iris-lite-quality"
+                fast="$root/iris-lite-fast"
+                install_compact quality "$quality" "$fast"
+                install_compact fast "$fast" "$quality"
+                install_compact taef2 "$cache" ""
+                ;;
+            taef2) install_compact taef2 "${OUT:-$cache}" "" ;;
+            *) install_compact "$MODEL" "${OUT:-./iris-lite-$MODEL}" "" ;;
+        esac
+        exit 0
+        ;;
+esac
+
+echo "Downloading $REPO..."
+BASE="https://huggingface.co/$ORG/$REPO/resolve/main"
 
 if [ -n "$FLUX3" ]; then
     # FLUX.3 ships a modular pipeline index and keeps the tokenizer in text_encoder/

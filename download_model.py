@@ -13,7 +13,11 @@ This downloads the VAE, transformer, and Qwen3 text encoder needed for inference
 
 import argparse
 import hashlib
+import os
+import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 MODELS = {
@@ -35,8 +39,13 @@ Usage: python download_model.py MODEL [--token TOKEN] [--output-dir DIR]
 
 Compact INT8 models (recommended for low-memory systems):
 
+  lite          Quality + Fast with shared files (10.66 GiB) and cached TAEF2
   quality       Iris Lite Quality (FLUX.2 Klein 4B INT8, 4 steps, t2i + edit, 6.87 GiB)
   fast          Iris Lite Fast (Klein 4B RDM INT8, 1 step, t2i only, 6.87 GiB)
+  taef2         Optional FLUX.2 decoder (10.7 MB, shared cache)
+
+For lite, DIR is the parent of both model folders. TAEF2 stays in the cache.
+For other commands, DIR is the destination directory.
 
 Original BF16 models:
 
@@ -55,43 +64,104 @@ If this is your first time, we suggest downloading "quality":
   python download_model.py quality"""
 
 
-def verify_checksums(model_dir: Path) -> bool:
-    manifest = model_dir / "SHA256SUMS"
-    if not manifest.is_file():
-        print("  MISSING: SHA256SUMS")
-        return False
+TAEF2_REVISION = "bd244ebfe4398c84fbf312a2f1c868c676b500e3"
+TAEF2_SHA256 = "701d31c0ecbef3b609fe236e2e3a65ffb17f3a94237acdd771e8ea3194df557a"
+COMPACT = ("quality", "fast", "lite", "taef2")
+
+
+def read_manifest(path):
     required = {
         "model_index.json", "transformer/config.json",
         "transformer/diffusion_pytorch_model.safetensors",
         "text_encoder/model.safetensors", "tokenizer/tokenizer.json",
         "vae/diffusion_pytorch_model.safetensors",
     }
-    print("Verifying SHA256SUMS...")
-    for line in manifest.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        expected, _, rel_path = line.partition("  ")
-        target = model_dir / rel_path
-        if not rel_path or not target.resolve().is_relative_to(model_dir.resolve()):
-            print(f"  Invalid SHA256SUMS entry: {line}")
-            return False
-        if not target.is_file():
-            print(f"  MISSING: {rel_path}")
-            return False
-        digest = hashlib.sha256()
-        with target.open("rb") as f:
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                digest.update(chunk)
-        if digest.hexdigest() != expected:
-            print(f"  MISMATCH: {rel_path}")
-            return False
-        required.discard(rel_path)
-    if required:
-        print("  Missing from SHA256SUMS:", ", ".join(sorted(required)))
+    files = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        digest, _, name = line.partition("  ")
+        if (not re.fullmatch(r"[a-f0-9]{64}", digest) or name in files or
+                not re.fullmatch(r"README\.md|LICENSE\.md|model_index\.json|"
+                                 r"(text_encoder|tokenizer|transformer|vae)/[\w][\w.-]*", name)):
+            raise ValueError(f"Invalid SHA256SUMS entry: {line}")
+        files[name] = digest
+    missing = required - files.keys()
+    if missing:
+        raise ValueError("Missing from SHA256SUMS: " + ", ".join(sorted(missing)))
+    return files
+
+
+def verified(path, expected):
+    if path.is_symlink() or not path.is_file():
         return False
-    print("  All checksums OK.")
-    return True
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(4 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == expected
+
+
+def install_compact(kind, out, token, peer=None):
+    from huggingface_hub import hf_hub_download
+
+    print(f"Installing {kind} in {out}...")
+    out.mkdir(parents=True, exist_ok=True)
+    # Stage beside the destination so replacement never writes through a hard link.
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        def fetch(name):
+            print(f"Downloading {name}...", flush=True)
+            hf_hub_download(repo, name, revision=revision, local_dir=tmp, token=token)
+            return Path(tmp) / name
+
+        if kind == "taef2":
+            repo, revision = "madebyollin/taef2", TAEF2_REVISION
+            files = {"taef2.safetensors": TAEF2_SHA256}
+        else:
+            repo, revision = MODELS[kind][0], "main"
+            manifest = fetch("SHA256SUMS")
+            files = read_manifest(manifest)
+
+        for name, digest in files.items():
+            dest = out / name
+            if dest.is_symlink() or dest.parent.is_symlink() or dest.is_dir():
+                raise ValueError(f"Unexpected link or directory at {dest}")
+            dest.parent.mkdir(exist_ok=True)
+            if peer and name.startswith(("text_encoder/", "tokenizer/", "vae/")):
+                source = peer / name
+                if (not source.parent.is_symlink() and source.is_file() and
+                        not (dest.exists() and dest.samefile(source)) and verified(source, digest)):
+                    staged = Path(tmp) / "shared"
+                    try:
+                        os.link(source, staged)
+                    except OSError:
+                        print(f"Hard links unavailable, using a separate copy of {name}.", file=sys.stderr)
+                        if verified(dest, digest):
+                            continue
+                        shutil.copyfile(source, staged)
+                    staged.replace(dest)
+                    continue
+            if verified(dest, digest):
+                print(f"{name}: already verified")
+                continue
+            staged = fetch(name)
+            if not verified(staged, digest):
+                raise ValueError(f"Checksum mismatch for {name}")
+            staged.replace(dest)
+        if kind != "taef2":
+            manifest.replace(out / "SHA256SUMS")
+    print(f"{kind} ready in {out}")
+
+
+def download_compact(args):
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "iris-lite"
+    if args.model == "lite":
+        root = Path(args.output_dir or ".")
+        quality, fast = root / "iris-lite-quality", root / "iris-lite-fast"
+        install_compact("quality", quality, args.token, fast)
+        install_compact("fast", fast, args.token, quality)
+        install_compact("taef2", cache, args.token)
+    else:
+        default = cache if args.model == "taef2" else MODELS[args.model][1]
+        install_compact(args.model, Path(args.output_dir or default), args.token)
 
 
 def main():
@@ -104,8 +174,8 @@ def main():
     )
     parser.add_argument(
         'model',
-        choices=list(MODELS.keys()),
-        help='Model to download (quality, fast, 4b, 4b-base, 9b, 9b-base, zimage-turbo, flux3, flux3-base)'
+        choices=[*MODELS, "lite", "taef2"],
+        help='Model, lite bundle or taef2 decoder'
     )
     parser.add_argument(
         '--output-dir', '-o',
@@ -126,11 +196,16 @@ def main():
         print("Install with: pip install huggingface_hub")
         return 1
 
-    # Determine token: CLI arg > env var
+    args.token = args.token or os.environ.get('HF_TOKEN')
+    if args.model in COMPACT:
+        try:
+            download_compact(args)
+        except Exception as exc:
+            print(f"Download failed: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
     token = args.token
-    if not token:
-        import os
-        token = os.environ.get('HF_TOKEN')
 
     repo_id, default_dir = MODELS[args.model]
     output_dir = Path(args.output_dir if args.output_dir else default_dir)
@@ -145,30 +220,16 @@ def main():
     print()
 
     # Files to download - VAE, transformer, Qwen3 text encoder, and model metadata
-    if args.model in ("quality", "fast"):
-        patterns = [
-            "README.md",
-            "LICENSE.md",
-            "SHA256SUMS",
-            "model_index.json",
-            "vae/*.safetensors",
-            "vae/*.json",
-            "transformer/*.safetensors",
-            "transformer/*.json",
-            "text_encoder/*",
-            "tokenizer/*",
-        ]
-    else:
-        patterns = [
-            "model_index.json",
-            "modular_model_index.json",
-            "vae/*.safetensors",
-            "vae/*.json",
-            "transformer/*.safetensors",
-            "transformer/*.json",
-            "text_encoder/*",
-            "tokenizer/*",
-        ]
+    patterns = [
+        "model_index.json",
+        "modular_model_index.json",
+        "vae/*.safetensors",
+        "vae/*.json",
+        "transformer/*.safetensors",
+        "transformer/*.json",
+        "text_encoder/*",
+        "tokenizer/*",
+    ]
 
     print("Downloading files...")
     print("(This may take a while depending on your connection)")
@@ -182,8 +243,6 @@ def main():
             ignore_patterns=["*.bin", "*.pt", "*.pth"],  # Skip pytorch format
             token=token,
         )
-        if args.model in ("quality", "fast") and not verify_checksums(output_dir):
-            return 1
         print()
         print(f"Download complete! Model saved to: {model_dir}")
         print()
