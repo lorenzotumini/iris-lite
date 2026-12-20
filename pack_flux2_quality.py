@@ -58,7 +58,7 @@ def build(source, destination):
     print("Checking original FLUX.2 Klein 4B files...", flush=True)
     for name, expected in inputs.items():
         if sha256(source / name) != expected:
-            raise ValueError(f"Source checksum mismatch for {name}. See docs/quality.md for the pinned revision.")
+            raise ValueError(f"Source checksum mismatch for {name}. See docs/models.md for the pinned revision.")
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as temp:

@@ -18,12 +18,13 @@ This document covers weight quantization experiments on the MX330 laptop for FLU
 - [Fixed-precision VRAM controls (residency vs. lower-bit weights)](#fixed-precision-vram-controls)
 - [Full-size 4-bit MLP projection microbenchmark](#full-size-4-bit-mlp-projection-microbenchmark)
 - [Q4_K placement in within-block resident single blocks](#q4_k-placement-in-within-block-resident-single-blocks)
+- [Historical intermediate recipes and legacy sidecars](#historical-intermediate-recipes-and-legacy-sidecars)
 
 ---
 
 ## Iris Lite Quality v1
 
-The [standalone release recipe](quality.md) freezes the 6.87 GiB compact
+The [standalone release recipe](models.md#iris-lite-quality-v1) freezes the 6.87 GiB compact
 INT8 model. The [6.48 GiB mixed trial](#fused-int8-single-blocks-with-q5_k-double-blocks-and-q6_k-qwen3)
 showed no clear wall-time advantage and altered the violin geometry on
 one seed. Quality v1 keeps the fused INT8 single-block inputs and the
@@ -49,7 +50,7 @@ The comparison and packaging logs are in `~/iris-lite-laptop/quality-check.WUEx3
 
 ## Iris Lite Fast v1
 
-The [Fast packer](fast.md) rebuilt the pinned EPFL VITA one-step
+The [Fast packer](models.md#iris-lite-fast-v1) rebuilt the pinned EPFL VITA one-step
 transformer with the same 100 INT8 projection choices as Quality. The
 4,074,429,521-byte file matched the [RDM prototype](mx330-baseline-and-setup.md#one-step-klein-on-the-mx330)
 by SHA-256. Hard-linking the Qwen3, tokenizer and VAE files shared
@@ -667,3 +668,74 @@ Tested `ggml` `Q4_K` (`5db9ef6`, `sm_61`) inside the within-block resident singl
 - Bookshop `OPEN` remained legible across all runs. Mean absolute RGB diffs vs. resident INT8 were 9.86/255 and 13.62/255 (output-only `Q4_K`), and 15.77/255 and 17.69/255 (input-only `Q4_K`).
 
 Archive: `~/iris-lite-laptop/flux2-resident-q4k.c40mlb`.
+
+---
+
+## Historical intermediate recipes and legacy sidecars
+
+Use [Quality v1 or Fast v1](models.md) for normal inference. The commands
+below reproduce intermediate checkpoints and the legacy INT8 sidecar format
+used during development. Run them from the Iris Lite directory on Linux or
+WSL with a fresh destination directory for each comparison.
+
+### Compact transformer with a BF16 encoder (`--compact`)
+
+Stores 60 quantized projections and their scales alongside the remaining
+BF16 weights in one transformer Safetensors file, paired with the first
+27 Qwen3 layers (layers 9, 18, and 27, 1-indexed) copied losslessly into
+one BF16 encoder file (**10.12 GiB** total).
+
+```bash
+make iris-quantize
+source_model=./flux-klein-4b
+model=./flux-klein-4b-int8
+mkdir -p "$model/transformer"
+cp -RL "$source_model"/{model_index.json,tokenizer,vae} "$model/"
+cp "$source_model/transformer/config.json" "$model/transformer/"
+python3 pack_flux2_encoder.py "$source_model/text_encoder" "$model/text_encoder"
+./iris-quantize --compact "$model/transformer/diffusion_pytorch_model.safetensors" \
+  "$source_model"/transformer/diffusion_pytorch_model*.safetensors
+./iris -d "$model" -p "A red apple on a wooden table" -W 512 -H 512 -o output.png
+```
+
+### Optional INT8 Qwen3 encoder (7.22 GiB)
+
+Replaces the lossless encoder step above (requires 5.80 GiB temporary disk
+space alongside the 2.90 GiB encoder). Hybrid CUDA expands the weights on
+the GPU and computes projections in FP32; CPU fallback expands 256 output
+rows at a time. Compact weights stay mapped even with `--no-mmap`.
+
+```bash
+python3 pack_flux2_encoder.py --int8 "$source_model/text_encoder" "$model/text_encoder"
+```
+
+### Optional INT8 double-block attention weights (6.87 GiB)
+
+Uses the INT8 encoder above and packs an additional 40 double-block
+attention matrices (Q, K, V, out) alongside the 60 compact matrices.
+Hybrid CUDA expands these weights on the GPU with FP32 math.
+
+```bash
+./iris-quantize --compact-attention "$model/transformer/diffusion_pytorch_model.safetensors" \
+  "$source_model"/transformer/diffusion_pytorch_model*.safetensors
+```
+
+### Legacy INT8 sidecars (`IRIS_CUDA_INT8_WEIGHTS`)
+
+Early hybrid builds supported opt-in INT8 sidecar files layered over the
+original BF16 checkpoint for single-block projections (2.29 GiB) or, with
+`--double-mlp`, single-block projections plus double-block MLPs (3.11 GiB).
+The sidecar is tied to the local source files and must be regenerated if
+the checkpoint is moved or replaced.
+
+```bash
+make iris-quantize
+model=./flux-klein-4b
+sidecar="$model/transformer/iris-single-int8.safetensors"
+./iris-quantize "$sidecar" "$model"/transformer/diffusion_pytorch_model*.safetensors
+IRIS_CUDA_INT8_WEIGHTS="$sidecar" ./iris -d "$model" -p "A red apple on a wooden table" -W 256 -H 256 --seed 42 -o output.png
+```
+
+On compute capability 6.1, the hybrid build transposes eligible Klein 4B
+INT8 input and output weights on CUDA as it streams them in single blocks.
+Pass `--double-mlp` to also quantize the double-block MLP projections.

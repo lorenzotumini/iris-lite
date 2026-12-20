@@ -126,7 +126,7 @@ def build(quality, source, destination, copy=False):
     print("Checking RDM transformer...", flush=True)
     digest = sha256(source)
     if digest not in (RDM_SHA, PACKED_SHA):
-        raise ValueError("Expected the pinned BF16 RDM or Fast v1 INT8 transformer. See docs/fast.md.")
+        raise ValueError("Expected the pinned BF16 RDM or Fast v1 INT8 transformer. See docs/models.md.")
     quantizer = ROOT / "iris-quantize"
     if digest == RDM_SHA and not quantizer.is_file():
         raise FileNotFoundError("Run 'make iris-quantize' first")

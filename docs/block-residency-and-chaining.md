@@ -1,6 +1,6 @@
 # Transformer attention, within-block residency, and across-block chaining
 
-This document tracks GPU execution improvements for FLUX.2 single and double transformer blocks on the MX330 laptop. See [LOW_MEMORY_ROADMAP.md](../LOW_MEMORY_ROADMAP.md#terminology) for the distinction between *within-block residency*, *across-block chaining*, and *weight caching*.
+This document tracks GPU execution improvements for FLUX.2 single and double transformer blocks on the MX330 laptop. See [LOW_MEMORY_ROADMAP.md](../LOW_MEMORY_ROADMAP.md#system-map-and-terminology) for the distinction between *within-block residency*, *across-block chaining*, and *weight caching*.
 
 - [Tiled FP32 single-block attention](#tiled-fp32-single-block-attention)
 - [Tiled FP32 joint attention](#tiled-fp32-joint-attention)

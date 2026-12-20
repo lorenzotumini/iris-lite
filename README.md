@@ -1,51 +1,50 @@
 # Iris Lite · Local image generation with limited memory
 
 Iris Lite is a [fork of Iris](https://github.com/antirez/iris.c) for
-generating images locally on laptops and desktops with limited memory.
-The C engine can stream weights to a small GPU or run on CPU.
-Once the model is installed, generation works offline.
+generating images locally on laptops and desktops with limited RAM or VRAM.
+It keeps the pure C inference engine, streams weights to small GPUs (or runs
+on CPU with memory-mapped weights and optional BLAS), and works offline once
+a model is downloaded.
 
-## Choose a model
+If you have limited memory, start with the two compact INT8 **FLUX.2 Klein 4B**
+models shipped by Iris Lite:
 
-| Model | Best for | Default steps | Download |
-| --- | --- | ---: | ---: |
-| [Quality](docs/quality.md) | Finished images, edits and multi-reference prompts. Use two steps for a preview. | 4 | [6.87 GiB](https://huggingface.co/lorenzotumini/iris-lite-quality) |
-| [Fast](docs/fast.md) | One-step drafts and illustrations from short prompts. Text-to-image only. | 1 | [6.87 GiB](https://huggingface.co/lorenzotumini/iris-lite-fast) |
+- **Iris Lite Quality v1** (6.87 GiB, 4 steps): recommended default for
+  finished images, editing (`-i`), and multi-reference generation. Use
+  `--steps 2` for a quick preview of a 4-step Quality image.
+- **Iris Lite Fast v1** (6.87 GiB, 1 step): built on EPFL VITA's RDM
+  transformer for fast text-to-image drafts at 512×512. Keep prompts short
+  (48 Qwen3 tokens including chat template; longer prompts are truncated).
+  Because it uses a separately trained transformer, the same seed can produce
+  different compositions than Quality.
 
-Both use compact INT8 weights. [Install both with shared files](docs/fast.md#install-alongside-quality)
-for **10.66 GiB** total. Fast uses a separately trained transformer, so
-the same seed can produce different compositions. For a preview of a
-Quality image, use Quality with `--steps 2`.
+Both share the same INT8 Qwen3 encoder, tokenizer, and original VAE—you can
+install both together in **10.66 GiB** total using hard links (see
+[docs/models.md](docs/models.md#install-alongside-quality)).
 
-[Quick start](#quick-start) · [Examples](#example-output) · [Performance](#how-fast-is-it) ·
-[Other models](#model-download) · [Roadmap](LOW_MEMORY_ROADMAP.md)
+All original BF16 model families remain supported:
 
-<details>
-<summary>All supported model families</summary>
-
-The original BF16 models are also supported.
-
-- **[FLUX.2 Klein](https://bfl.ai/models/flux-2-klein)** (by [Black Forest Labs](https://bfl.ai/)):
-  - **4B distilled** (4 steps, auto guidance set to 1, very fast).
-  - **[Iris Lite Fast](docs/fast.md)** (one-step Klein 4B RDM, compact INT8, text-to-image).
-  - **4B base** (50 steps for max quality, or less. Classifier-Free Diffusion Guidance, much slower but more generation variety).
-  - **9B distilled** (4 steps, larger model, higher quality. Non-commercial license).
-  - **9B base** (50 steps, CFG, highest quality. Non-commercial license).
-- **[Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo)** (by Tongyi-MAI):
+- **FLUX.2 Klein** (Black Forest Labs):
+  - **4B distilled** (4 steps, auto guidance 1.0, fast; base for Quality v1).
+  - **4B base** (50 steps default, CFG, slower with more variety).
+  - **9B distilled** (4 steps, higher quality, non-commercial license).
+  - **9B base** (50 steps, CFG, highest quality, non-commercial license).
+- **Z-Image-Turbo** (Tongyi-MAI):
   - **6B** (8 NFE / 9 scheduler steps, no CFG, fast).
-- **[FLUX.3 Image Klein](https://huggingface.co/black-forest-labs/flux-3-image-klein)** (by [Black Forest Labs](https://bfl.ai/)):
-  - **5.6B distilled** (16 steps by default, trained for 4 to 16, no CFG. FLUX Kommunity License).
-  - **5.6B base** (50 steps, CFG. FLUX Kommunity License). Implemented but not tested yet: the weights were not accessible at the time of writing.
-  - Text-to-image, editing (`-i image`) and multi-reference generation (`-i` repeated).
+- **FLUX.3 Image Klein** (Black Forest Labs):
+  - **5.6B distilled** (16 steps default, trained for 4–16, no CFG, FLUX Kommunity License).
+  - **5.6B base** (50 steps, CFG, FLUX Kommunity License). Implemented but not yet tested (weights were inaccessible at the time of writing).
+  - Text-to-image, editing (`-i image`), and multi-reference (`-i` repeated).
 
-</details>
+Iris Lite provides Metal (Apple), CUDA (NVIDIA), ROCm (AMD), and CPU backends.
+On older low-VRAM NVIDIA GPUs (such as a 2 GiB MX330), use the hybrid
+`make cuda-offload` build.
 
 ## Quick Start
 
-On Linux or WSL, start with Git, Make, a C compiler and the OpenBLAS
-development package (`libopenblas-dev` on Debian or Ubuntu). For the
-compact models, install the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)
-for the download. Choose one build for your hardware.
+On Linux or WSL, install Git, Make, a C compiler, and the OpenBLAS
+development package (`libopenblas-dev` on Debian/Ubuntu, `openblas-devel` on
+Fedora). Choose one build for your hardware:
 
 ```bash
 git clone https://github.com/lorenzotumini/iris-lite.git
@@ -54,36 +53,40 @@ cd iris-lite
 
 | Hardware | Build | How it uses memory |
 | --- | --- | --- |
-| CPU-only system or no usable GPU backend | `make blas` | CPU inference with memory-mapped weights. Uses OpenBLAS on Linux and Accelerate on macOS. |
-| Older NVIDIA GPU with very little VRAM on Linux or WSL | `make cuda-offload` | Experimental OpenBLAS build that sends eligible FLUX.2 operations to CUDA within a bounded workspace. |
-| NVIDIA GPU that can run the device backend | `make cuda` | Runs inference stages on the GPU and streams weights when VRAM is tight. |
-
-For a small NVIDIA GPU, use [hybrid offload](#cuda-hybrid-offload)
-with a compatible CUDA toolkit, `nvcc` and cuBLAS. The compact model
-checks below target the hybrid build and CPU fallback. For the device
-backend, see [original checkpoints](#model-download).
+| CPU-only or no usable GPU backend | `make blas` | CPU inference with memory-mapped weights (OpenBLAS on Linux, Accelerate on macOS). |
+| Older NVIDIA GPU with very little VRAM (Linux / WSL) | `make cuda-offload` | OpenBLAS build that offloads eligible FLUX.2 operations to CUDA inside a bounded workspace (requires CUDA toolkit with `nvcc` and cuBLAS). |
+| NVIDIA GPU running the device backend | `make cuda` | Runs inference stages on the GPU and streams weights when VRAM is tight. |
 
 ### Generate your first image
 
-These commands use the CPU build. Substitute `make cuda-offload` for hybrid
-NVIDIA inference. Use a new directory for the model.
+These commands use the CPU build; substitute `make cuda-offload` for hybrid
+NVIDIA inference. The downloader fetches **Iris Lite Quality v1** (6.87 GiB)
+and verifies `SHA256SUMS`:
 
 ```bash
 make blas
-hf download lorenzotumini/iris-lite-quality --local-dir iris-lite-quality
-(cd iris-lite-quality && sha256sum -c SHA256SUMS)
+./download_model.sh quality
 ./iris -d iris-lite-quality -p "A red apple on a wooden table" \
   -W 512 -H 512 --seed 123 -o apple.png
 ```
 
-Open `apple.png` in the current directory. For a one-step example, follow the
-[Fast quick start](docs/fast.md#run-fast). [Install TAEF2 once](#flux2-decoder-selection)
-to speed up decoding for both models. Leave memory mapping enabled to reduce
-RAM use. Use `./iris --help` for options.
+For one-step text-to-image drafts, download **Fast v1** instead:
 
-The examples below also cover upstream models. Substitute your installed
-model directory for `flux-klein-4b` in the FLUX.2 examples. Use Quality
-for editing and omit `--steps` for Fast.
+```bash
+./download_model.sh fast
+./iris -d iris-lite-fast -p "Watercolor of a yellow tram crossing a snowy square at dusk" \
+  --seed 294 -o tram.png
+```
+
+If you prefer the Python downloader, use `python download_model.py quality`
+(or `fast`). Fast defaults to 512×512 and 1 step automatically. For faster
+decoding on both models, install TAEF2 once (see [FLUX.2 decoder selection](#flux2-decoder-selection)
+below). Keep memory mapping enabled to reduce RAM use, and run `./iris --help`
+for all options.
+
+The examples below also apply to upstream checkpoints—substitute your
+installed model directory for `flux-klein-4b`. Use Quality for editing and
+omit `--steps` for Fast.
 
 ## Example Output
 
@@ -361,7 +364,7 @@ The device backend keeps weights resident when there is room and streams them wh
 
 `make cuda-offload` defaults to `GPU_ARCH=sm_61` for Pascal and needs a Pascal-compatible toolkit such as CUDA 12.4 for that target. It uses CUDA for large projections in the FLUX.2 pipeline, eligible transformer attention, and large VAE decoder convolutions. Eligible double blocks keep their activations on the GPU within each block.
 
-The hybrid build keeps activations on the GPU across consecutive single blocks by default when the workspace fits. This applies to FP32 GEMMs with the original BF16 weights and to eligible INT8 sidecars, for both text-to-image and reference-image generation. Reference tokens increase the workspace required. The engine can fall back to one resident block at a time, then to separate CUDA or CPU operations. The verbose log reports completed GPU-resident single-block sequences and peak device workspace.
+The hybrid build keeps activations on the GPU across consecutive single blocks by default when the workspace fits. This applies to both FP32 (BF16 weights) and compact INT8 checkpoints (Quality and Fast), for text-to-image and reference-image generation. Reference tokens increase the workspace required. The engine can fall back to one resident block at a time, then to separate CUDA or CPU operations. The verbose log reports completed GPU-resident single-block sequences and peak device workspace.
 
 | Setting | Effect |
 | --- | --- |
@@ -372,23 +375,31 @@ The hybrid build keeps activations on the GPU across consecutive single blocks b
 | `IRIS_CUDA_ATTENTION_PACK_QK=0` | Keeps the original interleaved layout for CUDA attention queries and keys. |
 | `IRIS_CUDA_LONG_ATTENTION=0` | Uses the original query tiles and softmax for long sequences on compute capability 6.1. |
 | `IRIS_CUDA_SINGLE_CHAIN=0` | Uses one resident single block at a time when eligible. |
-| `IRIS_CUDA_SINGLE_BLOCK=0` | Uses separate operations for single blocks, including CPU SwiGLU with an INT8 sidecar. |
+| `IRIS_CUDA_SINGLE_BLOCK=0` | Uses separate operations for single blocks. |
 | `IRIS_CUDA_TRANSPOSED_FUSED=0` | Uses the original INT8 weight layout for the fused QKV/MLP input projection. |
 | `IRIS_CUDA_TRANSPOSED_OUTPUT=0` | Uses the original INT8 weight layout for the single-block output projection. |
 | `IRIS_CUDA_VAE=0` | Keeps VAE decoding on CPU. |
-| `IRIS_CUDA_INT8_WEIGHTS` | Selects an optional INT8 sidecar. See [Quantization](#quantization). |
 
 ### Quantization
 
-[Quality](docs/quality.md) and [Fast](docs/fast.md) both include an
-INT8 Qwen3 encoder, 100 INT8 transformer projections, the tokenizer and
-the original VAE. Load either directory with `./iris -d`. Both models
-work offline. Keep memory mapping enabled.
+Both **Quality v1** and **Fast v1** are self-contained **6.87 GiB** compact
+INT8 checkpoints. Each packs:
+- the first 27 Qwen3 encoder layers (the token table and 189 projections in
+  row-wise symmetric INT8 with FP32 scales; normalization weights kept BF16),
+- 100 transformer projections (single-block inputs/outputs, double-block MLPs,
+  and double-block attention projections) in INT8 with FP32 scales, and
+- the original tokenizer and VAE unchanged.
 
-To build from source weights, follow the [Quality recipe](docs/quality.md#build-from-the-original-weights)
-or the [Fast recipe](docs/fast.md#from-the-original-rdm-transformer).
-For individual precision choices, see [alternative recipes and legacy sidecars](docs/experimental-quantization.md)
-and [quantization benchmarks](docs/quantization.md).
+Iris Lite detects compact checkpoints automatically from the weights when
+opened with `./iris -d`. Hybrid CUDA keeps Qwen3 activations in FP32 and runs
+transformer projections with INT8 kernels where supported; CPU fallback
+dequantizes tiles on demand. Keep memory mapping enabled.
+
+To rebuild Quality v1 or Fast v1 from upstream BF16 weights—or hard-link
+both models to share the encoder, tokenizer, and VAE (10.66 GiB total)—see
+[docs/models.md](docs/models.md). For quantization benchmarks, GGUF/Q4_K
+trials, and historical intermediate recipes, see
+[docs/quantization.md](docs/quantization.md).
 
 ### Build dependencies and utilities
 
@@ -440,14 +451,25 @@ python3 run_test.py --flux-binary ./iris --model-dir /path/to/model
 
 ## Model Download
 
-For the compact models, see [Quality installation](docs/quality.md) or
-[Fast installation](docs/fast.md). The following commands download
-upstream checkpoints from Hugging Face.
+Use `./download_model.sh` (curl) or `python download_model.py` (`huggingface_hub`)
+for both the compact Iris Lite models and the original upstream checkpoints.
+
+**Compact INT8 models (recommended for low-memory systems):**
+```bash
+./download_model.sh quality   # 6.87 GiB, 4 steps, txt2img + edit + multi-ref
+./download_model.sh fast      # 6.87 GiB, 1 step, txt2img only (48-token prompt limit)
+# or: python download_model.py quality
+# or: python download_model.py fast
+```
+
+Both scripts verify `SHA256SUMS` after download. To install Fast alongside
+Quality with hard-linked shared files (10.66 GiB total instead of 13.74 GiB),
+see [docs/models.md](docs/models.md#install-alongside-quality).
 
 **4B Distilled model** (~16GB, fast 4-step inference):
 ```bash
-./download_model.sh 4b                   # using curl
-# or: python download_model.py 4b        # using huggingface_hub
+./download_model.sh 4b
+# or: python download_model.py 4b
 ```
 
 **4B Base model** (~16GB, 50-step inference with CFG, higher quality):
@@ -482,6 +504,8 @@ pip install huggingface_hub && python download_model.py zimage-turbo
 
 | Model | Directory | Size | Components |
 |-------|-----------|------|------------|
+| Quality v1 (INT8) | `./iris-lite-quality` | 6.87 GiB | VAE, INT8 transformer (~3.8 GiB), INT8 Qwen3-4B (~2.9 GiB) |
+| Fast v1 (INT8 RDM) | `./iris-lite-fast` | 6.87 GiB | VAE, INT8 RDM transformer (~3.8 GiB), INT8 Qwen3-4B (~2.9 GiB) |
 | 4B distilled | `./flux-klein-4b` | ~16GB | VAE, transformer (~8GB), Qwen3-4B (~8GB) |
 | 4B base | `./flux-klein-4b-base` | ~16GB | VAE, transformer (~8GB), Qwen3-4B (~8GB) |
 | 9B distilled | `./flux-klein-9b` | ~30GB | VAE (~300MB), Transformer (~17GB), Qwen3-8B (~15GB) |
@@ -492,24 +516,25 @@ pip install huggingface_hub && python download_model.py zimage-turbo
 
 ## How Fast Is It?
 
-On a GeForce MX330 with 2 GiB of VRAM, using `make cuda-offload`,
-four OpenBLAS threads and TAEF2 at 512×512, we measured the following
-wall times including prompt encoding and PNG output.
+On a **GeForce MX330 (2 GiB VRAM)** using `make cuda-offload`, four OpenBLAS
+threads, and TAEF2 at 512×512 (wall time includes prompt encoding, model
+loading, decoding, and PNG output):
 
-| Model | Steps | Fresh prompt | Sampled peak VRAM | Test |
+| Model | Steps | Fresh prompt | Sampled peak VRAM | Notes |
 | --- | ---: | ---: | ---: | --- |
-| Fast | 1 | 11.24 s | 345 MiB | [Median of four prompts](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) |
-| Quality | 2 | 25.49 s | 439 MiB | Same four prompts |
-| Quality | 4 | 42.74 s | 439 MiB | [One portrait repeat](docs/mx330-baseline-and-setup.md#one-step-klein-on-the-mx330) |
+| Fast v1 | 1 | 11.24 s | 345 MiB | Median of 4 prompts |
+| Quality v1 | 2 | 25.49 s | 439 MiB | Same 4 prompts (preview) |
+| Quality v1 | 4 | 42.74 s | 439 MiB | Portrait repeat |
 
-File cache, laptop power mode and concurrent work can affect wall time.
-[Integration checks](docs/quantization.md#iris-lite-fast-v1) included
-a slower 24.09 s Fast run. The optional decoder matters for these timings.
+File cache, laptop power mode, and background load affect wall time (an
+individual Fast integration check ran as slow as 24.09 s). Without TAEF2,
+original VAE decoding adds ~10 s per image and raises peak VRAM to 599 MiB.
 
 **Other hardware**
-- **Device CUDA on an 8 GiB GPU.** A four-step 1024×1024 FLUX.2 Klein 4B run completed in 10.7 seconds reported total time with 6.48 GiB peak sampled VRAM. The same integration study also measured Z-Image Turbo BF16 and a 16 GiB configuration. [CUDA integration benchmarks](docs/historical-comparisons.md#device-cuda-integration-on-8-gib-and-16-gib-gpus-2026-11-29)
+- **Device CUDA on an 8 GiB GPU:** A four-step 1024×1024 FLUX.2 Klein 4B BF16 run completed in 10.7 s reported total time with 6.48 GiB peak sampled VRAM (streamed weights). A 16 GiB RTX 5060 Ti completed the same run in 6.1 s resident.
 
-These measurements use different systems and workloads. See the [chronological benchmark index](BENCHMARKS.md) for the full series, and the [low-memory roadmap and system map](LOW_MEMORY_ROADMAP.md) for current coverage and priorities.
+For the full experiment timeline, see [BENCHMARKS.md](BENCHMARKS.md). For
+status, system map, and planned optimizations, see [LOW_MEMORY_ROADMAP.md](LOW_MEMORY_ROADMAP.md).
 
 ### Historical upstream Apple Silicon benchmarks
 
@@ -710,17 +735,24 @@ If you have a terminal supporting the iTerm2 or Kitty terminal graphics protocol
 
 ## Memory Requirements
 
-### FLUX.2 Klein 4B
+Measured figures below are process peak RSS at **512×512** with mmap enabled
+on the MX330 laptop (WSL2, `make cuda-offload`). They exclude the operating
+system, other apps, and GPU memory. Model size on disk and peak RAM are
+different measurements.
 
-At 512×512 on the MX330 laptop with TAEF2 and a fresh prompt, measured
-peak process RSS was about **4.2 GiB** for both compact models.
-[Quality and Fast measurements](docs/mx330-baseline-and-setup.md#one-step-klein-on-the-mx330)
-exclude the operating system, other applications and GPU memory.
+### FLUX.2 Klein 4B (Quality v1, Fast v1, and BF16)
 
-Allow additional memory for larger images, edits, the original decoder
-and uncompressed weights. An earlier four-step BF16 run with the
-original VAE reached [10.63 GiB of process RSS](docs/mx330-baseline-and-setup.md#end-to-end-baseline-before-compact-checkpoints)
-on the same laptop. Model size on disk and peak RAM are different measurements.
+| Checkpoint | Text encoding phase | Full run (with TAEF2) | Full run (original VAE) |
+| --- | --- | --- | --- |
+| **Fast v1** (INT8, 1 step) | — (48 rows) | ~4.15 GiB | — |
+| **Quality v1** (INT8, 4 steps) | ~3.21 GiB | ~4.19 GiB | ~4.50 GiB |
+| **Original BF16** (4 steps, pre-compact baseline) | ~5.79 GiB (mapped lookup) | — | ~10.63 GiB |
+
+With `--no-mmap` on an original BF16 4B model, expect roughly **16 GiB+** of
+host RAM when keeping all weights resident upfront. Larger images, editing
+references, and uncompressed weights raise memory requirements further.
+Fast v1 uses the same encoder and VAE sizes as Quality v1 with a shorter
+48-token text context.
 
 ### 9B model
 
@@ -744,18 +776,28 @@ The text encoder is automatically released after encoding, reducing peak memory 
 
 ## Memory-Mapped Weights (Default)
 
-Memory mapping lets the operating system load pages of a Safetensors
-file on demand and reclaim clean pages under memory pressure. Resident
-memory depends on the backend, available file cache and working buffers.
-
-Leave mapping enabled for Quality and Fast. The compact encoder stays
-mapped even with `--no-mmap`. On an original BF16 model with ample
-system RAM, you can compare both modes.
+Memory mapping is enabled by default. Use `--no-mmap` to disable it and load
+uncompressed weights upfront.
 
 ```bash
 ./iris -d flux-klein-4b -p "A cat" --seed 42 -o mapped.png
 ./iris -d flux-klein-4b -p "A cat" --seed 42 -o loaded.png --no-mmap
 ```
+
+**How it works:** Instead of copying an entire checkpoint into RAM at startup,
+Iris Lite maps the Safetensors files and reads only the pages needed for each
+layer or block:
+
+- **Qwen3 text encoder:** Only the prompt's token embedding rows are converted
+  to FP32 (avoiding the full 1.48 GiB table), and layers are processed on
+  demand. Quality and Fast further shrink the encoder to 27 INT8 layers.
+- **FLUX.2 transformer:** Shared projections and modulation matrices stay
+  mapped instead of being duplicated in private buffers, and Linux calls
+  `madvise(MADV_DONTNEED)` after sampling so clean transformer pages can be
+  reclaimed before final VAE decoding.
+
+Leave mapping enabled for Quality and Fast—compact checkpoints stay mapped
+even when `--no-mmap` is passed.
 
 **Performance varies by backend:**
 
@@ -935,19 +977,33 @@ void iris_set_base_mode(iris_ctx *ctx);            /* Force base model mode */
 
 ### Parameters
 
-Use the initializer in [iris.h](iris.h) so the model selects its own
-step count and guidance. The C initializer defaults to 256×256. Set
-dimensions explicitly for the 512×512 Fast example.
-
 ```c
-iris_params params = IRIS_PARAMS_DEFAULT;
-params.width = params.height = 512;
-params.seed = 294;
-params.schedule = IRIS_SCHEDULE_DEFAULT;
+enum {
+    IRIS_SCHEDULE_DEFAULT   = 0,
+    IRIS_SCHEDULE_LINEAR    = 1,
+    IRIS_SCHEDULE_POWER     = 2,
+    IRIS_SCHEDULE_SIGMOID   = 3,  /* Flux shifted sigmoid */
+    IRIS_SCHEDULE_FLOWMATCH = 4,  /* Z-Image FlowMatch Euler */
+};
+
+typedef struct {
+    int width;              /* Output width (default: 256) */
+    int height;             /* Output height (default: 256) */
+    int num_steps;          /* 0 = checkpoint default (1 Fast, 4 Klein, 50 base, 9 zimage, 16 FLUX.3) */
+    int64_t seed;           /* Random seed (-1 for random) */
+    float guidance;         /* CFG guidance scale (0 = auto from model type) */
+    int schedule;           /* Schedule type (IRIS_SCHEDULE_*) */
+    float power_alpha;      /* Exponent for power schedule (default: 2.0) */
+} iris_params;
+
+/* Initialize with sensible defaults (auto steps and guidance from model type) */
+#define IRIS_PARAMS_DEFAULT { IRIS_DEFAULT_WIDTH, IRIS_DEFAULT_HEIGHT, 0, -1, 0.0f, IRIS_SCHEDULE_DEFAULT, 2.0f }
 ```
 
-Query `iris_default_steps(ctx)` for the step count, `iris_is_rdm(ctx)`
-for Fast and `iris_text_rows(ctx)` for the expected FLUX.2 embedding length.
+`IRIS_PARAMS_DEFAULT` uses 256×256; set `params.width = params.height = 512`
+explicitly for Fast's tested resolution. Query `iris_default_steps(ctx)` for
+the checkpoint step count, `iris_is_rdm(ctx)` for Fast, and
+`iris_text_rows(ctx)` for the expected FLUX.2 embedding length.
 
 ## Debugging
 

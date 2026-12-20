@@ -57,5 +57,5 @@ The download includes the license in `LICENSE.md`.
 Iris Lite repacked the first 27 Qwen3 layers, updated the encoder configuration
 and added the RDM variant to the transformer configuration.
 
-See the [build recipe and shared installation](https://github.com/lorenzotumini/iris-lite/blob/main/docs/fast.md)
+See the [build recipe and shared installation](https://github.com/lorenzotumini/iris-lite/blob/main/docs/models.md#iris-lite-fast-v1)
 and [MX330 evaluation](https://github.com/lorenzotumini/iris-lite/blob/main/docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks).

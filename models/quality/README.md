@@ -71,5 +71,5 @@ uses and limitations.
 
 Distributed under the [Apache License 2.0](LICENSE.md). Black Forest Labs
 created the original model. This is an independent conversion for Iris Lite.
-The [Quality recipe](https://github.com/lorenzotumini/iris-lite/blob/main/docs/quality.md)
+The [Quality recipe](https://github.com/lorenzotumini/iris-lite/blob/main/docs/models.md#iris-lite-quality-v1)
 describes the source checksums and local build.
