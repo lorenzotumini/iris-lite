@@ -54,7 +54,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 - **Quality conditioning coverage.** Compare adaptive and original 512-row results on additional portrait seeds and multi-reference edits.
 - **TAEF2 coverage.** Check larger resolutions and intermediate predictions. Investigate smaller activation buffers when the workspace limit forces CPU execution and GPU acceleration outside the hybrid build.
 - **Fast resolution coverage.** Broaden the [384×384 and 768×768 checks](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) before recommending those sizes. Check hands and object geometry.
-- **Preview workflow.** Use Fast for independent drafts and two-step Quality to approximate a four-step composition. Reuse prompt embeddings within each model. Compare time to first image and composition with displaying a predicted clean latent during a Quality run that can continue without restarting.
+- **Preview workflow.** The [step-2 prediction trial](docs/encoder-and-vae.md#predicted-previews-during-four-step-quality-sampling) preserved both four-step Quality finals and supported pausing in the same process. Try an opt-in CLI preview with continue or discard, then check editing and multi-reference paths. Keep Fast for independent drafts and reuse prompt embeddings within each model.
 - **Compact weights on the device backend.** The current `make cuda` transformer and Qwen3 paths bypass device execution for compact INT8 weights. Implement and measure compact streaming and residency separately from the hybrid backend. Profile uploads, partial retention, prefetch and host memory cost. Compare first and repeated generations, including high-resolution VAE decode and transformer eviction.
 
 ### Research backlog

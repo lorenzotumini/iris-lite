@@ -14,6 +14,7 @@ This document covers Qwen3 prompt encoding, text conditioning, reference encodin
 - [TAEF2 preview decoder](#taef2-preview-decoder)
   - [Detail and two-step preview checks](#detail-and-two-step-preview-checks)
   - [TAEF2 integration](#taef2-integration)
+- [Predicted previews during four-step Quality sampling](#predicted-previews-during-four-step-quality-sampling)
 - [Reference caching and the TAEF2 encoder](#reference-caching-and-the-taef2-encoder)
 - [Host RAM during final decode](#host-ram-during-final-decode)
 - [Chained FP32 VAE residual blocks (Dropped)](#chained-fp32-vae-residual-blocks-dropped)
@@ -550,6 +551,58 @@ MX330 checks with the 4B model:
 
 Integration logs and comparisons are in
 `~/iris-lite-laptop/taef2-engine.24FzHE`.
+
+---
+
+## Predicted previews during four-step Quality sampling
+
+On 2026-12-22 a scratch hybrid CUDA build based on `ca379b9` decoded
+two views of each intermediate step on the MX330. The existing
+`--show-steps` callback decodes the latent after the Euler update.
+The experimental preview copies the latent **before** that update and
+computes `z - t * v` with the velocity from the same transformer call.
+Only the copy goes to TAEF2. The sampler follows the original schedule
+of 1.000, 0.958, 0.884, 0.717 and 0.000 at 512×512. This explains why
+even the third ordinary preview shows mostly noise.
+
+Both scenes used Quality, 128 text rows, four steps and four OpenBLAS
+threads. The portrait used a saved embedding (seed 831) and the railway
+poster used the [119-token prompt](#adaptive-conditioning-checks)
+(seed 246). Each cell gives the mean absolute RGB difference from the
+four-step final on a 0–255 scale. Lower values mean closer pixels,
+without measuring image quality.
+
+| Scene and preview | Step 1 | Step 2 | Step 3 |
+|---|---:|---:|---:|
+| Raincoat, current | 70.86 | 67.31 | 57.79 |
+| Raincoat, predicted | 47.20 | 27.12 | 14.78 |
+| Railway, current | 64.62 | 60.77 | 51.57 |
+| Railway, predicted | 51.63 | 20.66 | 9.51 |
+
+The first prediction established framing but distorted the face and
+exaggerated colors. Step 2 showed the portrait's pose, umbrella and
+lighting, and the poster's station, train, clock and suitcase. The
+woman's gaze changed later and the cat looked like a bird until step 3.
+A separate two-step portrait with the same embedding and seed scored
+30.92. Both four-step finals exactly matched archived PNGs without previews.
+
+**Pause and continue.** A second scratch build decoded only the step-2
+prediction and waited for input in the same process. With the saved
+portrait embedding and all transformer file pages verified in the Linux
+page cache, the preview was ready at **10.80 s** from CLI startup.
+The copy and prediction took 0.20 ms and TAEF2 took 618 ms. After a
+1.05 s scripted pause, steps 3 and 4 completed without repeating a
+transformer call. Total wall time was 21.97 s including the pause.
+The preview and final PNG both matched the uninterrupted trial exactly.
+
+These are spot checks. A separate pause run took 27.45 s to preview
+with a 21.23 s first step. Cache state was unverified in that run.
+The fresh poster run reached its second prediction at 20.16 s including
+both first-step previews and file writes. Sampled peak VRAM was 363 MiB
+across the runs, with no WSL swap activity. This trial covered two
+text-to-image examples. Editing and other samplers remain untested.
+Scratch code, timings and images are in
+`~/iris-lite-laptop/predicted.5rJ111` on WSL.
 
 ---
 
