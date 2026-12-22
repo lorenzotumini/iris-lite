@@ -713,13 +713,13 @@ int iris_cuda_offload_joint_attention(float *first_out, float *second_out,
 }
 
 __global__ static void vae_im2col(float *columns, const float *in, int h, int w,
-                                  int start, int count, size_t elements) {
+                                  int start, int count, size_t elements, int out_w, int step) {
     size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= elements) return;
     int channel_tap = index / count;
     int pixel = start + index % count;
-    int y = pixel / w + (channel_tap % 9) / 3 - 1;
-    int x = pixel % w + channel_tap % 3 - 1;
+    int y = pixel / out_w * step + (channel_tap % 9) / 3 - 1;
+    int x = pixel % out_w * step + channel_tap % 3 - 1;
     columns[index] = y >= 0 && y < h && x >= 0 && x < w
                    ? in[((size_t)(channel_tap / 9) * h + y) * w + x] : 0.0f;
 }
@@ -732,14 +732,16 @@ __global__ static void vae_add_bias(float *out, const float *bias, int pixels,
 
 /* Tiled 3x3 convolution shared by the streamed VAE and resident TAEF2. */
 static bool vae_conv_device(float *out, const float *in, const float *weight,
-                            int h, int w, int taps, int channels, float *columns, int tile) {
+                            int h, int w, int taps, int channels, float *columns, int tile,
+                            int step = 1) {
     const float one = 1.0f, zero = 0.0f;
-    int pixels = h * w;
+    const int out_w = w / step;
+    int pixels = (h / step) * out_w;
     for (int start = 0; start < pixels; start += tile) {
         int count = pixels - start < tile ? pixels - start : tile;
         size_t elements = (size_t)count * taps;
         vae_im2col<<<(unsigned)((elements + 255) / 256), 256, 0, stream>>>(
-            columns, in, h, w, start, count, elements);
+            columns, in, h, w, start, count, elements, out_w, step);
         if (cudaGetLastError() != cudaSuccess ||
             cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, count, channels, taps, &one,
                         columns, count, weight, taps, &zero, out + start,
@@ -840,10 +842,10 @@ __global__ static void tae_group_norm(float *x, const float *gamma, const float 
         x[i] = fmaxf(0.f, (x[i] - mean) * inv * gamma[i / pixels] + beta[i / pixels]);
 }
 
-int iris_cuda_offload_taef2(const iris_taef2 *net, const float *input, float *rgb, int h, int w) {
+int iris_cuda_offload_taef2(const iris_taef2 *net, const float *input, float *output, int h, int w) {
     if (!iris_cuda_offload_available() || !vae_enabled) return 0;
     const int tile = 4096;
-    const size_t stride = (size_t)h * w * 8 * 8 * 64;
+    const size_t stride = (size_t)h * w * (net->encoder ? 1 : 64) * 64;
     size_t bytes = (3 * stride + tile * 64 * 9 + net->nweights) * sizeof(float);
     if (bytes > workspace_limit || !prepare(bytes, 0)) return 0;
     float *base = (float *)workspace;
@@ -851,7 +853,7 @@ int iris_cuda_offload_taef2(const iris_taef2 *net, const float *input, float *rg
     float *columns = base + 3 * stride;
     float *weights = columns + tile * 64 * 9;
     if (!upload_f32(weights, net->weights, net->nweights * sizeof(float)) ||
-        !upload_f32(base, input, (size_t)h * w * 32 * sizeof(float))) return abort_offload(false);
+        !upload_f32(base, input, (size_t)h * w * net->ops[0].in * sizeof(float))) return abort_offload(false);
     for (int i = 0; i < net->count; i++) {
         const iris_tae_op *op = net->ops + i;
         float *x = buf[op->a], *y = buf[op->b];
@@ -871,8 +873,14 @@ int iris_cuda_offload_taef2(const iris_taef2 *net, const float *input, float *rg
                 if (cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, pixels, op->out, op->in,
                                 &one, x, pixels, weight, op->in, &zero, y, pixels) != CUBLAS_STATUS_SUCCESS)
                     return abort_offload(false);
-            } else if (!vae_conv_device(y, x, weight, h, w, op->in * 9, op->out, columns, tile)) {
-                return abort_offload(false);
+            } else {
+                const int step = op->kind == TAE_DOWN ? 2 : 1;
+                if (!vae_conv_device(y, x, weight, h, w, op->in * 9, op->out, columns, tile, step))
+                    return abort_offload(false);
+                h /= step;
+                w /= step;
+                pixels = h * w;
+                elements = pixels * op->out;
             }
             const float *skip = op->skip >= 0 ? buf[op->skip] : nullptr;
             if (bias || skip || op->relu)
@@ -880,10 +888,13 @@ int iris_cuda_offload_taef2(const iris_taef2 *net, const float *input, float *rg
         }
         if (cudaGetLastError() != cudaSuccess) return abort_offload(false);
     }
-    if (cudaMemcpyAsync(rgb, buf[net->ops[net->count-1].b], (size_t)3 * h * w * sizeof(float),
+    const iris_tae_op *last = &net->ops[net->count-1];
+    if (cudaMemcpyAsync(output, buf[last->b], (size_t)last->out * h * w * sizeof(float),
                         cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
         cudaStreamSynchronize(stream) != cudaSuccess) return abort_offload(false);
-    if (iris_verbose) fprintf(stderr, "CUDA offload: TAEF2 %dx%d decode\n", w, h);
+    if (iris_verbose) fprintf(stderr, "CUDA offload: TAEF2 %dx%d %s\n",
+                              net->encoder ? w*8 : w, net->encoder ? h*8 : h,
+                              net->encoder ? "encode" : "decode");
     return 1;
 }
 

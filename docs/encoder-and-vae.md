@@ -523,10 +523,11 @@ execute the same layer sequence. The CUDA path uses a single weight upload,
 three reusable activation buffers and the original VAE's tiled convolution
 kernel. A failed offload restarts the same decoder on the CPU.
 
-Automatic selection prefers installed TAEF2 weights. Original VAE loading
-is deferred until the first reference image needs encoding. Selecting
-`original` bypasses TAEF2, including for `iris_decode_latent` and step images.
-The [TAEF2 encoder trial](#reference-caching-and-the-taef2-encoder) is separate from decoder selection.
+Automatic selection prefers installed TAEF2 weights. With TAEF2 decoding,
+Iris only loads the original VAE if an edit uses the original encoder.
+`--decoder original` selects the original VAE for final images, step
+images and references unless the [encoder](#taef2-encoder-integration)
+is explicitly overridden.
 
 MX330 checks with the 4B model:
 
@@ -618,9 +619,34 @@ The bookshop sign stayed legible, with small differences in fine texture.
 Peak RSS across the raincoat test was 4.54 / 4.21 GiB and sampled peak
 VRAM was 569 MiB in both runs. Windows CPU use averaged 49% / 40% during
 the raincoat runs and 23% / 46% in bookshop run order. No WSL swapping
-was observed. Treat the timings as indicative. The engine keeps the
-original encoder pending more edit comparisons. Scratch sources, logs
+was observed. Treat the timings as indicative. Scratch sources, logs
 and images are in `~/iris-lite-laptop/refcache.6hSRWN` on WSL.
+
+### TAEF2 encoder integration
+
+The [FLUX.2 defaults](../README.md#flux2-decoder-selection) now use both
+halves of the same 10.7 MB checkpoint. The loader checks encoder tensor
+metadata at startup and copies its weights on first use. Both CPU and
+hybrid CUDA reuse the decoder's residual blocks and three activation
+buffers. The encoder downsamples with stride two. Its packed output
+already has the normalization the transformer expects.
+
+On the MX330, the default loader reproduced the trial's 512×512 reference
+latent, reconstruction and two-step Quality raincoat edit byte for byte.
+The test counted one encoder call across the initial encode, 32 repeated
+lookups and the edit. The visual comparison covers only one denoised edit.
+Use `--encoder original` to check a sensitive detail with the same decoder.
+
+- `make test-taef2` checked both directions against independent 48×32
+  NumPy references and tested mixed selections. The same test passed with
+  hybrid CUDA and with `IRIS_CUDA_VAE=0`.
+- With an invalid encoder tensor, automatic selection kept the valid
+  TAEF2 decoder and used the original encoder. Explicit `--encoder taef2`
+  rejected the file. With no TAEF2 file both defaults used the original VAE.
+- All three BF16 `make test` comparisons passed with `--decoder original`.
+  The reference cache checks and 14 offline downloader tests also passed.
+
+Logs and comparisons are in `~/iris-lite-laptop/tae-merge.O7eObT` on WSL.
 
 ---
 

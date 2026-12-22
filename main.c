@@ -259,7 +259,9 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "      --no-mmap         Disable mmap, load all weights upfront\n");
     fprintf(stderr, "      --no-license-info Suppress non-commercial license warning\n");
     fprintf(stderr, "      --blas-threads N  Set number of BLAS threads (OpenBLAS only)\n");
+    fprintf(stderr, "      --encoder MODE    FLUX.2 reference encoder: auto (default), taef2, original\n");
     fprintf(stderr, "      --decoder MODE    FLUX.2 output decoder: auto (default), taef2, original\n");
+    fprintf(stderr, "                        original also selects the original encoder unless overridden\n");
     fprintf(stderr, "  -h, --help            Show this help\n\n");
     fprintf(stderr, "Examples:\n");
     fprintf(stderr, "  %s -d iris-lite-fast -p \"a cat on a rainbow\" -o draft.png\n", prog);
@@ -312,6 +314,7 @@ int main(int argc, char *argv[]) {
         {"no-license-info", no_argument, 0, 258},
         {"blas-threads",required_argument, 0, 259},
         {"decoder",    required_argument, 0, 263},
+        {"encoder",    required_argument, 0, 265},
         {"text-context", required_argument, 0, 264},
         {0, 0, 0, 0}
     };
@@ -319,6 +322,8 @@ int main(int argc, char *argv[]) {
     /* Parse arguments */
     char *model_dir = NULL;
     iris_decoder decoder = IRIS_DECODER_AUTO;
+    iris_encoder encoder = IRIS_ENCODER_AUTO;
+    int encoder_set = 0;
     int text_context = 0;
     char *prompt = NULL;
     char *output_path = NULL;
@@ -389,6 +394,16 @@ int main(int argc, char *argv[]) {
             case 258: no_license_info = 1; break;
             case 'D': debug_py = 1; break;
             case 259: blas_threads = atoi(optarg); break;
+            case 265:
+                if (!strcmp(optarg, "auto")) encoder = IRIS_ENCODER_AUTO;
+                else if (!strcmp(optarg, "original")) encoder = IRIS_ENCODER_ORIGINAL;
+                else if (!strcmp(optarg, "taef2")) encoder = IRIS_ENCODER_TAEF2;
+                else {
+                    fprintf(stderr, "Invalid --encoder '%s' (choose auto, taef2 or original)\n", optarg);
+                    return 1;
+                }
+                encoder_set = 1;
+                break;
             case 264:
                 if (!strcmp(optarg, "auto")) text_context = 0;
                 else if (!strcmp(optarg, "512")) text_context = IRIS_MAX_SEQ_LEN;
@@ -532,7 +547,8 @@ int main(int argc, char *argv[]) {
     if (output_level >= OUTPUT_NORMAL) fflush(stderr);
     timer_begin();
 
-    iris_ctx *ctx = iris_load_dir_with_decoder(model_dir, decoder);
+    iris_ctx *ctx = encoder_set ? iris_load_dir_with_vae(model_dir, encoder, decoder)
+                                : iris_load_dir_with_decoder(model_dir, decoder);
     if (!ctx) {
         fprintf(stderr, "\nError: Failed to load model: %s\n", iris_get_error());
         return 1;
@@ -573,6 +589,7 @@ int main(int argc, char *argv[]) {
     double load_time = timer_end();
     LOG_NORMAL(" done (%.1fs)\n", load_time);
     LOG_NORMAL("Model: %s\n", iris_model_info(ctx));
+    if (num_inputs) LOG_NORMAL("Image encoder: %s\n", iris_encoder_name(ctx));
     LOG_NORMAL("Decoder: %s\n", iris_decoder_name(ctx));
     LOG_VERBOSE("Size: %dx%d\n", params.width, params.height);
     LOG_VERBOSE("Steps: %d\n", params.num_steps);

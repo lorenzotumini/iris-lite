@@ -36,9 +36,9 @@ make blas
   -W 512 -H 512 --seed 294 -o tram.png
 ```
 
-The 6.87 GiB model includes the original VAE. Iris Lite selects the optional
+The 6.87 GiB model includes the original VAE. Iris Lite's download scripts install the
 [TAEF2 decoder](https://github.com/lorenzotumini/iris-lite#flux2-decoder-selection)
-automatically when installed. Keep the transformer config
+in the shared cache for faster generation. Keep the transformer config
 with the weights so Iris selects one step and 48 text positions.
 
 ## Limits

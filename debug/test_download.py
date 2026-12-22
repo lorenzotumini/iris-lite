@@ -34,14 +34,18 @@ def fetch(repo, name, revision, path):
         print(repo, revision, name, file=log)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b'partial')
-    path.write_bytes((Path("fixtures") / repo / name).read_bytes())
+    if repo in ("black-forest-labs/FLUX.2-klein-4B", "Tongyi-MAI/Z-Image-Turbo"):
+        path.write_bytes(b'{"weight_map":{}}')
+    else:
+        path.write_bytes((Path("fixtures") / repo / name).read_bytes())
     return str(path)
 
 def hf_hub_download(repo, name, *, revision, local_dir, token):
     return fetch(repo, name, revision, Path(local_dir) / name)
 
-def snapshot_download(*args, **kwargs):
-    raise AssertionError("Unexpected upstream download")
+def snapshot_download(repo, *, local_dir, **kwargs):
+    fetch(repo, "model_index.json", "main", Path(local_dir) / "model_index.json")
+    return local_dir
 
 if __name__ == "__main__":
     repo, tail = sys.argv[-1].split("/resolve/")
@@ -97,6 +101,23 @@ class DownloadTests:
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(result.returncode != 0, fail, result.stdout)
         return self.log.read_text().splitlines()
+
+    def test_upstream_model_selection(self):
+        self.download("zimage-turbo")
+        self.assertFalse(self.cache.exists())
+        self.download("4b")
+        self.assertEqual(self.cache.read_bytes(), self.decoder.read_bytes())
+
+    def test_individual_models_share_taef2(self):
+        requests = self.download("quality", "-o", self.quality)
+        self.assertEqual(self.cache.read_bytes(), self.decoder.read_bytes())
+        self.assertEqual(sum(r.endswith(" " + DECODER) for r in requests), 1)
+        requests = self.download("fast", "-o", self.fast)
+        self.assertFalse(any(r.endswith(" " + DECODER) for r in requests))
+        self.cache.unlink()
+        requests = self.download("fast", "-o", self.fast)
+        self.assertEqual(self.cache.read_bytes(), self.decoder.read_bytes())
+        self.assertEqual(len(requests), 2)  # Manifest and missing TAEF2
 
     def test_bundle(self):
         requests = self.download("lite", "-o", self.out)

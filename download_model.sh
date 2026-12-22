@@ -11,9 +11,10 @@ show_usage() {
     echo "  lite          Quality + Fast with shared files (10.66 GiB) and cached TAEF2"
     echo "  quality       Iris Lite Quality (FLUX.2 Klein 4B INT8, 4 steps, t2i + edit, 6.87 GiB)"
     echo "  fast          Iris Lite Fast (Klein 4B RDM INT8, 1 step, t2i only, 6.87 GiB)"
-    echo "  taef2         Optional FLUX.2 decoder (10.7 MB, shared cache)"
+    echo "  taef2         FLUX.2 image encoder and decoder only (10.7 MB)"
     echo ""
-    echo "For lite, DIR is the parent of both model folders. TAEF2 stays in the cache."
+    echo "All FLUX.2 downloads include TAEF2 in the shared cache."
+    echo "For lite, DIR is the parent of both model folders."
     echo "For quality, fast and taef2, DIR is the destination directory."
     echo ""
     echo "Original BF16 models:"
@@ -227,7 +228,7 @@ install_compact() (
 )
 
 case "$MODEL" in
-    lite|quality|fast|taef2)
+    lite|quality|fast|taef2|4b|4b-base|9b|9b-base)
         if command -v sha256sum >/dev/null 2>&1; then
             hash=(sha256sum)
         elif command -v shasum >/dev/null 2>&1; then
@@ -236,21 +237,29 @@ case "$MODEL" in
             echo "Error: install sha256sum or shasum to verify the model." >&2
             exit 1
         fi
-        cache="${XDG_CACHE_HOME:-$HOME/.cache}/iris-lite"
-        case "$MODEL" in
-            lite)
-                root="${OUT:-.}"
-                quality="$root/iris-lite-quality"
-                fast="$root/iris-lite-fast"
-                install_compact quality "$quality" "$fast"
-                install_compact fast "$fast" "$quality"
-                install_compact taef2 "$cache" ""
-                ;;
-            taef2) install_compact taef2 "${OUT:-$cache}" "" ;;
-            *) install_compact "$MODEL" "${OUT:-./iris-lite-$MODEL}" "" ;;
+        case "$XDG_CACHE_HOME" in
+            /*) cache="$XDG_CACHE_HOME/iris-lite" ;;
+            *)  cache="$HOME/.cache/iris-lite" ;;
         esac
+        ;;
+esac
+
+case "$MODEL" in
+    lite|quality|fast)
+        if [ "$MODEL" = lite ]; then
+            root="${OUT:-.}"
+            quality="$root/iris-lite-quality"
+            fast="$root/iris-lite-fast"
+            install_compact quality "$quality" "$fast"
+            install_compact fast "$fast" "$quality"
+        else
+            install_compact "$MODEL" "${OUT:-./iris-lite-$MODEL}" ""
+        fi
+        install_compact taef2 "$cache" ""
         exit 0
         ;;
+    taef2) install_compact taef2 "${OUT:-$cache}" ""; exit 0 ;;
+    4b|4b-base|9b|9b-base) install_compact taef2 "$cache" "" ;;
 esac
 
 echo "Downloading $REPO..."

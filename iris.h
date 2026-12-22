@@ -111,15 +111,22 @@ typedef struct {
  */
 iris_ctx *iris_load_dir(const char *model_dir);
 
-/* FLUX.2 only. iris_load_dir uses AUTO, which prefers installed TAEF2
- * weights. ORIGINAL preserves reference decoding. Editing always uses
- * the original image encoder. Explicit TAEF2 requires compatible weights. */
+/* AUTO prefers installed TAEF2 weights for compatible FLUX.2 models.
+ * iris_load_dir_with_decoder(..., IRIS_DECODER_ORIGINAL) preserves both
+ * original paths. Use iris_load_dir_with_vae to select them independently. */
+typedef enum {
+    IRIS_ENCODER_AUTO,
+    IRIS_ENCODER_ORIGINAL,
+    IRIS_ENCODER_TAEF2
+} iris_encoder;
 typedef enum {
     IRIS_DECODER_AUTO,
     IRIS_DECODER_ORIGINAL,
     IRIS_DECODER_TAEF2
 } iris_decoder;
 iris_ctx *iris_load_dir_with_decoder(const char *model_dir, iris_decoder decoder);
+iris_ctx *iris_load_dir_with_vae(const char *model_dir, iris_encoder encoder, iris_decoder decoder);
+const char *iris_encoder_name(const iris_ctx *ctx);
 const char *iris_decoder_name(const iris_ctx *ctx);
 
 /*

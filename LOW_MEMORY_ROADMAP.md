@@ -19,10 +19,10 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
   - Overlapped uploads, transposes and matrix multiplication for those INT8 projections. Each group of output channels uses the existing pinned and device buffers.
   - Tiled GPU attention and joint attention with head-major Q/K packing and long-sequence tuning on SM 6.1.
   - Shared forward pass (`flux_forward_internal`) and unified single-block runner (`iris_cuda_offload_single_block`).
-- **Text encoder and decoder:**
+- **Text conditioning and VAE:**
   - Qwen3 padding skip (saved 2.0–2.8 s), mapped token lookup (encoding RSS 7.93 → 5.79 GiB), INT8 Qwen3 weights with FP32 activations (encoding RSS 5.76 → 3.21 GiB), and exact FP32 embedding export/reuse (`-e` / `--save-embeddings`).
   - **Adaptive Quality conditioning** uses 128, 256 or 512 text rows including the template. The [119-token comparison](docs/encoder-and-vae.md#adaptive-conditioning-checks) took 31.71 s at 128 rows and 43.68 s at 512. Images can change. Use `--text-context 512` for the previous behavior.
-  - **TAEF2** is selected automatically when installed for compatible FLUX.2 models, with the original VAE as fallback. It saved about 10 s of decode time and lowered peak VRAM at 512×512. Edits use the original encoder. Z-Image and FLUX.3 keep their original decoders. The hybrid build tiles 3×3 VAE convolutions on GPU unless `IRIS_CUDA_VAE=0`.
+  - **TAEF2** is the default for compatible FLUX.2 models, with the original VAE as fallback. At 512×512 it saved about 10 s of decode time and lowered peak VRAM. A [first edit](docs/encoder-and-vae.md#taef2-encoder-trial) took 1.81 s to encode the reference versus 15.84 s with the original encoder. Z-Image and FLUX.3 keep their original VAEs. The hybrid build tiles 3×3 VAE convolutions on GPU unless `IRIS_CUDA_VAE=0`.
   - **Reference caching.** Interactive FLUX.2 edits reuse exact reference encodings across prompts. Up to four entries share 8 MiB of host memory. Library clients can opt in with `iris_set_reference_cache(ctx, 1)`.
 - **Host RAM reductions:**
   - Transformer page release after sampling (`madvise(MADV_DONTNEED)` on Linux), one-pass VAE scratch, and 32 MiB RGB convolution tiles (peak RSS 7.36 → 5.46 GiB).
@@ -47,12 +47,12 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
-- **TAEF2 reference encoder.** The [first trial](docs/encoder-and-vae.md#taef2-encoder-trial) cut 512×512 encoding from 15.84 to 1.81 s on one edit. Check identity, fine detail and multi-reference edits before deciding whether to offer it alongside the original encoder.
+- **Edit fidelity.** Compare the default TAEF2 encoder with `--encoder original` on identity, fine detail and repeated or multi-reference edits. Keep the decoder and text length fixed.
 
 ### Planned
 
 - **Quality conditioning coverage.** Compare adaptive and original 512-row results on additional portrait seeds and multi-reference edits.
-- **TAEF2 coverage.** Check larger resolutions, intermediate predictions and repeated edits. Investigate smaller activation buffers when the workspace limit forces CPU decode and GPU acceleration outside the hybrid build.
+- **TAEF2 coverage.** Check larger resolutions and intermediate predictions. Investigate smaller activation buffers when the workspace limit forces CPU execution and GPU acceleration outside the hybrid build.
 - **Fast resolution coverage.** Broaden the [384×384 and 768×768 checks](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) before recommending those sizes. Check hands and object geometry.
 - **Preview workflow.** Use Fast for independent drafts and two-step Quality to approximate a four-step composition. Reuse prompt embeddings within each model. Compare time to first image and composition with displaying a predicted clean latent during a Quality run that can continue without restarting.
 - **Compact weights on the device backend.** The current `make cuda` transformer and Qwen3 paths bypass device execution for compact INT8 weights. Implement and measure compact streaming and residency separately from the hybrid backend. Profile uploads, partial retention, prefetch and host memory cost. Compare first and repeated generations, including high-resolution VAE decode and transformer eviction.
@@ -124,7 +124,8 @@ and shares the same block schedules with a 48-row text path.
 | Qwen3 INT8 weights (FP32 activations) | Optional | Compact (Quality/Fast) | Independent | Yes | Yes | [Log](docs/encoder-and-vae.md#int8-qwen3-weights) |
 | Adaptive text length | — | Quality default | — | Yes | Yes | [128 / 256 / 512 rows](docs/encoder-and-vae.md#adaptive-conditioning-checks) · Fast stays at 48 |
 | CLI exact embeddings (`-e`) | Supported | Supported | Scratch | Yes | — | [Log](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
-| TAEF2 output decoder | Auto if installed | Auto if installed | Same | Yes | Yes | Edits still use original encoder · [Log](docs/encoder-and-vae.md#taef2-integration) |
+| TAEF2 output decoder | Auto if installed | Auto if installed | Same | Yes | Yes | [Decoder checks](docs/encoder-and-vae.md#taef2-integration) |
+| TAEF2 reference encoder | Auto if installed | Quality auto if installed | — | — | Yes | `--encoder original` restores previous behavior · [Encoder checks](docs/encoder-and-vae.md#taef2-encoder-integration) |
 | Exact reference reuse | Interactive | Quality interactive | — | — | Yes | [Reference cache](docs/encoder-and-vae.md#exact-reference-reuse) · FLUX.2 only |
 | Original VAE tiled 3×3 GPU convs | Fallback / explicit | Fallback / explicit | Same | Yes | Yes | `--decoder original`, `IRIS_CUDA_VAE=0` · [Log](docs/encoder-and-vae.md#tiled-fp32-vae-decode) |
 | Host RAM release during final decode | Default | Default | Untested | Yes | Yes | `MADV_DONTNEED` + 32 MiB RGB tiles · [Log](docs/encoder-and-vae.md#host-ram-during-final-decode) |

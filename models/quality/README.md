@@ -41,8 +41,10 @@ Keep memory mapping enabled. Four steps are recommended for finished images.
 Use `--steps 2` to preview a composition. For one-step drafts with a
 different transformer, try [Iris Lite Fast](https://huggingface.co/lorenzotumini/iris-lite-fast).
 
-The original VAE is included. For faster decoding, [install TAEF2 once](https://github.com/lorenzotumini/iris-lite#flux2-decoder-selection).
-Use `--decoder original` to select the original VAE explicitly.
+The original VAE is included. Iris Lite's download scripts also install
+[TAEF2](https://github.com/lorenzotumini/iris-lite#flux2-decoder-selection)
+for faster reference encoding and decoding. Use `--encoder original` for
+the original reference encoder or `--decoder original` for both original paths.
 
 Recent Iris Lite builds automatically select 128, 256 or 512 text positions
 to fit the prompt and chat template. If a detail looks wrong, try the same

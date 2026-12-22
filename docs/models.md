@@ -14,9 +14,9 @@ into the Hugging Face downloads live in
 ## Iris Lite Quality
 
 Quality converts the distilled FLUX.2 Klein 4B checkpoint into a
-standalone **6.87 GiB** directory. It keeps the original VAE and tokenizer;
-installing TAEF2 in the shared cache enables faster decoding without
-modifying the model directory. Use `--decoder original --text-context 512`
+standalone **6.87 GiB** directory. It keeps the original VAE and tokenizer.
+Both Iris Lite downloaders install TAEF2 separately in the shared cache
+for faster reference encoding and decoding. Use `--decoder original --text-context 512`
 for the original Quality release reference images.
 
 Quality uses the smallest of 128, 256 and 512 rows that fits the prompt
@@ -97,7 +97,7 @@ one of these commands from the project directory.
 
 The installer creates `iris-lite-quality` and `iris-lite-fast` in the current
 directory. Use `lite --output-dir ~/models` with either downloader to put both
-folders under `~/models`. The [TAEF2 decoder](../README.md#flux2-decoder-selection)
+folders under `~/models`. The [TAEF2 checkpoint](../README.md#flux2-decoder-selection)
 goes in the shared cache even with a custom model directory.
 
 The pair takes **10.66 GiB** plus 10.7 MB for TAEF2. The installer verifies

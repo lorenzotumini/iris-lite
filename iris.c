@@ -40,6 +40,7 @@ extern int *iris_tokenize(iris_tokenizer *tok, const char *text,
 
 extern iris_vae_t *iris_vae_load(FILE *f);
 extern iris_vae_t *iris_vae_load_taef2(const char *path, const char *original);
+extern int iris_vae_use_taef2_encoder(iris_vae_t *vae, const char *path);
 extern iris_vae_t *iris_vae_load_safetensors(safetensors_file_t *sf);
 extern iris_vae_t *iris_vae_load_safetensors_ex(safetensors_file_t *sf,
                                                   int z_channels,
@@ -213,6 +214,7 @@ struct iris_ctx {
     iris_tokenizer *tokenizer;
     qwen3_encoder_t *qwen3_encoder;
     iris_vae_t *vae;
+    iris_encoder encoder;
     iris_decoder decoder;
     iris_transformer_flux_t *transformer;
     zi_transformer_t *zi_transformer;
@@ -317,6 +319,15 @@ iris_ctx *iris_load_dir(const char *model_dir) {
     return iris_load_dir_with_decoder(model_dir, IRIS_DECODER_AUTO);
 }
 
+iris_ctx *iris_load_dir_with_decoder(const char *model_dir, iris_decoder decoder) {
+    iris_encoder encoder = decoder == IRIS_DECODER_ORIGINAL ? IRIS_ENCODER_ORIGINAL : IRIS_ENCODER_AUTO;
+    return iris_load_dir_with_vae(model_dir, encoder, decoder);
+}
+
+const char *iris_encoder_name(const iris_ctx *ctx) {
+    return ctx && ctx->encoder == IRIS_ENCODER_TAEF2 ? "taef2" : "original";
+}
+
 const char *iris_decoder_name(const iris_ctx *ctx) {
     return ctx && ctx->decoder == IRIS_DECODER_TAEF2 ? "taef2" : "original";
 }
@@ -326,11 +337,12 @@ const char *iris_decoder_name(const iris_ctx *ctx) {
  * transformer/config.json and vae/config.json for architecture parameters
  * (hidden dim, heads, layers, etc.). Load the selected decoder eagerly.
  * The text encoder and transformer are deferred to generation time. */
-iris_ctx *iris_load_dir_with_decoder(const char *model_dir, iris_decoder decoder) {
+iris_ctx *iris_load_dir_with_vae(const char *model_dir, iris_encoder encoder, iris_decoder decoder) {
     char path[1024];
-    if (!model_dir || (decoder != IRIS_DECODER_AUTO && decoder != IRIS_DECODER_ORIGINAL &&
-                       decoder != IRIS_DECODER_TAEF2)) {
-        set_error("Invalid model directory or decoder");
+    if (!model_dir || (encoder != IRIS_ENCODER_AUTO && encoder != IRIS_ENCODER_ORIGINAL &&
+                       encoder != IRIS_ENCODER_TAEF2) ||
+        (decoder != IRIS_DECODER_AUTO && decoder != IRIS_DECODER_ORIGINAL && decoder != IRIS_DECODER_TAEF2)) {
+        set_error("Invalid model directory, image encoder or decoder");
         return NULL;
     }
 
@@ -583,10 +595,11 @@ iris_ctx *iris_load_dir_with_decoder(const char *model_dir, iris_decoder decoder
     snprintf(path, sizeof(path), "%s/vae/diffusion_pytorch_model.safetensors", model_dir);
     int compatible = !ctx->is_zimage && !ctx->is_flux3 &&
                      ctx->vae_z_channels == 32 && ctx->vae_scaling == 0.f;
+    char tiny[1024];
+    int found = compatible && (decoder != IRIS_DECODER_ORIGINAL || encoder != IRIS_ENCODER_ORIGINAL) &&
+                find_taef2(tiny, sizeof(tiny), model_dir);
     ctx->decoder = IRIS_DECODER_ORIGINAL;
     if (decoder != IRIS_DECODER_ORIGINAL) {
-        char tiny[1024];
-        int found = compatible && find_taef2(tiny, sizeof(tiny), model_dir);
         if (found) ctx->vae = iris_vae_load_taef2(tiny, path);
         if (ctx->vae) {
             ctx->decoder = IRIS_DECODER_TAEF2;
@@ -597,7 +610,7 @@ iris_ctx *iris_load_dir_with_decoder(const char *model_dir, iris_decoder decoder
             iris_free(ctx);
             return NULL;
         } else if (found) {
-            fprintf(stderr, "Cannot load %s, using the original VAE\n", tiny);
+            fprintf(stderr, "Cannot load decoder from %s, using the original decoder\n", tiny);
         }
     }
     if (!ctx->vae && file_exists(path)) {
@@ -614,6 +627,21 @@ iris_ctx *iris_load_dir_with_decoder(const char *model_dir, iris_decoder decoder
         set_error("Failed to load VAE - cannot generate images");
         iris_free(ctx);
         return NULL;
+    }
+
+    ctx->encoder = IRIS_ENCODER_ORIGINAL;
+    if (encoder != IRIS_ENCODER_ORIGINAL) {
+        if (found && iris_vae_use_taef2_encoder(ctx->vae, tiny)) {
+            ctx->encoder = IRIS_ENCODER_TAEF2;
+        } else if (encoder == IRIS_ENCODER_TAEF2) {
+            set_error(!compatible ? "TAEF2 requires FLUX.2 with 32 latent channels" :
+                      found ? "Invalid TAEF2 encoder weights" :
+                      "Missing TAEF2 weights. Install vae/taef2.safetensors or use --encoder original");
+            iris_free(ctx);
+            return NULL;
+        } else if (found) {
+            fprintf(stderr, "Cannot load encoder from %s, using the original encoder\n", tiny);
+        }
     }
 
     /* Verify transformer dir exists (will be loaded on-demand) */

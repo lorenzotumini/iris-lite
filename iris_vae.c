@@ -70,8 +70,10 @@ typedef struct {
 
 /* VAE context */
 typedef struct iris_vae {
-    /* A TAEF2 context only opens the original VAE when encoding a reference. */
+    /* Load the selected reference encoder only on the first edit. */
     iris_taef2 *tiny;
+    iris_taef2 *tiny_encoder;
+    char *tiny_encoder_path;
     char *original_path;
     struct iris_vae *original;
 
@@ -143,7 +145,7 @@ iris_vae_t *iris_vae_load_safetensors(safetensors_file_t *sf);
 iris_vae_t *iris_vae_load_taef2(const char *path, const char *original) {
     iris_vae_t *vae = calloc(1, sizeof(*vae));
     if (!vae) return NULL;
-    vae->tiny = iris_taef2_load(path);
+    vae->tiny = iris_taef2_load(path, 0);
     vae->original_path = malloc(strlen(original) + 1);
     if (!vae->tiny || !vae->original_path) {
         iris_vae_free(vae);
@@ -151,6 +153,14 @@ iris_vae_t *iris_vae_load_taef2(const char *path, const char *original) {
     }
     strcpy(vae->original_path, original);
     return vae;
+}
+
+int iris_vae_use_taef2_encoder(iris_vae_t *vae, const char *path) {
+    if (!iris_taef2_has_encoder(path)) return 0;
+    vae->tiny_encoder_path = malloc(strlen(path) + 1);
+    if (!vae->tiny_encoder_path) return 0;
+    strcpy(vae->tiny_encoder_path, path);
+    return 1;
 }
 
 #ifdef VAE_DEV
@@ -459,6 +469,12 @@ static float *vae_finish_latent(iris_vae_t *vae, const float *moments, int batch
 float *iris_vae_encode(iris_vae_t *vae, const float *img,
                        int batch, int H, int W,
                        int *out_h, int *out_w) {
+    if (vae->tiny_encoder_path) {
+        if (!vae->tiny_encoder)
+            vae->tiny_encoder = iris_taef2_load(vae->tiny_encoder_path, 1);
+        if (!vae->tiny_encoder || batch != 1) return NULL;
+        return iris_taef2_encode(vae->tiny_encoder, img, H, W, out_h, out_w);
+    }
     if (vae->tiny) {
         if (!vae->original) {
             safetensors_file_t *sf = safetensors_open(vae->original_path);
@@ -1770,6 +1786,8 @@ void iris_vae_free(iris_vae_t *vae) {
     if (!vae) return;
 
     iris_taef2_free(vae->tiny);
+    iris_taef2_free(vae->tiny_encoder);
+    free(vae->tiny_encoder_path);
     free(vae->original_path);
     iris_vae_free(vae->original);
 

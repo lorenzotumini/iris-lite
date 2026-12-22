@@ -42,9 +42,10 @@ Compact INT8 models (recommended for low-memory systems):
   lite          Quality + Fast with shared files (10.66 GiB) and cached TAEF2
   quality       Iris Lite Quality (FLUX.2 Klein 4B INT8, 4 steps, t2i + edit, 6.87 GiB)
   fast          Iris Lite Fast (Klein 4B RDM INT8, 1 step, t2i only, 6.87 GiB)
-  taef2         Optional FLUX.2 decoder (10.7 MB, shared cache)
+  taef2         FLUX.2 image encoder and decoder only (10.7 MB)
 
-For lite, DIR is the parent of both model folders. TAEF2 stays in the cache.
+All FLUX.2 downloads include TAEF2 in the shared cache.
+For lite, DIR is the parent of both model folders.
 For other commands, DIR is the destination directory.
 
 Original BF16 models:
@@ -151,17 +152,23 @@ def install_compact(kind, out, token, peer=None):
     print(f"{kind} ready in {out}")
 
 
+def taef2_cache():
+    root = Path(os.environ.get("XDG_CACHE_HOME", ""))
+    return (root if root.is_absolute() else Path.home() / ".cache") / "iris-lite"
+
+
 def download_compact(args):
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "iris-lite"
     if args.model == "lite":
         root = Path(args.output_dir or ".")
         quality, fast = root / "iris-lite-quality", root / "iris-lite-fast"
         install_compact("quality", quality, args.token, fast)
         install_compact("fast", fast, args.token, quality)
-        install_compact("taef2", cache, args.token)
+    elif args.model == "taef2":
+        install_compact("taef2", Path(args.output_dir or taef2_cache()), args.token)
+        return
     else:
-        default = cache if args.model == "taef2" else MODELS[args.model][1]
-        install_compact(args.model, Path(args.output_dir or default), args.token)
+        install_compact(args.model, Path(args.output_dir or MODELS[args.model][1]), args.token)
+    install_compact("taef2", taef2_cache(), args.token)
 
 
 def main():
@@ -175,7 +182,7 @@ def main():
     parser.add_argument(
         'model',
         choices=[*MODELS, "lite", "taef2"],
-        help='Model, lite bundle or taef2 decoder'
+        help='Model, lite bundle or taef2 image encoder and decoder'
     )
     parser.add_argument(
         '--output-dir', '-o',
@@ -243,6 +250,8 @@ def main():
             ignore_patterns=["*.bin", "*.pt", "*.pth"],  # Skip pytorch format
             token=token,
         )
+        if args.model in ("4b", "4b-base", "9b", "9b-base"):
+            install_compact("taef2", taef2_cache(), token)
         print()
         print(f"Download complete! Model saved to: {model_dir}")
         print()
