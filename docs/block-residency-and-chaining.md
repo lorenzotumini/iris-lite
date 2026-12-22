@@ -15,6 +15,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Transposed INT8 single-block output weights](#transposed-int8-single-block-output-weights)
 - [Transposed INT8 double-block MLP weights](#transposed-int8-double-block-mlp-weights)
 - [INT8 weight streaming and double buffering](#int8-weight-streaming-and-double-buffering)
+- [Overlapping uploads with INT8 matrix multiplication](#overlapping-uploads-with-int8-matrix-multiplication)
 - [Host RAM during denoising](#host-ram-during-denoising)
 - [Dropped and superseded transformer trials](#dropped-and-superseded-transformer-trials)
 
@@ -766,9 +767,91 @@ The table runs peaked at 4.14 GiB RSS, 314 MiB device workspace and
 on AC power with no WSL swap activity. An earlier four-step pair was
 excluded because Windows CPU use averaged 64% during the serial run.
 
-**Candidate for integration.** Check Fast, edits and recovery to serial
-uploads before enabling this in the engine. Scratch sources, traces
-and logs are in `~/iris-lite-laptop/staging.Onxy9M` on WSL.
+Scratch sources, traces and logs are in
+`~/iris-lite-laptop/staging.Onxy9M` on WSL.
+
+### Overlapped upload integration
+
+The hybrid engine now uses the 4 MiB cap by default wherever it already
+transposes INT8 weights. Quality, Fast and reference-image paths share
+this routine. Set `IRIS_CUDA_OVERLAP_UPLOADS=0` to keep transposition
+and serialize the transfers. The extra stream and events are created
+on first use. If setup fails, uploads stay serial. After an error during
+overlap the engine drains both streams and retries serially if both
+synchronized successfully. The existing cuBLAS layout retry still applies.
+
+On the MX330, byte comparisons passed with upload overlap enabled,
+disabled, and with failures injected during event creation and during
+the third upload. Both double-block MLP directions matched the original
+layout at 256, 511, 512, 1,024 and 2,048 rows. Simulated cuBLAS layout
+rejections and all three BF16 `make test` comparisons passed.
+With the same saved embeddings, the integrated two-step Quality run
+used overlap for all 110 transposed projections, reproduced the reference
+PNG and took 10.354 s to denoise. Peak workspace remained 314 MiB and
+sampled VRAM peaked at 363 MiB. Fast and INT8 edits were not rerun.
+Checks and logs are in `~/iris-lite-laptop/overlap.AnluA6` on WSL.
+
+---
+
+## Overlapping uploads with INT8 matrix multiplication
+
+The next MX330 prototype starts computing before the whole matrix
+arrives. Each group of output channels (a panel) uses the entire input
+dimension, so each output keeps the same reduction. The original weight
+buffer holds two incoming panels and one transposed panel. The accumulator
+now holds results throughout. CUDA uploads the next panel while cuBLAS
+writes the current results into their final columns.
+
+An initial run produced a different PNG because the host could overwrite
+the last pinned slot before its upload finished. The corrected prototype
+waits for the copy stream before returning from each projection. This
+race was confined to the scratch code. All corrected PNGs matched the
+reference byte for byte.
+
+### Projection measurements
+
+Six rounds in rotating order timed CPU staging through synchronized
+GEMM, with synthetic INT8 inputs at 1,152 single-block and 1,024 image
+rows. The baseline already overlapped uploads and transposes. Each
+tested width reproduced the complete INT32 accumulator exactly.
+
+| Projection | Output channels per panel | Baseline median | Panel median |
+|---|---:|---:|---:|
+| Single fused input | 512 | 75.99 ms | 58.24 ms |
+| Single output | 256 | 33.35 ms | 27.88 ms |
+| Image MLP gate/up | 768 | 24.86 ms | 19.23 ms |
+| Image MLP down | 384 | 24.20 ms | 20.02 ms |
+
+A second sweep found that 128-channel panels slowed all four shapes.
+It also found competitive widths of 512 for single output and 384 for
+gate/up. The engine trial used the table widths throughout.
+
+### Two-step Quality comparison
+
+Same saved prompt, seed 831, 512×512 and TAEF2 as above. Both schedules
+used the same scratch binary. Times are baseline / panel in seconds.
+
+| Run order | Single blocks | Double blocks | Denoising | Wall |
+|---|---:|---:|---:|---:|
+| Panel first | 6.450 / 5.482 | 3.780 / 3.562 | 10.661 / 9.365 | 12.52 / 11.20 |
+| Baseline first, uneven Windows load | 6.345 / 5.912 | 3.533 / 3.760 | 10.120 / 10.163 | 11.89 / 11.87 |
+| Baseline first, repeated from idle | 6.406 / 5.503 | 3.612 / 3.607 | 10.304 / 9.470 | 12.17 / 11.07 |
+
+Windows CPU use during denoising averaged 33.5 / 32.3%, 21.7 / 42.5%
+and 29.9 / 27.3% respectively. The two pairs with comparable load
+averaged **10.48 / 9.42 s** of denoising. Including the uneven pair
+gives **10.36 / 9.67 s**. All ran on AC without WSL swap activity at
+4.14 GiB RSS, 314 MiB workspace and 363 MiB sampled VRAM.
+
+A separate CUDA event trace of the 110 eligible projections measured
+1.52 s of the 2.18 s of uploads concurrent with matrix multiplication
+and 0.18 s concurrent with transposition. The trace used 2,960 GEMMs
+and averaged 57% Windows CPU use. Its wall time is excluded.
+
+**Experimental.** Single blocks account for most of the gain. Before
+shipping, check panel sizes at other row counts and recovery to a full
+GEMM after a partial result. Sources and runs are in
+`~/iris-lite-laptop/overlap.AnluA6` on WSL.
 
 ---
 

@@ -24,6 +24,13 @@ struct TransposedInt8Layout {
     size_t calls;
 };
 static TransposedInt8Layout transposed_fused, transposed_output, transposed_double_mlp;
+struct Int8Uploads {
+    cudaStream_t copies;
+    cudaEvent_t ready, copied[2], transposed[2];
+    bool disabled;
+    size_t calls;
+};
+static Int8Uploads uploads;
 static size_t attention_calls;
 static size_t joint_attention_calls;
 static size_t packed_attention_calls;
@@ -46,6 +53,42 @@ static void free_workspace(void) {
     if (workspace) cudaFree(workspace);
     workspace = NULL;
     workspace_size = 0;
+}
+
+static void disable_int8_upload_overlap(void) {
+    if (uploads.copies) cudaStreamDestroy(uploads.copies);
+    if (uploads.ready) cudaEventDestroy(uploads.ready);
+    for (int i = 0; i < 2; i++) {
+        if (uploads.copied[i]) cudaEventDestroy(uploads.copied[i]);
+        if (uploads.transposed[i]) cudaEventDestroy(uploads.transposed[i]);
+    }
+    const size_t calls = uploads.calls;
+    uploads = {};
+    uploads.calls = calls;
+    uploads.disabled = true;
+}
+
+static bool int8_upload_overlap_available(void) {
+    if (uploads.disabled) return false;
+    if (uploads.copies) return true;
+    const char *enabled = getenv("IRIS_CUDA_OVERLAP_UPLOADS");
+    if (enabled && !strcmp(enabled, "0")) {
+        uploads.disabled = true;
+        return false;
+    }
+    cudaEvent_t *events[] = { &uploads.ready, &uploads.copied[0], &uploads.copied[1],
+                              &uploads.transposed[0], &uploads.transposed[1] };
+    if (cudaStreamCreateWithFlags(&uploads.copies, cudaStreamNonBlocking) == cudaSuccess) {
+        for (auto *event : events) {
+            if (cudaEventCreateWithFlags(event, cudaEventDisableTiming) != cudaSuccess)
+                goto failed;
+        }
+        return true;
+    }
+failed:
+    disable_int8_upload_overlap();
+    cudaGetLastError();
+    return false;
 }
 
 static void cleanup(void) {
@@ -86,6 +129,9 @@ static void cleanup(void) {
     if (iris_verbose && transposed_double_mlp.calls)
         fprintf(stderr, "CUDA offload: %zu transposed double-block INT8 MLP projections\n",
                 transposed_double_mlp.calls);
+    if (iris_verbose && uploads.calls)
+        fprintf(stderr, "CUDA offload: %zu INT8 projections with overlapped uploads\n", uploads.calls);
+    if (uploads.copies) disable_int8_upload_overlap();
     free_workspace();
     if (staging) cudaFreeHost(staging);
     if (blas) cublasDestroy(blas);
@@ -948,15 +994,26 @@ __global__ static void transpose_int8_weight_rows(int8_t *dst, const int8_t *src
 }
 
 static int upload_int8_weights(const Int8ProjectionBuffers &buffers, const int8_t *weights,
-                               int in, int out, size_t chunk_limit, bool transpose) {
+                               int in, int out, size_t chunk_limit, bool transpose, bool overlap = false) {
     const size_t count = (size_t)in * out;
+    const cudaStream_t copies = overlap ? uploads.copies : stream;
+    // The accumulator can still be in use by earlier work on the compute stream.
+    if (overlap && (cudaEventRecord(uploads.ready, stream) != cudaSuccess ||
+                    cudaStreamWaitEvent(copies, uploads.ready, 0) != cudaSuccess)) return 0;
+    int slot = 0;
     for (size_t offset = 0; offset < count; offset += chunk_limit) {
         const size_t bytes = count - offset < chunk_limit ? count - offset : chunk_limit;
-        // The output accumulator is idle until GEMM and can hold one upload chunk.
-        int8_t *upload = transpose ? (int8_t *)buffers.accum : buffers.weights + offset;
-        memcpy(staging, weights + offset, bytes);
-        if (cudaMemcpyAsync(upload, staging, bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess)
+        // A copy releases its host slot. The transpose releases its accumulator slot.
+        if (overlap && offset >= 2 * chunk_limit &&
+            (cudaEventSynchronize(uploads.copied[slot]) != cudaSuccess ||
+             cudaStreamWaitEvent(copies, uploads.transposed[slot], 0) != cudaSuccess)) return 0;
+        int8_t *host = (int8_t *)staging + slot * chunk_limit;
+        int8_t *upload = transpose ? (int8_t *)buffers.accum + slot * chunk_limit : buffers.weights + offset;
+        memcpy(host, weights + offset, bytes);
+        if (cudaMemcpyAsync(upload, host, bytes, cudaMemcpyHostToDevice, copies) != cudaSuccess)
             return 0;
+        if (overlap && (cudaEventRecord(uploads.copied[slot], copies) != cudaSuccess ||
+                        cudaStreamWaitEvent(stream, uploads.copied[slot], 0) != cudaSuccess)) return 0;
         if (transpose) {
             const int rows = bytes / in;
             const dim3 grid((in + weight_tile - 1) / weight_tile, (rows + weight_tile - 1) / weight_tile);
@@ -965,9 +1022,33 @@ static int upload_int8_weights(const Int8ProjectionBuffers &buffers, const int8_
                                                                   offset / in, rows);
             if (cudaGetLastError() != cudaSuccess) return 0;
         }
-        if (cudaStreamSynchronize(stream) != cudaSuccess) return 0;
+        if (overlap) {
+            if (cudaEventRecord(uploads.transposed[slot], stream) != cudaSuccess) return 0;
+            slot ^= 1;
+        } else if (cudaStreamSynchronize(stream) != cudaSuccess) return 0;
     }
-    return 1;
+    return !overlap || cudaStreamSynchronize(stream) == cudaSuccess;
+}
+
+static int upload_transposed_int8(const Int8ProjectionBuffers &buffers, const int8_t *weights,
+                                  int in, int out, size_t capacity) {
+    // Both pinned storage and the idle accumulator must fit two complete tiles.
+    const size_t tile = (size_t)in * weight_tile;
+    const size_t limit = capacity / 2 < 4 * mib ? capacity / 2 : 4 * mib;
+    const size_t chunk = limit / tile * tile;
+    if (chunk && int8_upload_overlap_available()) {
+        if (upload_int8_weights(buffers, weights, in, out, chunk, true, true)) {
+            uploads.calls++;
+            return 1;
+        }
+        // Drain both streams before reusing either buffer in the serial retry.
+        const cudaError_t copied = cudaStreamSynchronize(uploads.copies);
+        const cudaError_t computed = cudaStreamSynchronize(stream);
+        disable_int8_upload_overlap();
+        cudaGetLastError();
+        if (copied != cudaSuccess || computed != cudaSuccess) return 0;
+    }
+    return upload_int8_weights(buffers, weights, in, out, capacity, true);
 }
 
 static int project_int8_device(const float *dx, const int8_t *weights, const float *scales,
@@ -1008,7 +1089,7 @@ static int project_int8_device(const float *dx, const int8_t *weights, const flo
         const size_t tile_bytes = (size_t)in * weight_tile;
         const size_t chunk_bytes = copy_limit / tile_bytes * tile_bytes;
         if (chunk_bytes) {
-            if (!upload_int8_weights(buffers, weights, in, out, chunk_bytes, true)) return 0;
+            if (!upload_transposed_int8(buffers, weights, in, out, chunk_bytes)) return 0;
             const cublasStatus_t status = gemm(true);
             if (status == CUBLAS_STATUS_SUCCESS) {
                 layout->calls++;

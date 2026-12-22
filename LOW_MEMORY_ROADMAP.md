@@ -16,6 +16,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 - **Hybrid CUDA execution (`make cuda-offload`, FLUX.2 Klein 4B):**
   - Within-block residency for double blocks and across-block chaining for single blocks (`IRIS_CUDA_SINGLE_CHAIN`) across txt2img, img2img, and multi-ref.
   - Fused INT8 SwiGLU epilogue and transposed INT8 weights on Pascal SM 6.1 for both single-block projections and the double-block MLPs. Transposition starts at 512 rows, counted separately for each double-block stream.
+  - Overlapped uploads and transposes for those INT8 projections, reusing pinned memory and the INT32 accumulator.
   - Tiled GPU attention and joint attention with head-major Q/K packing and long-sequence tuning on SM 6.1.
   - Shared forward pass (`flux_forward_internal`) and unified single-block runner (`iris_cuda_offload_single_block`).
 - **Text encoder and decoder:**
@@ -45,7 +46,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
-- **Overlap INT8 uploads and transposes.** The [two-stream prototype](docs/block-residency-and-chaining.md#int8-weight-streaming-and-double-buffering) saved 12–14% of Quality denoising time on the MX330 with the same workspace. Validate Fast, editing and serial fallback before integration.
+- **Overlap INT8 uploads with matrix multiplication.** The [output-channel experiment](docs/block-residency-and-chaining.md#overlapping-uploads-with-int8-matrix-multiplication) saved another 8–12% of two-step Quality denoising time in comparable runs. Check other row counts and fallback after partial results. The largest gains came from single blocks.
 - **Reference encoding.** Measure the original encoder separately. Test reusing the encoded reference across edits, then compare a TAEF2 encoder for the first edit.
 
 ### Planned
@@ -111,6 +112,7 @@ and shares the same block schedules with a 48-row text path.
 | Single blocks — fused INT8 SwiGLU | N/A | Default | N/A | Yes | Yes | `IRIS_CUDA_SINGLE_BLOCK=0` selects CPU SwiGLU · [Log](docs/block-residency-and-chaining.md#chained-int8-single-block-swiglu) |
 | Transposed INT8 fused input & output | — | Default (SM 6.1, ≥512 tok) | — | Yes | Yes | [Input](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights) · [Output](docs/block-residency-and-chaining.md#transposed-int8-single-block-output-weights) |
 | Transposed INT8 double-block MLPs | — | Default (SM 6.1, ≥512 rows per stream) | — | Yes | Yes | [Measurements](docs/block-residency-and-chaining.md#transposed-int8-double-block-mlp-weights) · `IRIS_CUDA_TRANSPOSED_DOUBLE_MLP=0` disables |
+| Overlapped INT8 uploads and transposes | — | Default for transposed projections | — | Yes | Yes | [Measurements](docs/block-residency-and-chaining.md#int8-weight-streaming-and-double-buffering) · `IRIS_CUDA_OVERLAP_UPLOADS=0` restores serial uploads |
 | Double blocks — within-block residency | Default | Default | No | Yes | Yes | Enabled when workspace fits · [Log](docs/block-residency-and-chaining.md#within-block-activation-residency--double-blocks) |
 | Double blocks — across-block chaining | Scratch | Scratch | — | Scratch | Scratch (INT8) | ~0.24–0.44 s 4-step est. · [Log](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks) |
 | Double-to-single transition | Host handoff | Host handoff | — | Yes | Yes | Host concatenates text and image states |

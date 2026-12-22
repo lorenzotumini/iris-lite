@@ -387,6 +387,7 @@ The hybrid build keeps activations on the GPU across consecutive single blocks b
 | `IRIS_CUDA_TRANSPOSED_FUSED=0` | Uses the original INT8 weight layout for the fused QKV/MLP input projection. |
 | `IRIS_CUDA_TRANSPOSED_OUTPUT=0` | Uses the original INT8 weight layout for the single-block output projection. |
 | `IRIS_CUDA_TRANSPOSED_DOUBLE_MLP=0` | Disables weight transposition for double-block INT8 MLPs. The default uses it on compute capability 6.1 for Klein 4B streams with at least 512 rows. |
+| `IRIS_CUDA_OVERLAP_UPLOADS=0` | Uploads and transposes INT8 weight chunks serially. By default, a second CUDA stream uploads the next chunk during transposition using the existing workspace. |
 | `IRIS_CUDA_VAE=0` | Keeps VAE decoding on CPU. |
 
 ### Quantization
