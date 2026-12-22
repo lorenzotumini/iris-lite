@@ -45,12 +45,13 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
-- **Transposed INT8 double-block MLPs.** Include streamed weight transposition in the measurement. Check both generation and editing against the existing single-block optimizations. Investigate recurring WSL timing gaps of about three seconds before interpreting small differences.
+- **Double-block MLP decision.** The [streamed transpose trial](docs/block-residency-and-chaining.md#transposed-int8-double-block-mlp-weights) saved 0.45 s in two-step Quality denoising and 1.23 s in one edit pair, with identical PNGs and unchanged peak VRAM. The candidate targets SM 6.1 at 512 or more rows. Short text keeps the original layout.
+- **Reference encoding.** Measure the original encoder separately. Test reusing the encoded reference across edits, then compare a TAEF2 encoder for the first edit.
 
 ### Planned
 
 - **Quality conditioning coverage.** Compare adaptive and original 512-row results on additional portrait seeds and multi-reference edits.
-- **TAEF2 coverage.** Check larger resolutions, intermediate predictions and repeated edits. Measure the original encoder separately before testing a TAEF2 encoder for reference images. Investigate smaller activation buffers when the workspace limit forces CPU decode and GPU acceleration outside the hybrid build.
+- **TAEF2 coverage.** Check larger resolutions, intermediate predictions and repeated edits. Investigate smaller activation buffers when the workspace limit forces CPU decode and GPU acceleration outside the hybrid build.
 - **Fast resolution coverage.** Broaden the [384×384 and 768×768 checks](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) before recommending those sizes. Check hands and object geometry.
 - **Preview workflow.** Use Fast for independent drafts and two-step Quality to approximate a four-step composition. Reuse prompt embeddings within each model. Compare time to first image and composition with displaying a predicted clean latent during a Quality run that can continue without restarting.
 - **Compact weights on the device backend.** The current `make cuda` transformer and Qwen3 paths bypass device execution for compact INT8 weights. Implement and measure compact streaming and residency separately from the hybrid backend. Profile uploads, partial retention, prefetch and host memory cost. Compare first and repeated generations, including high-resolution VAE decode and transformer eviction.

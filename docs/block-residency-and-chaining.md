@@ -13,6 +13,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Single-block INT8 projection split](#single-block-int8-projection-split)
 - [Transposed INT8 fused input weights](#transposed-int8-fused-input-weights)
 - [Transposed INT8 single-block output weights](#transposed-int8-single-block-output-weights)
+- [Transposed INT8 double-block MLP weights](#transposed-int8-double-block-mlp-weights)
 - [Host RAM during denoising](#host-ram-during-denoising)
 - [Dropped and superseded transformer trials](#dropped-and-superseded-transformer-trials)
 
@@ -597,6 +598,84 @@ reproduced the same PNG and still used the transposed fused input path
 for all 40 blocks. `make test` passed all three FLUX.2 cases with and
 without the expanded INT8 sidecar. Scripts, timings, and resource
 samples are in `~/iris-lite-laptop/flux2-output-gemm.g4OXEt`.
+
+---
+
+## Transposed INT8 double-block MLP weights
+
+The MX330 experiment at `cc1850b` reused the single-block CUDA transpose
+for the two gate/up projections (3,072 → 9,216) and the down projection
+(9,216 → 3,072). It streamed the same INT8 weights, transposed each chunk
+using the idle accumulator and changed the cuBLAS multiply from TN to NN.
+The checkpoint, scales, pinned staging and workspace sizes stayed fixed.
+
+### Streamed projection timings
+
+The first sweep used three warm-up pairs and 12 timed pairs per shape,
+alternating which layout ran first. Times include CPU staging, upload,
+transpose and synchronized GEMM. CUDA events timed the GEMM separately.
+Positive values below are median **milliseconds saved per projection**
+including the transpose. Rows are counted separately for image and text.
+
+| Rows | Gate or up | Down |
+|---:|---:|---:|
+| 48 | −6.76 | −8.58 |
+| 128 | −4.81 | −6.59 |
+| 256 | −1.41 | −2.57 |
+| 512 | 4.01 | 3.22 |
+| 768 | 9.15 | 11.39 |
+| 1,024 | 15.30 | 16.52 |
+| 2,048 | 36.23 | 40.27 |
+
+At 1,024 rows the gate/up GEMM fell from 33.41 to 13.70 ms while
+staging and upload including transposition rose from 12.92 to 17.41 ms.
+Short prompts could not recover that extra cost. A seven-pair sweep
+covered 16 lengths from 512 to 2,048. A final 12-pair check included
+384 and 448 rows. At 576 rows the first gate/up trial lost 6.71 ms,
+then saved 6.70 and 6.33 ms on repeat. All 60 shape checks matched
+every INT32 accumulator exactly.
+
+### Engine comparison
+
+The scratch hybrid build selected the new layout on SM 6.1 at 512 or
+more rows, in both resident and separate projections. The baseline set
+`IRIS_CUDA_TRANSPOSED_DOUBLE_MLP=0` in the same binary. Both kept the
+single-block optimizations. At 512×512 this transposed 15 image
+projections per step and left the 128-row Quality and 48-row Fast text
+streams alone. The edit added a 512×512 reference, doubling the image
+rows from 1,024 to 2,048.
+
+All runs used seed 831, four OpenBLAS threads and TAEF2. Generation
+reused saved raincoat embeddings. The [raincoat edit](encoder-and-vae.md#adaptive-conditioning-checks)
+encoded both the prompt and the reference each time. Cells show
+**original / transposed** seconds. Generation times average two warm
+pairs per model. The edit is a single pair. Its log reports total
+denoising time without the block breakdown.
+
+| Workload | Double blocks | Denoising | Wall | Sampled peak VRAM, both |
+|---|---:|---:|---:|---:|
+| Quality, two steps | 4.23 / 3.76 | 12.11 / 11.66 | 13.76 / 13.36 | 363 MiB |
+| Fast, one step | 2.00 / 1.80 | 5.80 / 5.67 | 7.46 / 7.46 | 345 MiB |
+| Quality edit, two steps | — | 22.01 / 20.78 | 47.00 / 46.82 | 569 MiB |
+
+With A for original and B for transposed, Quality ran ABBA, then AB
+and BA. Exclude the first AB (cold first step, 12.50 versus 6.29 s
+on the second step of A) and the later AB with swap traffic. The edit
+ran BA. Fast's fresh AB also had swap traffic. After advising Linux to
+release inactive model pages and warming the target weights, Fast ran
+BAAB with saved embeddings. These warm pairs and the edit had zero WSL
+swap I/O, AC power, median active GPU clocks of 1,708 MHz and peak
+temperatures up to 69 °C. Windows CPU use averaged 20–40% per denoising
+phase. No GPU sampling gap exceeded 0.22 s during denoising.
+
+All 16 PNGs matched byte for byte within their respective workloads.
+Double-block time fell by about 11% for Quality and 10% for Fast.
+Fast's small denoising saving disappeared in wall-time variance. The
+edit saved 1.23 s in denoising, but text and reference encoding together
+took 1.1 s longer with the trial enabled. Treat this as a modest
+optimization candidate for SM 6.1 at 512 or more rows. The trial patch,
+scripts, raw logs and CSVs are in `~/iris-lite-laptop/double-layout.E2rYnP`
+on WSL. The shipped layout is unchanged.
 
 ---
 
