@@ -199,6 +199,15 @@ static float *iris_selected_zimage_schedule(const iris_params *p, int image_seq_
  * Main Context Structure
  * ======================================================================== */
 
+#define REF_CACHE_SLOTS 4
+#define REF_CACHE_BYTES (8u * 1024 * 1024)
+
+typedef struct {
+    int width, height, channels;
+    size_t bytes;
+    float *latent;  /* Followed by the exact input pixels in the same allocation. */
+} iris_cached_ref;
+
 struct iris_ctx {
     /* Components */
     iris_tokenizer *tokenizer;
@@ -247,6 +256,8 @@ struct iris_ctx {
 
     /* Memory mode */
     int use_mmap;  /* Use mmap for text encoder (lower memory, slower) */
+    int cache_refs, cached_count;
+    iris_cached_ref cached_refs[REF_CACHE_SLOTS];  /* Most recently used first */
 };
 
 /* Global error message */
@@ -624,10 +635,21 @@ iris_ctx *iris_load_dir_with_decoder(const char *model_dir, iris_decoder decoder
     return ctx;
 }
 
+void iris_set_reference_cache(iris_ctx *ctx, int enable) {
+    if (!ctx) return;
+    ctx->cache_refs = enable && !ctx->is_zimage && !ctx->is_flux3 && !ctx->is_rdm &&
+                      ctx->vae_z_channels == IRIS_VAE_Z_CHANNELS;
+    if (!ctx->cache_refs) {
+        while (ctx->cached_count)
+            free(ctx->cached_refs[--ctx->cached_count].latent);
+    }
+}
+
 void iris_free(iris_ctx *ctx) {
     if (!ctx) return;
     if (ctx->vae && iris_step_image_vae == ctx->vae) iris_set_step_image_callback(ctx, NULL);
 
+    iris_set_reference_cache(ctx, 0);
     iris_tokenizer_free(ctx->tokenizer);
     qwen3_encoder_free(ctx->qwen3_encoder);
     iris_vae_free(ctx->vae);
@@ -1839,23 +1861,9 @@ iris_image *iris_img2img(iris_ctx *ctx, const char *prompt,
 
     /* Encode image to latent */
     if (iris_phase_callback) iris_phase_callback("encoding reference image", 0);
-    float *img_tensor = iris_image_to_tensor(img_to_use);
-    if (resized) iris_image_free(resized);
-
     int latent_h, latent_w;
-    float *img_latent = NULL;
-
-    if (ctx->vae) {
-        img_latent = iris_vae_encode(ctx->vae, img_tensor, 1,
-                                     ref_h, ref_w, &latent_h, &latent_w);
-    } else {
-        /* Placeholder if no VAE */
-        latent_h = ref_h / 16;
-        latent_w = ref_w / 16;
-        img_latent = (float *)calloc(IRIS_LATENT_CHANNELS * latent_h * latent_w, sizeof(float));
-    }
-
-    free(img_tensor);
+    float *img_latent = iris_encode_image(ctx, img_to_use, &latent_h, &latent_w);
+    if (resized) iris_image_free(resized);
     if (iris_phase_callback) iris_phase_callback("encoding reference image", 1);
 
     if (!img_latent) {
@@ -2084,12 +2092,8 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
         }
 
         /* Encode to latent at reference's own size */
-        float *tensor = iris_image_to_tensor(img_to_use);
         int lat_h, lat_w;
-        ref_data[i] = iris_vae_encode(ctx->vae, tensor, 1,
-                                       img_to_use->height, img_to_use->width,
-                                       &lat_h, &lat_w);
-        free(tensor);
+        ref_data[i] = iris_encode_image(ctx, img_to_use, &lat_h, &lat_w);
 
         if (!ref_data[i]) {
             for (int j = 0; j < i; j++) {
@@ -2229,6 +2233,43 @@ int iris_is_non_commercial(iris_ctx *ctx) {
  * Low-level API
  * ======================================================================== */
 
+/* Compare prepared pixels, never caller addresses or filenames. A copy on
+ * hit keeps active multi-reference inputs valid when later entries evict. */
+static float *cached_reference(iris_ctx *ctx, const iris_image *img,
+                               size_t pixels, size_t latent_bytes) {
+    for (int i = 0; i < ctx->cached_count; i++) {
+        iris_cached_ref entry = ctx->cached_refs[i];
+        if (entry.width != img->width || entry.height != img->height ||
+            entry.channels != img->channels ||
+            memcmp((const char *)entry.latent + latent_bytes, img->data, pixels)) continue;
+        float *copy = malloc(latent_bytes);
+        if (!copy) return NULL;
+        memcpy(copy, entry.latent, latent_bytes);
+        memmove(ctx->cached_refs + 1, ctx->cached_refs, i * sizeof(entry));
+        ctx->cached_refs[0] = entry;
+        return copy;
+    }
+    return NULL;
+}
+
+static void remember_reference(iris_ctx *ctx, const iris_image *img, const float *latent,
+                               size_t pixels, size_t latent_bytes) {
+    size_t bytes = pixels + latent_bytes, total = bytes;
+    int keep = 0;
+    while (keep < ctx->cached_count && keep + 1 < REF_CACHE_SLOTS &&
+           total + ctx->cached_refs[keep].bytes <= REF_CACHE_BYTES)
+        total += ctx->cached_refs[keep++].bytes;
+    while (ctx->cached_count > keep)
+        free(ctx->cached_refs[--ctx->cached_count].latent);
+    float *copy = malloc(bytes);
+    if (!copy) return;  /* The caller can still use the original encoding. */
+    memcpy(copy, latent, latent_bytes);
+    memcpy((char *)copy + latent_bytes, img->data, pixels);
+    memmove(ctx->cached_refs + 1, ctx->cached_refs, keep * sizeof(iris_cached_ref));
+    ctx->cached_refs[0] = (iris_cached_ref){img->width, img->height, img->channels, bytes, copy};
+    ctx->cached_count++;
+}
+
 /* Public API: VAE-encode an RGB image to latent space. Converts the image
  * to a float tensor, runs the VAE encoder, and returns the latent buffer
  * with dimensions in out_h/out_w (each 1/16 of the pixel dimensions). */
@@ -2239,12 +2280,33 @@ float *iris_encode_image(iris_ctx *ctx, const iris_image *img,
         return NULL;
     }
 
+    size_t pixels = 0, latent_bytes = 0;
+    if (ctx->cache_refs && img->width > 0 && img->height > 0 &&
+        img->width <= IRIS_VAE_MAX_DIM && img->height <= IRIS_VAE_MAX_DIM &&
+        img->width % 16 == 0 && img->height % 16 == 0 &&
+        (img->channels == 3 || img->channels == 4)) {
+        pixels = (size_t)img->width * img->height * img->channels;
+        latent_bytes = (size_t)(img->width / 16) * (img->height / 16) *
+                       IRIS_LATENT_CHANNELS * sizeof(float);
+        if (pixels + latent_bytes <= REF_CACHE_BYTES) {
+            float *copy = cached_reference(ctx, img, pixels, latent_bytes);
+            if (copy) {
+                *out_h = img->height / 16;
+                *out_w = img->width / 16;
+                return copy;
+            }
+        } else {
+            latent_bytes = 0;
+        }
+    }
     float *tensor = iris_image_to_tensor(img);
     if (!tensor) return NULL;
 
     float *latent = iris_vae_encode(ctx->vae, tensor, 1,
                                     img->height, img->width, out_h, out_w);
     free(tensor);
+    if (latent && latent_bytes && *out_h == img->height / 16 && *out_w == img->width / 16)
+        remember_reference(ctx, img, latent, pixels, latent_bytes);
     return latent;
 }
 

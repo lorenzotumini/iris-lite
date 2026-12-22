@@ -192,7 +192,7 @@ test:
 test-quick:
 	@python3 run_test.py --flux-binary ./$(TARGET) --quick
 
-.PHONY: test-compact test-downloads test-taef2
+.PHONY: test-compact test-downloads test-taef2 test-reference-cache
 QUALITY_DIR ?= iris-lite-quality
 FAST_DIR ?= iris-lite-fast
 test-compact:
@@ -200,6 +200,11 @@ test-compact:
 
 test-downloads:
 	@python3 debug/test_download.py
+
+test-reference-cache:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
+	$(CC) $(CFLAGS_BASE) -DGENERIC_BUILD -I. debug/test_reference_cache.c $(filter-out iris.c,$(SRCS)) $(LDFLAGS) -o "$$tmp/test"; \
+	"$$tmp/test"
 
 MODEL_DIR ?= flux-klein-4b
 test-taef2:

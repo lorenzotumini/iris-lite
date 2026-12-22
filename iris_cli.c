@@ -1114,6 +1114,7 @@ int iris_cli_run(iris_ctx *ctx, const char *model_dir) {
     if (create_tmpdir() < 0) {
         return 1;
     }
+    iris_set_reference_cache(ctx, 1);
 
     /* Setup history */
     char history_path[CLI_MAX_PATH];
@@ -1154,7 +1155,8 @@ int iris_cli_run(iris_ctx *ctx, const char *model_dir) {
         linenoiseHistorySave(history_path);
     }
 
-    /* Cleanup embedding cache */
+    /* Release session caches. */
+    iris_set_reference_cache(ctx, 0);
     emb_cache_free();
 
     printf("Goodbye.\n");

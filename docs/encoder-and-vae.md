@@ -1,6 +1,6 @@
-# Text encoder (Qwen3) and VAE decoder optimizations
+# Text encoding, reference images and VAE decoding
 
-This document covers Qwen3 prompt encoding, text conditioning and image decoding on the MX330.
+This document covers Qwen3 prompt encoding, text conditioning, reference encoding and image decoding on the MX330.
 
 - [Qwen3 padding skip and exact embedding reuse](#qwen3-padding-skip-and-exact-embedding-reuse)
 - [Shorter Quality text conditioning](#shorter-quality-text-conditioning)
@@ -14,6 +14,7 @@ This document covers Qwen3 prompt encoding, text conditioning and image decoding
 - [TAEF2 preview decoder](#taef2-preview-decoder)
   - [Detail and two-step preview checks](#detail-and-two-step-preview-checks)
   - [TAEF2 integration](#taef2-integration)
+- [Reference caching and the TAEF2 encoder](#reference-caching-and-the-taef2-encoder)
 - [Host RAM during final decode](#host-ram-during-final-decode)
 - [Chained FP32 VAE residual blocks (Dropped)](#chained-fp32-vae-residual-blocks-dropped)
 
@@ -525,7 +526,7 @@ kernel. A failed offload restarts the same decoder on the CPU.
 Automatic selection prefers installed TAEF2 weights. Original VAE loading
 is deferred until the first reference image needs encoding. Selecting
 `original` bypasses TAEF2, including for `iris_decode_latent` and step images.
-The TAEF2 encoder remains untested and unused.
+The [TAEF2 encoder trial](#reference-caching-and-the-taef2-encoder) is separate from decoder selection.
 
 MX330 checks with the 4B model:
 
@@ -548,6 +549,78 @@ MX330 checks with the 4B model:
 
 Integration logs and comparisons are in
 `~/iris-lite-laptop/taef2-engine.24FzHE`.
+
+---
+
+## Reference caching and the TAEF2 encoder
+
+Two changes target different parts of a FLUX.2 edit. The cache skips
+encoding an unchanged reference. A smaller encoder can speed up the
+first use of a reference, including a new image selected with `$`.
+
+### Exact reference reuse
+
+The interactive CLI enables `iris_set_reference_cache(ctx, 1)` for the
+session. Other library clients opt in. Single and multi-reference edits
+share `iris_encode_image` after resizing and fitting the attention budget.
+The key includes width, height, channel count and every prepared pixel
+byte. Prompts, seeds and reference positions can change independently.
+Each caller owns its returned FP32 latent, so eviction cannot invalidate
+another reference in the same edit.
+
+The context retains at most four entries in most-recently-used order
+within 8 MiB of host memory. A 512×512 RGB entry uses 768 KiB of pixels
+and 512 KiB of latent data. Oversized entries bypass the cache. Disabling
+the cache or freeing the context releases all entries. No GPU memory
+or disk storage is reserved for it.
+
+The 512×512 raincoat reference took **15.84 s** to encode with the
+original VAE. After reloading the PNG, 32 lookups averaged **0.057 ms**
+including the copy into caller-owned memory. All returned the same
+latent bytes. The subsequent two-step Quality edit made no second
+encoder call and reproduced the earlier uncached PNG byte for byte.
+File loading, resizing, prompt encoding and sampling are separate costs.
+
+An interactive Quality check loaded two 64×64 images, edited `$1`
+twice and then combined `$1 $2`. A counter recorded exactly two VAE
+encoder calls, one per distinct image. `make test-reference-cache`
+checks pixel changes, dimensions, ownership, eviction and cache clearing
+without a model. It also passed with AddressSanitizer and UndefinedBehaviorSanitizer.
+All three BF16 `make test` comparisons passed.
+
+### TAEF2 encoder trial
+
+The installed [TAEF2 checkpoint](https://huggingface.co/madebyollin/taef2)
+contains both halves of the autoencoder. The scratch hybrid CUDA build
+used the [upstream encoder architecture](https://github.com/madebyollin/taesd/blob/main/taesd.py)
+with RGB in [0, 1], three stride-two convolutions and 2×2 packing of
+the 32 output channels. The maximum absolute difference against an
+independent NumPy implementation was 0.0000086 across 131,072 values.
+
+| 512×512 reference | Original encode | TAEF2 encode | Original / TAEF2 reconstruction error |
+|---|---:|---:|---:|
+| Raincoat, fresh process | 15.84 s | 1.81 s | 3.43 / 3.59 |
+| Bookshop, CUDA initialized | 17.45 s | 0.58 s | 6.90 / 7.05 |
+
+These are single observations on the MX330 with four OpenBLAS threads.
+Encoding includes first-use weight loading and cache insertion. The
+bookshop run initialized CUDA with a small decode first and reversed
+encoder order. Both reconstructions used the TAEF2 decoder. Error is
+mean absolute RGB difference from the source on a 0–255 scale.
+
+Only the raincoat test included denoising. Quality used two steps, seed
+831 and 128 text rows, with the same instruction to change the coat to
+red while preserving the woman, umbrella and background. Both outputs
+followed the instruction. Facial shading and umbrella detail changed
+slightly. The mean absolute difference between the two edits was 4.48.
+The bookshop sign stayed legible, with small differences in fine texture.
+
+Peak RSS across the raincoat test was 4.54 / 4.21 GiB and sampled peak
+VRAM was 569 MiB in both runs. Windows CPU use averaged 49% / 40% during
+the raincoat runs and 23% / 46% in bookshop run order. No WSL swapping
+was observed. Treat the timings as indicative. The engine keeps the
+original encoder pending more edit comparisons. Scratch sources, logs
+and images are in `~/iris-lite-laptop/refcache.6hSRWN` on WSL.
 
 ---
 

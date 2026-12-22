@@ -201,14 +201,14 @@ Generate images by typing prompts. Each image gets a `$N` reference ID:
 
 ```
 iris> a red sports car
-Done -> /tmp/iris-.../image-0001.png (ref $0)
+Done -> /tmp/iris-.../image-0001.png (ref $1)
 
 iris> a tropical beach
-Done -> /tmp/iris-.../image-0002.png (ref $1)
+Done -> /tmp/iris-.../image-0002.png (ref $2)
 
-iris> $0 $1 combine them
+iris> $1 $2 combine them
 Generating 256x256 (multi-ref, 2 images)...
-Done -> /tmp/iris-.../image-0003.png (ref $2)
+Done -> /tmp/iris-.../image-0003.png (ref $3)
 ```
 
 **Prompt syntax:**
@@ -216,7 +216,18 @@ Done -> /tmp/iris-.../image-0003.png (ref $2)
 - `512x512 prompt` - set size inline
 - `$ prompt` - img2img with last image
 - `$N prompt` - img2img with reference $N
-- `$0 $3 prompt` - multi-reference (combine images)
+- `$1 $3 prompt` - multi-reference (combine images)
+
+For several edits of the same photo, use `!load photo.png` and repeat its
+number, for example `$1 change the coat to red` followed by `$1 change the
+coat to blue`. The interactive FLUX.2 session reuses the original VAE
+encoding when the prepared pixels and dimensions match. It keeps up to
+four references within 8 MiB of RAM. A new image selected with `$`
+usually needs its own encoding. The cache ends with the session.
+
+Library clients can opt in with `iris_set_reference_cache(ctx, 1)`.
+Use `iris_set_reference_cache(ctx, 0)` to clear and disable it. One-shot
+commands keep the cache off.
 
 **Commands:** `!help`, `!save`, `!load`, `!seed`, `!size`, `!steps`, `!guidance`, `!linear`, `!power`, `!explore`, `!show`, `!quit`
 
@@ -438,6 +449,7 @@ The reference tests use the original BF16 `flux-klein-4b` checkpoint.
 ```bash
 make test-compact    # Exercise both compact models
 make test-downloads  # Offline installer checks, no weights or build needed
+make test-reference-cache  # Check pixel matching, eviction and ownership without weights
 make test        # Compare with original-decoder references
 make test-quick  # Run only the quick 64x64 test
 make test-taef2 MODEL_DIR=flux-klein-4b  # CPU decoder test with TAEF2 installed

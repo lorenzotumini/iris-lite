@@ -142,6 +142,11 @@ void iris_release_text_encoder(iris_ctx *ctx);
  */
 void iris_set_mmap(iris_ctx *ctx, int enable);
 
+/* Reuse FLUX.2 reference encodings in this context (off by default).
+ * Retains up to four exact pixel/latent pairs within 8 MiB. Disabling
+ * releases the entries. iris_encode_image still returns a caller-owned copy. */
+void iris_set_reference_cache(iris_ctx *ctx, int enable);
+
 /*
  * Check if model is distilled or base (with CFG).
  * Returns 1 for distilled, 0 for base.
