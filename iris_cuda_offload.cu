@@ -23,7 +23,7 @@ struct TransposedInt8Layout {
     bool enabled;
     size_t calls;
 };
-static TransposedInt8Layout transposed_fused, transposed_output;
+static TransposedInt8Layout transposed_fused, transposed_output, transposed_double_mlp;
 static size_t attention_calls;
 static size_t joint_attention_calls;
 static size_t packed_attention_calls;
@@ -83,6 +83,9 @@ static void cleanup(void) {
     if (iris_verbose && transposed_output.calls)
         fprintf(stderr, "CUDA offload: %zu transposed single-block INT8 output projections\n",
                 transposed_output.calls);
+    if (iris_verbose && transposed_double_mlp.calls)
+        fprintf(stderr, "CUDA offload: %zu transposed double-block INT8 MLP projections\n",
+                transposed_double_mlp.calls);
     free_workspace();
     if (staging) cudaFreeHost(staging);
     if (blas) cublasDestroy(blas);
@@ -131,10 +134,12 @@ int iris_cuda_offload_available(void) {
     if (properties.major == 6 && properties.minor == 1) {
         const char *fused = getenv("IRIS_CUDA_TRANSPOSED_FUSED");
         const char *output = getenv("IRIS_CUDA_TRANSPOSED_OUTPUT");
+        const char *double_mlp = getenv("IRIS_CUDA_TRANSPOSED_DOUBLE_MLP");
         const char *long_attention = getenv("IRIS_CUDA_LONG_ATTENTION");
         const char *pack_qk = getenv("IRIS_CUDA_ATTENTION_PACK_QK");
         transposed_fused.enabled = !fused || strcmp(fused, "0") != 0;
         transposed_output.enabled = !output || strcmp(output, "0") != 0;
+        transposed_double_mlp.enabled = !double_mlp || strcmp(double_mlp, "0") != 0;
         long_attention_enabled = !long_attention || strcmp(long_attention, "0") != 0;
         pack_attention_qk_enabled = !pack_qk || strcmp(pack_qk, "0") != 0;
     }
@@ -967,7 +972,7 @@ static int upload_int8_weights(const Int8ProjectionBuffers &buffers, const int8_
 
 static int project_int8_device(const float *dx, const int8_t *weights, const float *scales,
                                int rows, int in, int out, const Int8ProjectionBuffers &buffers,
-                               iris_cuda_int8_projection_t role = IRIS_CUDA_INT8_GENERIC) {
+                               iris_cuda_int8_projection_t role) {
     auto *dx8 = buffers.input;
     auto *dw8 = buffers.weights;
     auto *accum = buffers.accum;
@@ -994,6 +999,9 @@ static int project_int8_device(const float *dx, const int8_t *weights, const flo
         layout = &transposed_fused;
     if (role == IRIS_CUDA_INT8_SINGLE_OUTPUT && rows >= 512 && in == 12288 && out == 3072)
         layout = &transposed_output;
+    if (role == IRIS_CUDA_INT8_DOUBLE_MLP && rows >= 512 &&
+        ((in == 3072 && out == 9216) || (in == 9216 && out == 3072)))
+        layout = &transposed_double_mlp;
     if (layout && layout->enabled) {
         const size_t accum_bytes = (size_t)rows * out * sizeof(int32_t);
         const size_t copy_limit = pin_bytes < accum_bytes ? pin_bytes : accum_bytes;
@@ -1307,18 +1315,21 @@ static int double_ffn_int8(float *state, float *norm, float *gate, char *scratch
     const auto out = int8_projection_buffers(scratch, rows, mlp, hidden);
     block_adaln<<<rows, softmax_threads, 0, stream>>>(norm, state, mod, hidden, eps);
     if (cudaGetLastError() != cudaSuccess ||
-        !project_int8_device(norm, data.mlp_input, data.mlp_input_scales, rows, hidden, mlp, in))
+        !project_int8_device(norm, data.mlp_input, data.mlp_input_scales, rows, hidden, mlp, in,
+                             IRIS_CUDA_INT8_DOUBLE_MLP))
         return 0;
     dequantize_int8<<<(gate_count + 255) / 256, 256, 0, stream>>>(
         gate, in.accum, in.row_scale, in.weight_scale, mlp, gate_count);
     if (cudaGetLastError() != cudaSuccess ||
         !project_int8_device(norm, data.mlp_input + (size_t)hidden * mlp,
-                              data.mlp_input_scales + mlp, rows, hidden, mlp, in))
+                             data.mlp_input_scales + mlp, rows, hidden, mlp, in,
+                             IRIS_CUDA_INT8_DOUBLE_MLP))
         return 0;
     double_swiglu<<<(gate_count + 255) / 256, 256, 0, stream>>>(
         gate, in.accum, in.row_scale, in.weight_scale, mlp, gate_count);
     if (cudaGetLastError() != cudaSuccess ||
-        !project_int8_device(gate, data.mlp_output, data.mlp_output_scales, rows, mlp, hidden, out))
+        !project_int8_device(gate, data.mlp_output, data.mlp_output_scales, rows, mlp, hidden, out,
+                             IRIS_CUDA_INT8_DOUBLE_MLP))
         return 0;
     dequantize_int8<<<(state_count + 255) / 256, 256, 0, stream>>>(
         (float *)out.accum, out.accum, out.row_scale, out.weight_scale, hidden, state_count);

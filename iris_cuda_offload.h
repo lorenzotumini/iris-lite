@@ -10,7 +10,7 @@ extern "C" {
 int iris_cuda_offload_available(void);
 
 typedef enum {
-    IRIS_CUDA_INT8_GENERIC,
+    IRIS_CUDA_INT8_DOUBLE_MLP,
     IRIS_CUDA_INT8_SINGLE_INPUT,
     IRIS_CUDA_INT8_SINGLE_OUTPUT
 } iris_cuda_int8_projection_t;

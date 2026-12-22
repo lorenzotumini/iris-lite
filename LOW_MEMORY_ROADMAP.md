@@ -15,7 +15,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
   - **Iris Lite Fast** (6.87 GiB standalone, **+3.79 GiB** hard-linked alongside Quality): 1-step EPFL VITA RDM transformer with the same INT8 recipe, 512×512 default, 48 text positions. Text-to-image only.
 - **Hybrid CUDA execution (`make cuda-offload`, FLUX.2 Klein 4B):**
   - Within-block residency for double blocks and across-block chaining for single blocks (`IRIS_CUDA_SINGLE_CHAIN`) across txt2img, img2img, and multi-ref.
-  - Fused INT8 SwiGLU epilogue and transposed INT8 weights on Pascal SM 6.1 (≥512 tokens) for both single-block projections.
+  - Fused INT8 SwiGLU epilogue and transposed INT8 weights on Pascal SM 6.1 for both single-block projections and the double-block MLPs. Transposition starts at 512 rows, counted separately for each double-block stream.
   - Tiled GPU attention and joint attention with head-major Q/K packing and long-sequence tuning on SM 6.1.
   - Shared forward pass (`flux_forward_internal`) and unified single-block runner (`iris_cuda_offload_single_block`).
 - **Text encoder and decoder:**
@@ -45,7 +45,6 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
-- **Double-block MLP decision.** The [streamed transpose trial](docs/block-residency-and-chaining.md#transposed-int8-double-block-mlp-weights) saved 0.45 s in two-step Quality denoising and 1.23 s in one edit pair, with identical PNGs and unchanged peak VRAM. The candidate targets SM 6.1 at 512 or more rows. Short text keeps the original layout.
 - **Reference encoding.** Measure the original encoder separately. Test reusing the encoded reference across edits, then compare a TAEF2 encoder for the first edit.
 
 ### Planned
@@ -110,6 +109,7 @@ and shares the same block schedules with a 48-row text path.
 | Single blocks — across-block chaining | Default | Default | [Scratch, inputs only](docs/quantization.md#small-trial-with-q4_k-single-block-inputs) | Yes | Yes | `IRIS_CUDA_SINGLE_CHAIN=0` disables · [Log](docs/block-residency-and-chaining.md#across-block-chaining--single-blocks--cuda-event-profiling) |
 | Single blocks — fused INT8 SwiGLU | N/A | Default | N/A | Yes | Yes | `IRIS_CUDA_SINGLE_BLOCK=0` selects CPU SwiGLU · [Log](docs/block-residency-and-chaining.md#chained-int8-single-block-swiglu) |
 | Transposed INT8 fused input & output | — | Default (SM 6.1, ≥512 tok) | — | Yes | Yes | [Input](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights) · [Output](docs/block-residency-and-chaining.md#transposed-int8-single-block-output-weights) |
+| Transposed INT8 double-block MLPs | — | Default (SM 6.1, ≥512 rows per stream) | — | Yes | Yes | [Measurements](docs/block-residency-and-chaining.md#transposed-int8-double-block-mlp-weights) · `IRIS_CUDA_TRANSPOSED_DOUBLE_MLP=0` disables |
 | Double blocks — within-block residency | Default | Default | No | Yes | Yes | Enabled when workspace fits · [Log](docs/block-residency-and-chaining.md#within-block-activation-residency--double-blocks) |
 | Double blocks — across-block chaining | Scratch | Scratch | — | Scratch | Scratch (INT8) | ~0.24–0.44 s 4-step est. · [Log](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks) |
 | Double-to-single transition | Host handoff | Host handoff | — | Yes | Yes | Host concatenates text and image states |

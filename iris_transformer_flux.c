@@ -2182,10 +2182,10 @@ static void swiglu_ffn_bf16(float *out, const float *x,
     char name[256];
     snprintf(name, sizeof(name), "transformer_blocks.%td.%s.linear_in.weight", block_index, stream_name);
     if (!int8_projection(tf, name, gate, x, seq, hidden, mlp_hidden,
-                         0, 2 * mlp_hidden, 0, IRIS_CUDA_INT8_GENERIC))
+                         0, 2 * mlp_hidden, 0, IRIS_CUDA_INT8_DOUBLE_MLP))
         LINEAR_BF16_OR_F32(gate, x, gate_weight, gate_weight_bf16, seq, hidden, mlp_hidden);
     if (!int8_projection(tf, name, up, x, seq, hidden, mlp_hidden,
-                         mlp_hidden, 2 * mlp_hidden, 0, IRIS_CUDA_INT8_GENERIC))
+                         mlp_hidden, 2 * mlp_hidden, 0, IRIS_CUDA_INT8_DOUBLE_MLP))
         LINEAR_BF16_OR_F32(up, x, up_weight, up_weight_bf16, seq, hidden, mlp_hidden);
     iris_gpu_end_batch();
 
@@ -2195,7 +2195,7 @@ static void swiglu_ffn_bf16(float *out, const float *x,
     /* Down projection */
     snprintf(name, sizeof(name), "transformer_blocks.%td.%s.linear_out.weight", block_index, stream_name);
     if (!int8_projection(tf, name, out, gate, seq, mlp_hidden, hidden,
-                         0, hidden, 0, IRIS_CUDA_INT8_GENERIC))
+                         0, hidden, 0, IRIS_CUDA_INT8_DOUBLE_MLP))
         LINEAR_BF16_OR_F32(out, gate, down_weight, down_weight_bf16, seq, mlp_hidden, hidden);
 
     /* No free - using pre-allocated buffers */

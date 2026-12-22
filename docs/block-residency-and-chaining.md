@@ -672,10 +672,28 @@ All 16 PNGs matched byte for byte within their respective workloads.
 Double-block time fell by about 11% for Quality and 10% for Fast.
 Fast's small denoising saving disappeared in wall-time variance. The
 edit saved 1.23 s in denoising, but text and reference encoding together
-took 1.1 s longer with the trial enabled. Treat this as a modest
-optimization candidate for SM 6.1 at 512 or more rows. The trial patch,
-scripts, raw logs and CSVs are in `~/iris-lite-laptop/double-layout.E2rYnP`
-on WSL. The shipped layout is unchanged.
+took 1.1 s longer with the trial enabled. The trial patch, scripts,
+raw logs and CSVs are in `~/iris-lite-laptop/double-layout.E2rYnP` on WSL.
+
+### Double-block MLP integration
+
+The hybrid build now enables this layout on SM 6.1 for the two Klein 4B
+INT8 MLP shapes above. The 512-row cutoff applies independently to the
+image and text streams. Reference rows count toward the image stream.
+Both resident blocks and separate CUDA projections use the same selection
+logic. If cuBLAS rejects the layout, Iris retries with the original weights
+and disables only the double-block transpose for the rest of the process.
+Set `IRIS_CUDA_TRANSPOSED_DOUBLE_MLP=0` to force the original layout.
+
+On the MX330 the integrated build reproduced the original 512×512
+PNGs byte for byte, with 30 transposed MLP projections for two-step
+Quality and 15 for one-step Fast. Disabling the new layout reproduced
+the Fast PNG and kept single-block transposition active. Separate CUDA
+projection checks matched the original outputs at 256, 511, 512, 1,024
+and 2,048 rows in both directions. Injecting `CUBLAS_STATUS_NOT_SUPPORTED`
+for each direction verified the retry and preserved both single-block
+settings. All three BF16 `make test` comparisons passed. Logs and the
+test harness are in `~/iris-lite-laptop/double-merge.JAXbub` on WSL.
 
 ---
 
