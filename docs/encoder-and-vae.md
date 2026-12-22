@@ -4,6 +4,7 @@ This document covers Qwen3 prompt encoding, text conditioning and image decoding
 
 - [Qwen3 padding skip and exact embedding reuse](#qwen3-padding-skip-and-exact-embedding-reuse)
 - [Shorter Quality text conditioning](#shorter-quality-text-conditioning)
+  - [Adaptive conditioning checks](#adaptive-conditioning-checks)
 - [Mapped token lookup and packed FLUX.2 encoder](#mapped-token-lookup-and-packed-flux2-encoder)
 - [INT8 Qwen3 weights](#int8-qwen3-weights)
 - [Q6_K gate and up weights in Qwen3](#q6_k-gate-and-up-weights-in-qwen3)
@@ -126,11 +127,54 @@ no WSL swap I/O during the runs. Median active GPU clocks were 1,708 MHz
 and temperatures reached 71 °C. Windows CPU load varied. No GPU sampling
 gap exceeded 0.3 s. Treat the wall times as spot checks.
 
-Keep the 512-row default. Validate 128 rows on longer prompts, late details,
-edits and multiple seeds before considering an option. A shorter mode must
-preserve the complete prompt and distinguish cached lengths. Scripts,
-scratch diffs, logs, embeddings and PNGs are in
+Scripts, scratch diffs, logs, embeddings and PNGs are in
 `~/iris-lite-laptop/quality-context.cC28OY` on WSL.
+
+### Adaptive conditioning checks
+
+On 2026-12-22 we tested choosing the smallest of 128, 256 and 512 rows
+that fits the prompt **including the Qwen3 chat template**. A separate
+tokenizer test checked token IDs and padding masks against a longer
+reference at 127–129, 255–257 and 511–513 tokens. All tokens survived
+through 512. At 513 the existing cap dropped the last token. An adaptive
+mode should detect overflow before truncation and warn the user.
+
+For the images we selected lengths manually. Each run used a fresh prompt
+encode, Quality at 512×512, four steps, TAEF2 and four OpenBLAS threads
+on the MX330. We used the stock 512-row CLI and the shorter experimental
+build above. All nine runs kept intermediates on CUDA for all 20
+double-block calls. Times include encoding and decoding.
+
+| Scene | Seed | Tokens | 128 rows | 256 rows | 512 rows |
+|---|---:|---:|---:|---:|---:|
+| Violin maker | 773 | 75 | 33.46 s | — | 42.93 s |
+| Teapot and cups | 731 | 65 | 39.02 s | — | 48.28 s |
+| Railway poster | 246 | 119 | 31.71 s | 36.11 s | 43.68 s |
+| Raincoat edit | 831 | 41 | 69.37 s | — | 114.90 s |
+
+The railway poster had the most comparable Windows CPU loads (53–56%).
+At 128 rows, text encoding fell from 9.7 to 5.1 s and denoising from
+32.44 to 24.89 s. Wall time fell by 11.97 s (27.4%). Sampled peak VRAM
+was 363 / 387 / 439 MiB at 128 / 256 / 512 rows. With only nine padding
+rows left, the 128-row image still included the yellow suitcase and black
+cat requested at the end. All three misplaced the clock. Extra padding
+at 256 rows gave no clear advantage on this seed.
+
+The portrait retained the glasses and workshop, with visible changes in
+facial details. Both teapot images placed the cup and bowl on the correct
+sides but drew only one of the two requested cups. Both edits changed
+the yellow raincoat to red while keeping the face, pose, umbrella and
+street recognizable.
+
+The laptop stayed on AC with at least 6.6 GiB free on Windows and no WSL
+swap I/O. Treat the portrait timing as approximate. Exclude the teapot
+and edit pairs from speed comparisons. Windows CPU use averaged 76–88%
+for the teapot and 50% versus 90% for the edit. Even reference encoding
+took 19.5 versus 27.4 s for the same input.
+
+One seed per scene supports trying an opt-in mode. Keep 512 as the
+default for reproducibility. Logs, prompts, tokenizer checks and PNGs
+are in `~/iris-lite-laptop/adaptive.IvBuXl` on WSL.
 
 ---
 

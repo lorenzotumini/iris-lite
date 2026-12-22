@@ -44,7 +44,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
-1. **Validate 128-row Quality conditioning.** The [first comparison](docs/encoder-and-vae.md#shorter-quality-text-conditioning) covered 512, 256, 128 and 48 rows. Keeping short text on CUDA reduced one fresh four-step run from 39.70 to 29.55 s at 128 rows. Images changed, so keep 512 as the default. Check longer prompts, late details, multiple seeds and edits. Any opt-in mode should retain the full prompt, fall back to longer contexts when needed and keep caches separate by length.
+1. **Try opt-in adaptive Quality conditioning.** The [follow-up checks](docs/encoder-and-vae.md#adaptive-conditioning-checks) preserved late details at 119 tokens and worked on a single-reference edit. Keep 512 as the default. Count tokens including the template, choose the smallest fitting length (128, 256 or 512), warn on overflow and key caches by model and length as well as prompt. Preserve CUDA residency at 128 rows. Check more seeds and multi-reference edits before changing defaults.
 2. **Transposed INT8 double-block MLPs.** Include streamed weight transposition in the measurement. Check both generation and editing against the existing single-block optimizations. Investigate recurring WSL timing gaps of about three seconds before interpreting small differences.
 
 ### Planned
