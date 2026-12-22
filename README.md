@@ -70,6 +70,12 @@ make blas
   -W 512 -H 512 --seed 123 -o apple.png
 ```
 
+Quality automatically uses 128, 256 or 512 text positions to fit the prompt
+and chat template. Iris warns if the total exceeds 512 and truncates it.
+If a face, detail or composition looks off, try the same seed with
+`--text-context 512`. This restores the original conditioning and can
+produce a different result. It takes longer for short prompts.
+
 For one-step text-to-image drafts, download **Fast** instead:
 
 ```bash
@@ -258,6 +264,7 @@ Done -> /tmp/iris-.../image-0003.png (ref $2)
     --no-license-info Suppress non-commercial license warning (9B model)
 -e, --embeddings PATH Load pre-computed text embeddings (advanced)
     --save-embeddings PATH Save exact FP32 prompt embeddings and exit
+    --text-context MODE Quality prompt length: auto (default) or 512 (original)
 -h, --help            Show help
 ```
 
@@ -298,9 +305,12 @@ Library callers can keep `iris_load_dir()` for automatic selection or use
 ### Reusing exact prompt embeddings
 
 For distilled models and Z-Image, encode a prompt once and reuse the FP32
-embeddings for text-to-image runs. Use the same model and encoder settings
-for export and generation. Quality uses 512 rows (15 MiB) and Fast
-uses 48 rows (1.41 MiB). Keep their embedding files separate.
+embeddings for text-to-image runs. Quality saves 128, 256 or 512 rows
+(3.75, 7.5 or 15 MiB) including the chat template and padding. Use `-v`
+to see the token count and selected length. Fast uses 48 rows (1.41 MiB).
+Keep files separate by model, prompt and length. `-e` uses the saved
+length, including older 512-row files. To switch an existing prompt to
+512 rows, export a new file with `--text-context 512 --save-embeddings`.
 
 ```bash
 ./iris -d ./flux-klein-4b -p "A red apple on a wooden table" --save-embeddings apple.f32
@@ -321,7 +331,7 @@ Saving... out.png 256x256 (0.1s)
 ```
 
 To reproduce the same image, use the printed seed with the same model,
-decoder and generation settings:
+decoder, text context and generation settings:
 ```
 $ ./iris -d flux-klein-4b -p "a landscape" -o out.png -S 1705612345
 ```
@@ -527,8 +537,9 @@ loading, decoding, and PNG output):
 | Model | Steps | Fresh prompt | Sampled peak VRAM | Notes |
 | --- | ---: | ---: | ---: | --- |
 | Fast | 1 | 11.24 s | 345 MiB | Median of 4 prompts |
-| Quality | 2 | 25.49 s | 439 MiB | Same 4 prompts (preview) |
-| Quality | 4 | 42.74 s | 439 MiB | Portrait repeat |
+| Quality | 2 | 25.49 s | 439 MiB | 512 text rows, same 4 prompts (preview) |
+| Quality | 4 | 42.74 s | 439 MiB | 512 text rows, portrait repeat |
+| Quality | 4 | 31.71 s | 363 MiB | [128 text rows, railway poster](docs/encoder-and-vae.md#adaptive-conditioning-checks), 43.68 s at 512 rows |
 
 File cache, laptop power mode, and background load affect wall time (an
 individual Fast integration check ran as slow as 24.09 s). Without TAEF2,

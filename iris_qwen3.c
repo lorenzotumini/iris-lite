@@ -208,8 +208,11 @@ static void qwen3_project(qwen3_model_t *model, float *y, const float *x,
     if (weight->int8) {
 #ifdef USE_CUDA_OFFLOAD
         /* Row-wise activation quantization loses Qwen3 outliers. */
+        int short_text = model->extraction_mode == QWEN3_EXTRACT_RDM ||
+                         (model->extraction_mode == QWEN3_EXTRACT_QUALITY &&
+                          rows == IRIS_QUALITY_MIN_ROWS);
         if (iris_cuda_offload_linear_int8_weights(y, x, weight->int8, weight->scales,
-                                                  rows, in, out, model->extraction_mode == QWEN3_EXTRACT_RDM)) return;
+                                                  rows, in, out, short_text)) return;
 #endif
         iris_linear_int8_cpu(y, x, weight->int8, weight->scales, rows, in, out,
                              model->int8_scratch);
@@ -2123,8 +2126,8 @@ void qwen3_encoder_free(qwen3_encoder_t *enc) {
 }
 
 /* Main text encoding API. Tokenizes the prompt using Qwen3 chat template
- * (with <think> tags for FLUX.2), pads it (to 512 tokens, 48 for RDM, or for Flux3
- * to the next multiple of 80), runs the forward pass, and returns the
+ * (with <think> tags for FLUX.2), pads it for the selected model,
+ * runs the forward pass, and returns the
  * extracted embeddings. Also returns the number of real (non-padding)
  * tokens via out_num_tokens, which Z-Image needs for its unpadded
  * attention over text tokens, and the padded length via out_seq_len. */
@@ -2134,26 +2137,34 @@ float *qwen3_encode_text_ex(qwen3_encoder_t *enc, const char *prompt,
 
     int mode = enc->model->extraction_mode;
     int rdm = mode == QWEN3_EXTRACT_RDM;
+    int flux2 = mode == QWEN3_EXTRACT_FLUX || mode == QWEN3_EXTRACT_QUALITY || rdm;
     int max_len = rdm ? IRIS_RDM_SEQ_LEN :
                   mode == QWEN3_EXTRACT_FLUX3 ? enc->model->max_seq_len : QWEN3_MAX_SEQ_LEN;
 
     /* One extra token distinguishes truncation from an exact fit. */
     int num_tokens;
     int *tokens = qwen3_tokenize_chat(enc->tokenizer, prompt, &num_tokens,
-                                      max_len + rdm, !rdm && mode != QWEN3_EXTRACT_FLUX);
+                                      max_len + flux2, !flux2);
     if (!tokens) return NULL;
-    if (rdm && num_tokens > max_len) {
-        fprintf(stderr, "Warning: Fast truncated the prompt to %d tokens including the chat template. "
-                        "Shorten the prompt to preserve all details.\n", max_len);
+    if (num_tokens > max_len) {
+        fprintf(stderr, "Warning: %s truncated the prompt to %d tokens including the chat template. "
+                        "Shorten the prompt to preserve all details.\n", rdm ? "Fast" : "FLUX.2", max_len);
         num_tokens = max_len;
     }
 
     int seq_len = max_len;
-    if (mode == QWEN3_EXTRACT_FLUX3) {
+    if (mode == QWEN3_EXTRACT_QUALITY) {
+        /* Count the full template first. Only the amount of padding changes. */
+        seq_len = num_tokens <= IRIS_QUALITY_MIN_ROWS ? IRIS_QUALITY_MIN_ROWS :
+                  num_tokens <= 256 ? 256 : max_len;
+    } else if (mode == QWEN3_EXTRACT_FLUX3) {
         int m = QWEN3_FLUX3_PAD_MULTIPLE;
         seq_len = (num_tokens + m - 1) / m * m;
         if (seq_len > max_len) seq_len = max_len;
     }
+
+    if (iris_verbose && flux2)
+        fprintf(stderr, "Text context: %d tokens, %d rows\n", num_tokens, seq_len);
 
     /* Pad to the sequence length */
     int *attention_mask = malloc(seq_len * sizeof(int));

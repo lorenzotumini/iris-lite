@@ -254,6 +254,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "Other options:\n");
     fprintf(stderr, "  -e, --embeddings PATH Load pre-computed text embeddings\n");
     fprintf(stderr, "      --save-embeddings PATH Encode a prompt to a new FP32 file and exit\n");
+    fprintf(stderr, "      --text-context MODE Quality prompt length: auto (default) or 512 (original)\n");
     fprintf(stderr, "  -m, --mmap            Use memory-mapped weights (default, fastest on MPS)\n");
     fprintf(stderr, "      --no-mmap         Disable mmap, load all weights upfront\n");
     fprintf(stderr, "      --no-license-info Suppress non-commercial license warning\n");
@@ -311,12 +312,14 @@ int main(int argc, char *argv[]) {
         {"no-license-info", no_argument, 0, 258},
         {"blas-threads",required_argument, 0, 259},
         {"decoder",    required_argument, 0, 263},
+        {"text-context", required_argument, 0, 264},
         {0, 0, 0, 0}
     };
 
     /* Parse arguments */
     char *model_dir = NULL;
     iris_decoder decoder = IRIS_DECODER_AUTO;
+    int text_context = 0;
     char *prompt = NULL;
     char *output_path = NULL;
     char *input_paths[MAX_INPUT_IMAGES] = {NULL};
@@ -386,6 +389,14 @@ int main(int argc, char *argv[]) {
             case 258: no_license_info = 1; break;
             case 'D': debug_py = 1; break;
             case 259: blas_threads = atoi(optarg); break;
+            case 264:
+                if (!strcmp(optarg, "auto")) text_context = 0;
+                else if (!strcmp(optarg, "512")) text_context = IRIS_MAX_SEQ_LEN;
+                else {
+                    fprintf(stderr, "Invalid --text-context '%s' (choose auto or 512)\n", optarg);
+                    return 1;
+                }
+                break;
             case 263:
                 if (!strcmp(optarg, "auto")) decoder = IRIS_DECODER_AUTO;
                 else if (!strcmp(optarg, "original")) decoder = IRIS_DECODER_ORIGINAL;
@@ -452,6 +463,10 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    if (text_context && embeddings_path) {
+        fprintf(stderr, "Error: -e uses the saved context. Re-encode with --text-context 512 and --save-embeddings.\n");
+        return 1;
+    }
     if (save_embeddings_path &&
         (!prompt || embeddings_path || output_path || num_inputs || noise_path ||
          debug_py || show_image || show_steps)) {
@@ -537,6 +552,12 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         iris_set_base_mode(ctx);
+    }
+
+    if (iris_set_text_context(ctx, text_context) != 0) {
+        fprintf(stderr, "\nError: --text-context %s\n", iris_get_error());
+        iris_free(ctx);
+        return 1;
     }
 
     /* Resolve auto-parameters now that we know the model type */
@@ -671,9 +692,8 @@ int main(int argc, char *argv[]) {
             iris_free(ctx);
             return 1;
         }
-        if (!iris_is_rdm(ctx) && expected_rows && text_seq == IRIS_RDM_SEQ_LEN)
-            fprintf(stderr, "\nWarning: This looks like a Fast embedding. Re-encode with this model for %d rows.\n",
-                    expected_rows);
+        if (!iris_is_rdm(ctx) && !iris_is_zimage(ctx) && !iris_is_flux3(ctx) && text_seq == IRIS_RDM_SEQ_LEN)
+            fprintf(stderr, "\nWarning: This looks like a Fast embedding. Re-encode with this model.\n");
 
         float *text_emb = malloc((size_t)file_size);
         if (!text_emb || fread(text_emb, 1, (size_t)file_size, emb_file) != (size_t)file_size) {

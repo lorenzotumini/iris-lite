@@ -44,6 +44,12 @@ different transformer, try [Iris Lite Fast](https://huggingface.co/lorenzotumini
 The original VAE is included. For faster decoding, [install TAEF2 once](https://github.com/lorenzotumini/iris-lite#flux2-decoder-selection).
 Use `--decoder original` to select the original VAE explicitly.
 
+Recent Iris Lite builds automatically select 128, 256 or 512 text positions
+to fit the prompt and chat template. If a detail looks wrong, try the same
+seed with `--text-context 512` for the original rendering. This can change
+composition and takes longer for short prompts. Use the same setting when
+exporting prompt embeddings.
+
 ## What changed
 
 The source is [FLUX.2 Klein 4B, revision e7b7dc2](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/tree/e7b7dc27f91deacad38e78976d1f2b499d76a294).

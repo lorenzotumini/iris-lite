@@ -40,8 +40,21 @@ def check(binary, fast, quality, shared):
         assert exact.stat().st_size == 48 * 7680 * 4
         info = run(fast, "-p", prompt + " cat", "--save-embeddings", over)
         assert "truncated" in info and over.stat().st_size == exact.stat().st_size, info
-        info = run(quality, "-p", prompt, "--save-embeddings", normal)
-        assert "Steps: 4\n" in info and normal.stat().st_size == 512 * 7680 * 4, info
+        # Counts include the FLUX.2 chat template. Exercise both transitions
+        # with real tokenization and retain the shortest file for generation.
+        for tokens, rows in ((128, 128), (129, 256), (257, 512)):
+            text = " ".join(["cat"] * (tokens - 12))
+            dest = normal if rows == 128 else folder / f"{rows}.f32"
+            info = run(quality, "-p", text, "--save-embeddings", dest)
+            assert f"Text context: {tokens} tokens, {rows} rows" in info and "truncated" not in info, info
+            assert "Steps: 4\n" in info and dest.stat().st_size == rows * 7680 * 4, info
+        original = folder / "original.f32"
+        info = run(quality, "--text-context", "512", "-p", prompt, "--save-embeddings", original)
+        assert "48 tokens, 512 rows" in info and original.stat().st_size == 512 * 7680 * 4, info
+        info = run(quality, "--text-context", "512", "-e", normal, "-o", output, fail=True)
+        assert "saved context" in info and not output.exists(), info
+        info = run(fast, "--text-context", "512", "-p", prompt, "-o", output, fail=True)
+        assert "--text-context" in info and not output.exists(), info
         info = run(fast, "-e", normal, "-o", output, fail=True)
         assert "Expected 48 embedding rows" in info and not output.exists(), info
         info = run(fast, "--base", "-p", prompt, "-o", output, fail=True)

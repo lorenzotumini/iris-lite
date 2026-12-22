@@ -20,6 +20,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
   - Shared forward pass (`flux_forward_internal`) and unified single-block runner (`iris_cuda_offload_single_block`).
 - **Text encoder and decoder:**
   - Qwen3 padding skip (saved 2.0–2.8 s), mapped token lookup (encoding RSS 7.93 → 5.79 GiB), INT8 Qwen3 weights with FP32 activations (encoding RSS 5.76 → 3.21 GiB), and exact FP32 embedding export/reuse (`-e` / `--save-embeddings`).
+  - **Adaptive Quality conditioning** uses 128, 256 or 512 text rows including the template. The [119-token comparison](docs/encoder-and-vae.md#adaptive-conditioning-checks) took 31.71 s at 128 rows and 43.68 s at 512. Images can change. Use `--text-context 512` for the previous behavior.
   - **TAEF2** is selected automatically when installed for compatible FLUX.2 models, with the original VAE as fallback. It saved about 10 s of decode time and lowered peak VRAM at 512×512. Edits use the original encoder. Z-Image and FLUX.3 keep their original decoders. The hybrid build tiles 3×3 VAE convolutions on GPU unless `IRIS_CUDA_VAE=0`.
 - **Host RAM reductions:**
   - Transformer page release after sampling (`madvise(MADV_DONTNEED)` on Linux), one-pass VAE scratch, and 32 MiB RGB convolution tiles (peak RSS 7.36 → 5.46 GiB).
@@ -44,11 +45,11 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
-1. **Try opt-in adaptive Quality conditioning.** The [follow-up checks](docs/encoder-and-vae.md#adaptive-conditioning-checks) preserved late details at 119 tokens and worked on a single-reference edit. Keep 512 as the default. Count tokens including the template, choose the smallest fitting length (128, 256 or 512), warn on overflow and key caches by model and length as well as prompt. Preserve CUDA residency at 128 rows. Check more seeds and multi-reference edits before changing defaults.
-2. **Transposed INT8 double-block MLPs.** Include streamed weight transposition in the measurement. Check both generation and editing against the existing single-block optimizations. Investigate recurring WSL timing gaps of about three seconds before interpreting small differences.
+- **Transposed INT8 double-block MLPs.** Include streamed weight transposition in the measurement. Check both generation and editing against the existing single-block optimizations. Investigate recurring WSL timing gaps of about three seconds before interpreting small differences.
 
 ### Planned
 
+- **Quality conditioning coverage.** Compare adaptive and original 512-row results on additional portrait seeds and multi-reference edits.
 - **TAEF2 coverage.** Check larger resolutions, intermediate predictions and repeated edits. Measure the original encoder separately before testing a TAEF2 encoder for reference images. Investigate smaller activation buffers when the workspace limit forces CPU decode and GPU acceleration outside the hybrid build.
 - **Fast resolution coverage.** Broaden the [384×384 and 768×768 checks](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) before recommending those sizes. Check hands and object geometry.
 - **Preview workflow.** Use Fast for independent drafts and two-step Quality to approximate a four-step composition. Reuse prompt embeddings within each model. Compare time to first image and composition with displaying a predicted clean latent during a Quality run that can continue without restarting.
@@ -76,8 +77,9 @@ Compact runs use TAEF2; pre-compact runs use the original VAE.
 | Model / configuration | Steps | Fresh wall time | Peak RSS | Sampled peak VRAM |
 | --- | ---: | ---: | ---: | ---: |
 | Fast (compact INT8 RDM) | 1 | 11.24 s (median, 4 prompts) | ~4.15–4.16 GiB | 345 MiB |
-| Quality (compact INT8) | 2 | 25.49 s (median, 4 prompts) | ~4.19 GiB | 439 MiB |
-| Quality (compact INT8) | 4 | 42.74 s (portrait repeat) | ~4.19 GiB (4.50 GiB orig. VAE) | 439 MiB (599 MiB orig. VAE) |
+| Quality (adaptive, 128 rows) | 4 | 31.71 s (railway poster) | 4.16 GiB | 363 MiB |
+| Quality (512 rows) | 2 | 25.49 s (median, 4 prompts) | ~4.19 GiB | 439 MiB |
+| Quality (512 rows) | 4 | 42.74 s (portrait repeat) | ~4.19 GiB (4.50 GiB orig. VAE) | 439 MiB (599 MiB orig. VAE) |
 | Expanded INT8 (pre-compact, orig. VAE) | 4 | 67.66 s (2-run avg) | 7.93 GiB | 599 MiB |
 | BF16 / FP32 (pre-compact, orig. VAE) | 4 | 119.23 s (2-run avg) | 10.63 GiB | 603 MiB |
 
@@ -115,6 +117,7 @@ and shares the same block schedules with a 48-row text path.
 | Transformer INT8 quantization (100 mats) | Baseline | Compact (Quality/Fast) | Scratch single-in | Yes | Yes | [Quality/Fast](docs/models.md) · [Experiments](docs/quantization.md) |
 | Qwen3 padding skip & mapped lookup | Default | Default | Same | Yes | Yes | [Log](docs/encoder-and-vae.md#mapped-token-lookup-and-packed-flux2-encoder) |
 | Qwen3 INT8 weights (FP32 activations) | Optional | Compact (Quality/Fast) | Independent | Yes | Yes | [Log](docs/encoder-and-vae.md#int8-qwen3-weights) |
+| Adaptive text length | — | Quality default | — | Yes | Yes | [128 / 256 / 512 rows](docs/encoder-and-vae.md#adaptive-conditioning-checks) · Fast stays at 48 |
 | CLI exact embeddings (`-e`) | Supported | Supported | Scratch | Yes | — | [Log](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
 | TAEF2 output decoder | Auto if installed | Auto if installed | Same | Yes | Yes | Edits still use original encoder · [Log](docs/encoder-and-vae.md#taef2-integration) |
 | Original VAE tiled 3×3 GPU convs | Fallback / explicit | Fallback / explicit | Same | Yes | Yes | `--decoder original`, `IRIS_CUDA_VAE=0` · [Log](docs/encoder-and-vae.md#tiled-fp32-vae-decode) |

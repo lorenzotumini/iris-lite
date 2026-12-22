@@ -5,6 +5,7 @@ This document covers Qwen3 prompt encoding, text conditioning and image decoding
 - [Qwen3 padding skip and exact embedding reuse](#qwen3-padding-skip-and-exact-embedding-reuse)
 - [Shorter Quality text conditioning](#shorter-quality-text-conditioning)
   - [Adaptive conditioning checks](#adaptive-conditioning-checks)
+  - [Quality default](#quality-default)
 - [Mapped token lookup and packed FLUX.2 encoder](#mapped-token-lookup-and-packed-flux2-encoder)
 - [INT8 Qwen3 weights](#int8-qwen3-weights)
 - [Q6_K gate and up weights in Qwen3](#q6_k-gate-and-up-weights-in-qwen3)
@@ -172,9 +173,42 @@ and edit pairs from speed comparisons. Windows CPU use averaged 76–88%
 for the teapot and 50% versus 90% for the edit. Even reference encoding
 took 19.5 versus 27.4 s for the same input.
 
-One seed per scene supports trying an opt-in mode. Keep 512 as the
-default for reproducibility. Logs, prompts, tokenizer checks and PNGs
-are in `~/iris-lite-laptop/adaptive.IvBuXl` on WSL.
+This comparison covered one seed per scene. Logs, prompts, tokenizer
+checks and PNGs are in `~/iris-lite-laptop/adaptive.IvBuXl` on WSL.
+
+### Quality default
+
+Quality now selects the smallest fitting length on the shared encoding
+path for generation, edits and exports. The 128-row CUDA exception applies
+to the short text projections in Qwen3 and the transformer. Use
+`--text-context 512` to try the original conditioning if a detail looks
+wrong. The longer context restores the previous behavior without
+guaranteeing higher fidelity.
+
+An interactive session has a fixed model and context policy. The cache
+is cleared on entry and records the embedding size for the exact prompt.
+Files loaded with `-e` retain their saved length. Keep separate exports
+for different models, prompts and lengths.
+
+On the MX330 the integrated default reproduced the experimental 128-row
+railway poster PNG byte for byte, with all 20 double-block calls resident.
+The 37-token raincoat prompt reproduced the 128-row experimental FP32
+export and, with the override, the original 512-row export byte for byte.
+`make test-compact` checked 128, 129 and 257 tokens, the fixed override,
+saved embeddings and Fast. The three original BF16 `make test` comparisons
+retained their previous image differences.
+
+At 256×256, 256 image rows plus 128 text rows fell below the old 512-row
+cutoff for single-block residency. With saved raincoat embeddings, a
+one-step diagnostic took 6.11 s of denoising with 128 rows and 4.98 s
+with 512. Allowing the shorter INT8 chain kept all 20 single blocks
+resident at both 256×256 and 64×64. A warm 256×256 comparison took
+3.44 s at 128 rows and 4.67 s at 512. Enabling transposed weights and
+packed Q/K at 384 combined rows gave 3.39 and 3.50 s, so both cutoffs
+stay at 512. Timings varied considerably (up to 6.97 s for a resident
+128-row run). These single steps only check scheduling.
+The integrated 64×64 and 256×256 PNGs matched the resident prototype
+byte for byte. Logs are in `~/iris-lite-laptop/quality-auto.RS5egX` on WSL.
 
 ---
 

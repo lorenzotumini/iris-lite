@@ -35,6 +35,7 @@ extern "C" {
 #define QWEN3_EXTRACT_ZIMAGE   1
 #define QWEN3_EXTRACT_FLUX3    2
 #define QWEN3_EXTRACT_RDM      3
+#define QWEN3_EXTRACT_QUALITY  4
 
 /* ========================================================================
  * Opaque Types
@@ -134,6 +135,7 @@ qwen3_encoder_t *qwen3_encoder_load(const char *model_dir, int use_mmap);
  * Set extraction mode (Python hidden_states[] indices):
  *   QWEN3_EXTRACT_FLUX:   hidden_states[9,18,27] concatenated -> [seq, 3*hidden]
  *   QWEN3_EXTRACT_RDM:    same as FLUX with 48 rows including chat tokens
+ *   QWEN3_EXTRACT_QUALITY: same as FLUX with 128, 256 or 512 rows
  *   QWEN3_EXTRACT_ZIMAGE: hidden_states[-2] only -> [seq, hidden]
  *   QWEN3_EXTRACT_FLUX3:  hidden_states[4,8,...,32] -> [seq, 8*hidden]
  * Flux and Z-Image pad prompts to 512 tokens; Flux3 pads to a multiple of
@@ -150,7 +152,7 @@ void qwen3_encoder_free(qwen3_encoder_t *enc);
 /*
  * Encode text prompt to embeddings.
  * Returns: Embedding array [seq_len, text_dim] (caller must free), where
- * seq_len is 512 except in RDM and Flux3 modes (see qwen3_encode_text_ex) and
+ * seq_len is 512 except in Quality, RDM and Flux3 modes (see qwen3_encode_text_ex) and
  * text_dim is hidden_size times the number of extracted layers.
  */
 float *qwen3_encode_text(qwen3_encoder_t *enc, const char *prompt);

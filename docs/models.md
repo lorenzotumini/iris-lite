@@ -16,8 +16,19 @@ into the Hugging Face downloads live in
 Quality converts the distilled FLUX.2 Klein 4B checkpoint into a
 standalone **6.87 GiB** directory. It keeps the original VAE and tokenizer;
 installing TAEF2 in the shared cache enables faster decoding without
-modifying the model directory (use `--decoder original` for the release
-reference images).
+modifying the model directory. Use `--decoder original --text-context 512`
+for the original Quality release reference images.
+
+Quality uses the smallest of 128, 256 and 512 rows that fits the prompt
+including the chat template. This applies to generation, editing and
+embedding export. Iris warns if the total exceeds 512. The 4B distilled
+loader checks the compact INT8 markers in both the encoder and transformer.
+Fast has its own variant flag and keeps its fixed 48 rows.
+
+For adaptive Quality, `iris_text_rows(ctx)` returns zero. Use the actual
+row count from `iris_encode_text`. To reproduce the original behavior,
+call `iris_set_text_context(ctx, 512)` before encoding. Pass zero to
+restore the model default.
 
 ### Build from the original weights
 
@@ -71,7 +82,7 @@ Key behavioral differences from Quality:
 - **Defaults:** Both CLI and interactive mode default to 512×512 and 1 step. Keep `transformer/config.json` with the weights—its `iris_lite_variant` value (`flux2-klein-4b-rdm-v1`) selects Fast even if the directory is renamed.
 - **Prompt length:** Fast takes **48 Qwen3 positions** including 12 chat-template tokens. Iris warns and truncates if a prompt exceeds 48 positions.
 - **Text-to-image only & different compositions:** RDM is a separately trained transformer, so the same seed can produce different compositions from Quality. For edits or a preview of a Quality image, use Quality (`--steps 2`).
-- **Saved embeddings:** Keep embedding files separate. Fast uses `48 × 7680` FP32 values (1.41 MiB); Quality uses `512 × 7680` (15 MiB). Raw `.f32` files do not carry encoder identifiers.
+- **Saved embeddings:** Keep embedding files separate. Fast uses 48 rows (1.41 MiB) and Quality uses 128, 256 or 512 (3.75, 7.5 or 15 MiB). Each row contains 7,680 FP32 values. Raw `.f32` files do not carry encoder identifiers.
 - **Library API:** Callers can query `iris_is_rdm(ctx)`, `iris_default_steps(ctx)`, and `iris_text_rows(ctx)`. Set `params.width` and `params.height` explicitly to 512 for the tested resolution (`IRIS_PARAMS_DEFAULT` still uses 256).
 
 ### Install alongside Quality
@@ -136,8 +147,8 @@ du -sh iris-lite-quality iris-lite-fast
 make test-compact SHARED=1
 ```
 
-The compact test checks defaults, prompt truncation, saved embedding
-dimensions and generation with each transformer. Fast runs at its default
+The compact test checks defaults, prompt truncation, adaptive lengths,
+the 512-row override and generation with each transformer. Fast runs at its default
 512×512 and Quality uses 64×64 to keep the check short. Omit `SHARED=1`
 for independent copies. `du` counts linked files once, in the first directory.
 For a custom location, use

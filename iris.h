@@ -45,6 +45,7 @@ extern "C" {
 
 /* Tokenizer */
 #define IRIS_MAX_SEQ_LEN        512
+#define IRIS_QUALITY_MIN_ROWS   128  /* Smallest adaptive Quality context */
 #define IRIS_RDM_SEQ_LEN         48  /* Fast, including the chat template */
 #define IRIS_RDM_SIZE           512  /* Fast training resolution */
 #define IRIS_VOCAB_HASH_SIZE    150001
@@ -206,7 +207,7 @@ iris_image *iris_img2img_debug_py(iris_ctx *ctx, const iris_params *params);
 /*
  * Text-to-image generation with pre-computed embeddings.
  * text_emb: float array of shape [text_seq, text_dim]
- * text_seq: number of text tokens (typically 512, exactly 48 for Fast)
+ * text_seq: embedding rows returned by iris_encode_text (exactly 48 for Fast)
  */
 iris_image *iris_generate_with_embeddings(iris_ctx *ctx,
                                            const float *text_emb, int text_seq,
@@ -283,6 +284,10 @@ int iris_text_dim(iris_ctx *ctx);
 
 /* Rows in a saved FLUX.2 prompt. Returns zero for variable-length models. */
 int iris_text_rows(iris_ctx *ctx);
+
+/* Prompt encoding only. Use zero for the model default or 512 for the
+ * original FLUX.2 context. Returns -1 for an unsupported length. */
+int iris_set_text_context(iris_ctx *ctx, int rows);
 
 /*
  * Check if model has non-commercial license (e.g., 9B model).

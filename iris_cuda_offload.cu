@@ -211,11 +211,12 @@ static size_t capped_staging_bytes(size_t bytes) {
     return bytes < staging_limit ? bytes : staging_limit;
 }
 
-static bool projection_eligible(int rows, int in, int out, bool short_text = false) {
-    // Keep RDM's short text stream resident without changing the cutoff for
-    // small images or ordinary Qwen3 prompts with 48 unmasked K/V rows.
-    if (short_text && rows == IRIS_RDM_SEQ_LEN && in >= 2560 && out >= 1024) return true;
-    return rows >= 256 && in > 0 && out > 0 && (double)rows * in * out >= 2147483648.0;
+static bool projection_eligible(int rows, int in, int out, bool short_sequence = false) {
+    // Keep short text projections resident even below the usual work threshold.
+    if (short_sequence && (rows == IRIS_RDM_SEQ_LEN || rows == IRIS_QUALITY_MIN_ROWS) &&
+        in >= 2560 && out >= 1024) return true;
+    const int min_rows = short_sequence ? IRIS_QUALITY_MIN_ROWS : 256;
+    return rows >= min_rows && in > 0 && out > 0 && (double)rows * in * out >= 2147483648.0;
 }
 
 static int abort_offload(bool drop_workspace) {
@@ -286,8 +287,8 @@ int iris_cuda_offload_linear(float *y, const float *x, const uint16_t *weights,
 }
 
 int iris_cuda_offload_linear_int8_weights(float *y, const float *x, const int8_t *weights,
-                                          const float *scales, int rows, int in, int out, int rdm_text) {
-    return linear_f32(y, x, weights, scales, rows, in, out, rdm_text);
+                                          const float *scales, int rows, int in, int out, int short_text) {
+    return linear_f32(y, x, weights, scales, rows, in, out, short_text);
 }
 
 static const int attention_head_dim = 128;
@@ -915,8 +916,8 @@ static Int8ProjectionBuffers int8_projection_buffers(char *base, int rows, int i
     return { input, weights, accum, row_scale, weight_scale };
 }
 
-static int int8_project_eligible(int rows, int in, int out, bool short_text = false) {
-    return projection_eligible(rows, in, out, short_text) && in % 4 == 0 && in <= INT32_MAX / (127 * 127);
+static int int8_project_eligible(int rows, int in, int out, bool short_sequence = false) {
+    return projection_eligible(rows, in, out, short_sequence) && in % 4 == 0 && in <= INT32_MAX / (127 * 127);
 }
 
 static constexpr int weight_tile = 32;
@@ -1072,7 +1073,7 @@ int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weight
 // Reuse projection scratch after the first GEMM and attention scratch after assembly.
 int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *block) {
     if (!block || !block->input || !block->norm_q || !block->norm_k ||
-        block->seq < 512 || block->heads < 1 || block->mlp < 1 ||
+        block->seq < IRIS_QUALITY_MIN_ROWS || block->heads < 1 || block->mlp < 1 ||
         block->dim != attention_head_dim || block->text_seq < 0 || block->text_seq > block->seq ||
         (block->text_seq > 0 && (!block->text_cos || !block->text_sin)) ||
         (block->text_seq < block->seq && (!block->image_cos || !block->image_sin)) ||
@@ -1090,14 +1091,19 @@ int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *b
     const int combined_width = hidden + mlp;
     const bool input_int8 = block->input_int8 != nullptr;
     const bool output_int8 = block->output_int8 != nullptr;
+    // A 256x256 image with 128 text rows has just 384 combined rows.
+    // Preserve the resident INT8 chain as the prompt padding shrinks.
+    const bool adaptive = input_int8 && output_int8 &&
+                          (text_seq == IRIS_QUALITY_MIN_ROWS || text_seq == 256);
+    if (seq < 512 && !adaptive) return 0;
 
     if (input_int8) {
-        if (!block->input_scales || !int8_project_eligible(seq, hidden, fused_width)) return 0;
+        if (!block->input_scales || !int8_project_eligible(seq, hidden, fused_width, adaptive)) return 0;
     } else if (!block->input_bf16) {
         return 0;
     }
     if (output_int8) {
-        if (!block->output_scales || !int8_project_eligible(seq, combined_width, hidden)) return 0;
+        if (!block->output_scales || !int8_project_eligible(seq, combined_width, hidden, adaptive)) return 0;
     } else if (!block->output_bf16) {
         return 0;
     }

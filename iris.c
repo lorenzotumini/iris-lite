@@ -216,6 +216,8 @@ struct iris_ctx {
     float default_guidance;
     int is_distilled;  /* 1 = distilled, 0 = base with CFG */
     int is_rdm;        /* Fast uses a different transformer and text context */
+    int is_quality;
+    int force_full_context;
     int text_dim;      /* Text embedding dimension (7680 for 4B, varies for 9B) */
     int is_non_commercial; /* 1 if model has non-commercial license (9B) */
     int num_heads;     /* Transformer attention heads (24 for 4B, 32 for 9B) */
@@ -285,6 +287,19 @@ static int find_taef2(char *path, size_t size, const char *dir) {
         n = snprintf(path, size, "%s/.cache/iris-lite/taef2.safetensors", home);
     }
     return n >= 0 && (size_t)n < size && file_exists(path);
+}
+
+/* Published Quality weights predate the Fast variant field. Check both
+ * compact headers so a shared encoder or a directory name is insufficient. */
+static int compact_weights(const char *dir, const char *name) {
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (n < 0 || (size_t)n >= sizeof(path) || !file_exists(path)) return 0;
+    safetensors_file_t *sf = safetensors_open(path);
+    if (!sf) return 0;
+    int compact = safetensors_compact_int8_valid(sf);
+    safetensors_close(sf);
+    return compact;
 }
 
 iris_ctx *iris_load_dir(const char *model_dir) {
@@ -548,6 +563,11 @@ iris_ctx *iris_load_dir_with_decoder(const char *model_dir, iris_decoder decoder
         }
     }
 
+    ctx->is_quality = ctx->is_distilled && !ctx->is_rdm && !ctx->is_zimage &&
+        !ctx->is_flux3 && num_heads == 24 && ctx->text_dim == 7680 &&
+        compact_weights(model_dir, "text_encoder/model.safetensors") &&
+        compact_weights(model_dir, "transformer/diffusion_pytorch_model.safetensors");
+
     /* Select once per context, independently of transformer precision. */
     snprintf(path, sizeof(path), "%s/vae/diffusion_pytorch_model.safetensors", model_dir);
     int compatible = !ctx->is_zimage && !ctx->is_flux3 &&
@@ -632,7 +652,18 @@ int iris_is_rdm(iris_ctx *ctx) {
 
 int iris_text_rows(iris_ctx *ctx) {
     if (!ctx || ctx->is_zimage || ctx->is_flux3) return 0;
+    if (ctx->is_quality && !ctx->force_full_context) return 0;
     return ctx->is_rdm ? IRIS_RDM_SEQ_LEN : QWEN3_MAX_SEQ_LEN;
+}
+
+int iris_set_text_context(iris_ctx *ctx, int rows) {
+    if (!ctx || (rows && (rows != QWEN3_MAX_SEQ_LEN || ctx->is_rdm ||
+                          ctx->is_zimage || ctx->is_flux3))) {
+        set_error("512-row text context requires a non-Fast FLUX.2 model");
+        return -1;
+    }
+    ctx->force_full_context = rows != 0;
+    return 0;
 }
 
 static int valid_rdm_context(iris_ctx *ctx, int rows) {
@@ -660,6 +691,7 @@ float iris_default_guidance(iris_ctx *ctx) {
 void iris_set_base_mode(iris_ctx *ctx) {
     /* FLUX.3 checkpoints declare whether they are flow maps (distilled). */
     if (!ctx || ctx->is_flux3 || ctx->is_rdm) return;
+    ctx->is_quality = 0;
     ctx->is_distilled = 0;
     ctx->default_steps = 50;
     ctx->default_guidance = 4.0f;
@@ -780,7 +812,7 @@ void *iris_get_transformer(iris_ctx *ctx) {
  * ======================================================================== */
 
 /* Run the prompt through Qwen3 to produce text embeddings. For Flux models,
- * hidden states from layers 8, 17, 26 form [512, text_dim] or [48, text_dim] for RDM.
+ * hidden states from layers 8, 17, 26 form [padded_len, text_dim] for FLUX.2.
  * For Z-Image, takes hidden_states[-2] and reports the real (unpadded) token
  * count via out_seq_len. The returned embedding buffer is still max-seq padded;
  * Z-Image consumes only the first out_seq_len tokens. */
@@ -802,7 +834,7 @@ static float *encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len,
     }
 
     if (!ctx->qwen3_encoder) {
-        if (require_encoder || ctx->is_zimage || ctx->is_flux3 || ctx->is_rdm) {
+        if (require_encoder || ctx->is_zimage || ctx->is_flux3 || ctx->is_rdm || ctx->is_quality) {
             /* The sequence length depends on the prompt's token count. */
             *out_seq_len = 0;
             set_error("Qwen3 text encoder unavailable");
@@ -817,7 +849,8 @@ static float *encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len,
     qwen3_set_extraction_mode(ctx->qwen3_encoder,
         ctx->is_zimage ? QWEN3_EXTRACT_ZIMAGE :
         ctx->is_rdm ? QWEN3_EXTRACT_RDM :
-        ctx->is_flux3 ? QWEN3_EXTRACT_FLUX3 : QWEN3_EXTRACT_FLUX);
+        ctx->is_flux3 ? QWEN3_EXTRACT_FLUX3 :
+        ctx->is_quality && !ctx->force_full_context ? QWEN3_EXTRACT_QUALITY : QWEN3_EXTRACT_FLUX);
 
     /* Encode text using Qwen3 */
     if (iris_phase_callback) iris_phase_callback("encoding text", 0);
