@@ -772,9 +772,10 @@ Scratch sources, traces and logs are in
 
 ### Overlapped upload integration
 
-The hybrid engine now uses the 4 MiB cap by default wherever it already
-transposes INT8 weights. Quality, Fast and reference-image paths share
-this routine. Set `IRIS_CUDA_OVERLAP_UPLOADS=0` to keep transposition
+The full-matrix schedule uses a 4 MiB cap. The newer
+[panel schedule](#int8-panel-integration) sets chunk sizes by output
+width. Quality, Fast and reference-image paths share the upload routine.
+Set `IRIS_CUDA_OVERLAP_UPLOADS=0` to keep transposition
 and serialize the transfers. The extra stream and events are created
 on first use. If setup fails, uploads stay serial. After an error during
 overlap the engine drains both streams and retries serially if both
@@ -848,10 +849,44 @@ A separate CUDA event trace of the 110 eligible projections measured
 and 0.18 s concurrent with transposition. The trace used 2,960 GEMMs
 and averaged 57% Windows CPU use. Its wall time is excluded.
 
-**Experimental.** Single blocks account for most of the gain. Before
-shipping, check panel sizes at other row counts and recovery to a full
-GEMM after a partial result. Sources and runs are in
+Single blocks account for most of the gain. Prototype sources and runs are in
 `~/iris-lite-laptop/overlap.AnluA6` on WSL.
+
+### INT8 panel integration
+
+The hybrid engine now uses the table widths for the four eligible
+projection shapes on SM 6.1. The existing 512-row cutoff applies to
+each stream separately. Short text projections keep their previous
+schedule. Each matrix multiplication writes directly into the full
+INT32 result with the original row stride. The engine waits for the
+last upload before the caller can reuse pinned memory.
+
+Set `IRIS_CUDA_INT8_PANELS=0` to keep overlapped transposition with
+one full GEMM. Disabling overlapping uploads or the relevant transposed
+layout also disables panels for that projection. On a panel failure the
+engine disables panels for the process and drains both CUDA streams.
+If both synchronize successfully, it reloads the full matrix and
+overwrites the entire partial result. The existing serial upload and
+original-layout retries remain available.
+
+The [standalone CUDA test](../debug/test_int8_panels.cu) compares
+INT32 results with panels off and on without loading a checkpoint.
+Both single-block directions matched at 511, 512, 1,072, 1,152 and
+2,176 rows. Both double-block MLP directions matched at 511, 512,
+1,024 and 2,048 rows. Rejecting the third GEMM in a fused input and
+an MLP down projection verified the full retry and subsequent calls.
+All 20 cases passed on the MX330. Separate checks passed for both
+opt-outs and the three BF16 `make test` comparisons.
+
+The integrated two-step Quality run at 512×512 used panels for all
+110 eligible projections. With the same saved embeddings and seed 831,
+the PNG matched the earlier full-matrix result byte for byte. Peak
+RSS was 4.14 GiB, device workspace was 314 MiB and sampled peak VRAM
+was 363 MiB. Windows CPU use averaged 93% and 89% during denoising
+in the two validation runs, so the speed comparison above uses the
+earlier controlled experiment. Fast and INT8 edits were covered at
+the projection level only. Logs are in `~/iris-lite-laptop/panels.XnuTDd`
+on WSL.
 
 ---
 

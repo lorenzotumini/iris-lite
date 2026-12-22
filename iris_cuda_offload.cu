@@ -24,6 +24,8 @@ struct TransposedInt8Layout {
     size_t calls;
 };
 static TransposedInt8Layout transposed_fused, transposed_output, transposed_double_mlp;
+static bool int8_panels_enabled;
+static size_t int8_panel_calls;
 struct Int8Uploads {
     cudaStream_t copies;
     cudaEvent_t ready, copied[2], transposed[2];
@@ -131,6 +133,8 @@ static void cleanup(void) {
                 transposed_double_mlp.calls);
     if (iris_verbose && uploads.calls)
         fprintf(stderr, "CUDA offload: %zu INT8 projections with overlapped uploads\n", uploads.calls);
+    if (iris_verbose && int8_panel_calls)
+        fprintf(stderr, "CUDA offload: %zu INT8 projections with panel GEMMs\n", int8_panel_calls);
     if (uploads.copies) disable_int8_upload_overlap();
     free_workspace();
     if (staging) cudaFreeHost(staging);
@@ -181,11 +185,13 @@ int iris_cuda_offload_available(void) {
         const char *fused = getenv("IRIS_CUDA_TRANSPOSED_FUSED");
         const char *output = getenv("IRIS_CUDA_TRANSPOSED_OUTPUT");
         const char *double_mlp = getenv("IRIS_CUDA_TRANSPOSED_DOUBLE_MLP");
+        const char *panels = getenv("IRIS_CUDA_INT8_PANELS");
         const char *long_attention = getenv("IRIS_CUDA_LONG_ATTENTION");
         const char *pack_qk = getenv("IRIS_CUDA_ATTENTION_PACK_QK");
         transposed_fused.enabled = !fused || strcmp(fused, "0") != 0;
         transposed_output.enabled = !output || strcmp(output, "0") != 0;
         transposed_double_mlp.enabled = !double_mlp || strcmp(double_mlp, "0") != 0;
+        int8_panels_enabled = !panels || strcmp(panels, "0") != 0;
         long_attention_enabled = !long_attention || strcmp(long_attention, "0") != 0;
         pack_attention_qk_enabled = !pack_qk || strcmp(pack_qk, "0") != 0;
     }
@@ -993,41 +999,74 @@ __global__ static void transpose_int8_weight_rows(int8_t *dst, const int8_t *src
     }
 }
 
-static int upload_int8_weights(const Int8ProjectionBuffers &buffers, const int8_t *weights,
-                               int in, int out, size_t chunk_limit, bool transpose, bool overlap = false) {
+// A panel spans the whole reduction dimension. Only the output columns are
+// partitioned, and the accumulator always has the full output stride.
+static cublasStatus_t int8_gemm(const Int8ProjectionBuffers &buffers, const int8_t *weights,
+                               int rows, int in, int out, bool transpose, int start, int cols) {
+    const int32_t one = 1, zero = 0;
+    return cublasGemmEx(blas, transpose ? CUBLAS_OP_N : CUBLAS_OP_T, CUBLAS_OP_N,
+                        cols, rows, in, &one, weights, CUDA_R_8I, transpose ? cols : in,
+                        buffers.input, CUDA_R_8I, in, &zero, buffers.accum + start, CUDA_R_32I, out,
+                        CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
+}
+
+enum class Int8Transfer { Original, Transpose, Overlap, Panels };
+
+static int stream_int8_weights(const Int8ProjectionBuffers &buffers, const int8_t *weights,
+                               int in, int out, size_t chunk_limit, Int8Transfer mode, int rows = 0) {
     const size_t count = (size_t)in * out;
+    const bool panels = mode == Int8Transfer::Panels;
+    const bool transpose = mode != Int8Transfer::Original;
+    const bool overlap = panels || mode == Int8Transfer::Overlap;
     const cudaStream_t copies = overlap ? uploads.copies : stream;
-    // The accumulator can still be in use by earlier work on the compute stream.
+    // Panel GEMMs need the accumulator for results from the first chunk onward.
+    // Fit two raw slots and one transposed panel in the existing weight buffer.
+    int8_t *raw = panels ? buffers.weights : (int8_t *)buffers.accum;
+    int8_t *matrix = panels ? buffers.weights + 2 * chunk_limit : buffers.weights;
+    // Earlier work on the compute stream can still be using this workspace.
     if (overlap && (cudaEventRecord(uploads.ready, stream) != cudaSuccess ||
                     cudaStreamWaitEvent(copies, uploads.ready, 0) != cudaSuccess)) return 0;
     int slot = 0;
     for (size_t offset = 0; offset < count; offset += chunk_limit) {
         const size_t bytes = count - offset < chunk_limit ? count - offset : chunk_limit;
-        // A copy releases its host slot. The transpose releases its accumulator slot.
+        // A copy releases its host slot. The transpose releases its device slot.
         if (overlap && offset >= 2 * chunk_limit &&
             (cudaEventSynchronize(uploads.copied[slot]) != cudaSuccess ||
              cudaStreamWaitEvent(copies, uploads.transposed[slot], 0) != cudaSuccess)) return 0;
         int8_t *host = (int8_t *)staging + slot * chunk_limit;
-        int8_t *upload = transpose ? (int8_t *)buffers.accum + slot * chunk_limit : buffers.weights + offset;
+        int8_t *upload = transpose ? raw + slot * chunk_limit : buffers.weights + offset;
         memcpy(host, weights + offset, bytes);
         if (cudaMemcpyAsync(upload, host, bytes, cudaMemcpyHostToDevice, copies) != cudaSuccess)
             return 0;
         if (overlap && (cudaEventRecord(uploads.copied[slot], copies) != cudaSuccess ||
                         cudaStreamWaitEvent(stream, uploads.copied[slot], 0) != cudaSuccess)) return 0;
+        const int cols = bytes / in;
+        const int start = offset / in;
         if (transpose) {
-            const int rows = bytes / in;
-            const dim3 grid((in + weight_tile - 1) / weight_tile, (rows + weight_tile - 1) / weight_tile);
+            const dim3 grid((in + weight_tile - 1) / weight_tile, (cols + weight_tile - 1) / weight_tile);
             const dim3 block(weight_tile, weight_tile_rows);
-            transpose_int8_weight_rows<<<grid, block, 0, stream>>>(buffers.weights, upload, in, out,
-                                                                  offset / in, rows);
+            transpose_int8_weight_rows<<<grid, block, 0, stream>>>(matrix, upload, in, panels ? cols : out,
+                                                                  panels ? 0 : start, cols);
             if (cudaGetLastError() != cudaSuccess) return 0;
         }
         if (overlap) {
             if (cudaEventRecord(uploads.transposed[slot], stream) != cudaSuccess) return 0;
             slot ^= 1;
         } else if (cudaStreamSynchronize(stream) != cudaSuccess) return 0;
+        if (panels && int8_gemm(buffers, matrix, rows, in, out, true, start, cols) != CUBLAS_STATUS_SUCCESS)
+            return 0;
     }
+    // The next projection may immediately reuse pinned memory. The final GEMM
+    // can remain queued because its consumers use the same compute stream.
+    if (panels) return cudaStreamSynchronize(copies) == cudaSuccess;
     return !overlap || cudaStreamSynchronize(stream) == cudaSuccess;
+}
+
+static bool drain_int8_uploads(void) {
+    const cudaError_t copied = cudaStreamSynchronize(uploads.copies);
+    const cudaError_t computed = cudaStreamSynchronize(stream);
+    cudaGetLastError();
+    return copied == cudaSuccess && computed == cudaSuccess;
 }
 
 static int upload_transposed_int8(const Int8ProjectionBuffers &buffers, const int8_t *weights,
@@ -1037,60 +1076,64 @@ static int upload_transposed_int8(const Int8ProjectionBuffers &buffers, const in
     const size_t limit = capacity / 2 < 4 * mib ? capacity / 2 : 4 * mib;
     const size_t chunk = limit / tile * tile;
     if (chunk && int8_upload_overlap_available()) {
-        if (upload_int8_weights(buffers, weights, in, out, chunk, true, true)) {
+        if (stream_int8_weights(buffers, weights, in, out, chunk, Int8Transfer::Overlap)) {
             uploads.calls++;
             return 1;
         }
         // Drain both streams before reusing either buffer in the serial retry.
-        const cudaError_t copied = cudaStreamSynchronize(uploads.copies);
-        const cudaError_t computed = cudaStreamSynchronize(stream);
+        const bool drained = drain_int8_uploads();
         disable_int8_upload_overlap();
-        cudaGetLastError();
-        if (copied != cudaSuccess || computed != cudaSuccess) return 0;
+        if (!drained) return 0;
     }
-    return upload_int8_weights(buffers, weights, in, out, capacity, true);
+    return stream_int8_weights(buffers, weights, in, out, capacity, Int8Transfer::Transpose);
 }
 
 static int project_int8_device(const float *dx, const int8_t *weights, const float *scales,
                                int rows, int in, int out, const Int8ProjectionBuffers &buffers,
                                iris_cuda_int8_projection_t role) {
-    auto *dx8 = buffers.input;
-    auto *dw8 = buffers.weights;
-    auto *accum = buffers.accum;
-    auto *row_scale = buffers.row_scale;
-    auto *weight_scale = buffers.weight_scale;
     size_t w_count = (size_t)in * out;
     size_t pin_bytes = capped_staging_bytes(w_count);
-    const int32_t one = 1, zero = 0;
-    quantize_rows<<<rows, 256, 0, stream>>>(dx8, row_scale, dx, in);
+    quantize_rows<<<rows, 256, 0, stream>>>(buffers.input, buffers.row_scale, dx, in);
     if (cudaGetLastError() != cudaSuccess ||
-        cudaMemcpyAsync(weight_scale, scales, out * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+        cudaMemcpyAsync(buffers.weight_scale, scales, out * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess)
         return 0;
-    const auto gemm = [&](bool transpose) {
-        return cublasGemmEx(blas, transpose ? CUBLAS_OP_N : CUBLAS_OP_T, CUBLAS_OP_N,
-                            out, rows, in, &one, dw8, CUDA_R_8I, transpose ? out : in,
-                            dx8, CUDA_R_8I, in, &zero, accum, CUDA_R_32I, out,
-                            CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT);
-    };
 
     // Restrict transposition to measured Klein 4B shapes with enough tokens
     // to recover the cost of transposing streamed weights.
     TransposedInt8Layout *layout = nullptr;
-    if (role == IRIS_CUDA_INT8_SINGLE_INPUT && rows >= 512 && in == 3072 && out == 27648)
+    int panel_cols = 0;
+    if (role == IRIS_CUDA_INT8_SINGLE_INPUT && rows >= 512 && in == 3072 && out == 27648) {
         layout = &transposed_fused;
-    if (role == IRIS_CUDA_INT8_SINGLE_OUTPUT && rows >= 512 && in == 12288 && out == 3072)
+        panel_cols = 512;
+    } else if (role == IRIS_CUDA_INT8_SINGLE_OUTPUT && rows >= 512 && in == 12288 && out == 3072) {
         layout = &transposed_output;
-    if (role == IRIS_CUDA_INT8_DOUBLE_MLP && rows >= 512 &&
-        ((in == 3072 && out == 9216) || (in == 9216 && out == 3072)))
+        panel_cols = 256;
+    } else if (role == IRIS_CUDA_INT8_DOUBLE_MLP && rows >= 512 &&
+               ((in == 3072 && out == 9216) || (in == 9216 && out == 3072))) {
         layout = &transposed_double_mlp;
+        panel_cols = in == 3072 ? 768 : 384;
+    }
     if (layout && layout->enabled) {
+        const size_t panel_bytes = (size_t)panel_cols * in;
+        if (int8_panels_enabled && 3 * panel_bytes <= w_count && 2 * panel_bytes <= pin_bytes &&
+            int8_upload_overlap_available()) {
+            if (stream_int8_weights(buffers, weights, in, out, panel_bytes, Int8Transfer::Panels, rows)) {
+                uploads.calls++;
+                int8_panel_calls++;
+                layout->calls++;
+                return 1;
+            }
+            // Retry the entire matrix with beta = 0, overwriting any partial result.
+            int8_panels_enabled = false;
+            if (!drain_int8_uploads()) return 0;
+        }
         const size_t accum_bytes = (size_t)rows * out * sizeof(int32_t);
         const size_t copy_limit = pin_bytes < accum_bytes ? pin_bytes : accum_bytes;
         const size_t tile_bytes = (size_t)in * weight_tile;
         const size_t chunk_bytes = copy_limit / tile_bytes * tile_bytes;
         if (chunk_bytes) {
             if (!upload_transposed_int8(buffers, weights, in, out, chunk_bytes)) return 0;
-            const cublasStatus_t status = gemm(true);
+            const cublasStatus_t status = int8_gemm(buffers, buffers.weights, rows, in, out, true, 0, out);
             if (status == CUBLAS_STATUS_SUCCESS) {
                 layout->calls++;
                 return 1;
@@ -1101,8 +1144,8 @@ static int project_int8_device(const float *dx, const int8_t *weights, const flo
             layout->enabled = false;
         }
     }
-    return upload_int8_weights(buffers, weights, in, out, pin_bytes, false) &&
-           gemm(false) == CUBLAS_STATUS_SUCCESS;
+    return stream_int8_weights(buffers, weights, in, out, pin_bytes, Int8Transfer::Original) &&
+           int8_gemm(buffers, buffers.weights, rows, in, out, false, 0, out) == CUBLAS_STATUS_SUCCESS;
 }
 
 int iris_cuda_offload_linear_int8(float *y, const float *x, const int8_t *weights,
