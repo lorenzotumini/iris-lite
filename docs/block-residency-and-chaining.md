@@ -14,6 +14,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Transposed INT8 fused input weights](#transposed-int8-fused-input-weights)
 - [Transposed INT8 single-block output weights](#transposed-int8-single-block-output-weights)
 - [Transposed INT8 double-block MLP weights](#transposed-int8-double-block-mlp-weights)
+- [INT8 weight streaming and double buffering](#int8-weight-streaming-and-double-buffering)
 - [Host RAM during denoising](#host-ram-during-denoising)
 - [Dropped and superseded transformer trials](#dropped-and-superseded-transformer-trials)
 
@@ -694,6 +695,80 @@ and 2,048 rows in both directions. Injecting `CUBLAS_STATUS_NOT_SUPPORTED`
 for each direction verified the retry and preserved both single-block
 settings. All three BF16 `make test` comparisons passed. Logs and the
 test harness are in `~/iris-lite-laptop/double-merge.JAXbub` on WSL.
+
+---
+
+## INT8 weight streaming and double buffering
+
+The [earlier upload trial](mx330-baseline-and-setup.md#double-buffered-weight-upload-dropped)
+overlapped CPU staging with transfers. The INT8 layout at `3462186`
+also gives the GPU independent work during each transfer. It can
+transpose the previous chunk of the same matrix.
+
+### Two-step profile
+
+On the MX330, 512×512 Quality with 128 text rows streamed 6,300 MiB
+through 140 INT8 projections over two steps. The 80 single-block and
+30 image MLP projections transposed 5,490 MiB. The 30 text MLPs kept
+their original layout. Attention projections with FP32 activations
+and BF16 text input weights are outside this table.
+
+| CUDA event measurements, summed per projection | Serial | Two streams |
+|---|---:|---:|
+| Upload | 2.153 s | 2.150 s |
+| Transpose | 0.936 s | 0.956 s |
+| Time with both running | 0.000 s | 0.850 s |
+| Gaps between operations | 0.587 s | 0.042 s |
+| First upload through last upload or transpose | **3.676 s** | **2.299 s** |
+| Matrix multiplication | 3.216 s | 3.226 s |
+
+CUDA events measured both streams against a common origin. The elapsed
+upload and transpose time counts overlapping intervals once and includes
+gaps. CPU copies into pinned memory took 1.072 / 1.268 s on the host
+clock and can run concurrently with the GPU. Adding those times or
+the host's synchronization waits would double-count work.
+
+The prototype split the existing 32 MiB pinned allocation into two
+slots and borrowed two slots in the idle INT32 accumulator until the
+matrix multiplication. CUDA events release each host slot after upload
+and each device slot after transpose. This allows CPU staging, upload
+and transpose to proceed on three different chunks within one matrix.
+It requires no next-layer prefetch.
+
+For the 81 MiB fused input, median staging through transpose took
+48.92 ms with the current schedule, 50.35 ms with smaller serial
+chunks, and 42.92 ms with two host slots alone. A separate upload
+stream took 31.42, 29.27 and **28.22 ms** with 16, 8 and 4 MiB caps.
+Chunks were rounded down to whole tiles within the available workspace.
+All four projection shapes produced identical weight bytes across
+the variants. Medians use eight rounds with rotating order.
+
+### Quality generation
+
+Separate runs without profiling used the hybrid CUDA 12.4 build on WSL,
+four OpenBLAS threads, seed 831, saved 128-row raincoat embeddings,
+512×512 and TAEF2. Wall time includes startup and decode. Prompt
+encoding was skipped. The two-stream variant used the 4 MiB cap.
+
+| Steps | Schedule in run order | Single blocks | Double blocks | Denoising | Wall |
+|---:|---|---:|---:|---:|---:|
+| 4 | Serial | 15.509 s | 7.832 s | 23.922 s | 25.64 s |
+| 4 | Two streams | 12.774 s | 7.285 s | **20.588 s** | **22.08 s** |
+| 4 | Two host slots, one stream | 14.407 s | 7.671 s | 22.771 s | 24.42 s |
+| 2 | Two streams | 6.388 s | 3.659 s | **10.364 s** | **12.12 s** |
+| 2 | Serial | 7.647 s | 3.805 s | 11.781 s | 13.31 s |
+
+Two streams saved **12–14% of denoising time** in these pairs. Two
+host slots alone saved 0.54 and 0.52 s in separate two-step comparisons
+with reversed order. All PNGs matched byte for byte at each step count.
+The table runs peaked at 4.14 GiB RSS, 314 MiB device workspace and
+363 MiB sampled VRAM. Windows CPU use averaged 26–31% during denoising
+on AC power with no WSL swap activity. An earlier four-step pair was
+excluded because Windows CPU use averaged 64% during the serial run.
+
+**Candidate for integration.** Check Fast, edits and recovery to serial
+uploads before enabling this in the engine. Scratch sources, traces
+and logs are in `~/iris-lite-laptop/staging.Onxy9M` on WSL.
 
 ---
 

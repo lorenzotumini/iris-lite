@@ -33,7 +33,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 - **Chaining double blocks.** The estimated four-step saving was 0.24 s in FP32 and 0.44 s in INT8. Keep activations on CUDA within each double block and hand off to the host between blocks. [Trial](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks)
 - **Mixed Q5_K / Q6_K MLPs.** Splitting single-block inputs cost about 3.85 s over four steps. Keeping those inputs fused in INT8 with Q5_K double MLPs and Q6_K Qwen3 gave an estimated 6.48 GiB model, no clear speed gain and worse geometry on one seed. Keep the shipped INT8 recipe. [Calibration](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights) · [Combined runs](docs/quantization.md#fused-int8-single-blocks-with-q5_k-double-blocks-and-q6_k-qwen3)
 - **VRAM weight caching across steps (BF16 / INT8):** Retaining up to 847 MiB skipped ~2.5 GiB of uploads but added no gain in BF16 and ≤0.55 s in INT8 at +504–878 MiB VRAM. [VRAM controls](docs/quantization.md#fixed-precision-vram-controls)
-- **Double-buffered weight upload:** Saved 2.54 s in two projections, swamped by end-to-end variance. [Log](docs/mx330-baseline-and-setup.md#double-buffered-weight-upload-dropped)
+- **Extra 32 MiB host buffer for BF16 uploads.** Saved 2.54 s in two projections, swamped by end-to-end variance. [Log](docs/mx330-baseline-and-setup.md#double-buffered-weight-upload-dropped)
 - **Prefetching next single-block projection (2nd stream):** Saved 1.57 s (1.5%) at +72 MiB VRAM and +72 MiB pinned staging. [Log](docs/block-residency-and-chaining.md#prefetching-the-next-single-block-projection-dropped)
 - **Chained FP32 double-block MLPs:** Superseded by full within-block double-block residency. [Log](docs/block-residency-and-chaining.md#dropped-and-superseded-transformer-trials)
 - **Chained FP32 VAE residual blocks:** Saved only 0.43 s in blocks / 0.63 s full decode. [Log](docs/encoder-and-vae.md#chained-fp32-vae-residual-blocks-dropped)
@@ -45,6 +45,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
+- **Overlap INT8 uploads and transposes.** The [two-stream prototype](docs/block-residency-and-chaining.md#int8-weight-streaming-and-double-buffering) saved 12–14% of Quality denoising time on the MX330 with the same workspace. Validate Fast, editing and serial fallback before integration.
 - **Reference encoding.** Measure the original encoder separately. Test reusing the encoded reference across edits, then compare a TAEF2 encoder for the first edit.
 
 ### Planned
