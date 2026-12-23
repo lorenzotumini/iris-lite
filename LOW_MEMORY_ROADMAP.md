@@ -61,7 +61,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Research backlog
 
-- **Alternative sampling.** Keep the default schedule. [Earlier second evaluations](docs/mx330-baseline-and-setup.md#alternative-quality-schedules-at-two-and-three-steps) moved two- and three-step Quality images closer to four steps in pixel space, with visible tradeoffs in eyes and lettering. Check reduced step counts on edits. Compare progressive resolution (start at 384×384 and finish at 512×512) with native three-step generation and simple upscaling.
+- **Alternative sampling.** Keep the default schedule. [Four more subjects](docs/mx330-baseline-and-setup.md#three-step-schedules-for-previews-and-finished-images) supported moving the second evaluation earlier for a standalone three-step composition match. Check more faces and text before offering a preset. For previews that may continue, use the built-in predictions. A later last pass raised contrast but sometimes added an object. Check reduced step counts on edits. Compare progressive resolution (start at 384×384 and finish at 512×512) with native three-step generation and simple upscaling.
 - **Smaller networks and images.** Try generating at 384×384 and upscaling to 512×512. If TAEF2 loses important texture or lettering, compare [Black Forest Labs' small decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder) on saved latents. A distilled text encoder would need to reproduce the three Qwen3 hidden states used for 7,680-wide conditioning.
 - **Offload cutoffs.** Profile smaller projections separately. Treat Intel Iris Plus / DirectML as a separate backend investigation.
 

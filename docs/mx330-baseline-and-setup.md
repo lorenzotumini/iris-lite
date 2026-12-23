@@ -11,6 +11,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Double-buffered weight upload (Dropped)](#double-buffered-weight-upload-dropped)
 - [Two, three, and four denoising steps](#two-three-and-four-denoising-steps)
 - [Alternative Quality schedules at two and three steps](#alternative-quality-schedules-at-two-and-three-steps)
+  - [Three-step schedules for previews and finished images](#three-step-schedules-for-previews-and-finished-images)
 - [End-to-end baseline before compact checkpoints](#end-to-end-baseline-before-compact-checkpoints)
 - [One-step Klein on the MX330](#one-step-klein-on-the-mx330)
   - [RDM prompt and resolution checks](#rdm-prompt-and-resolution-checks)
@@ -255,6 +256,79 @@ No speed advantage at a fixed step count can be inferred from these times.
 
 Scratch patch, PNGs, commands and measurements are in
 `~/iris-lite-laptop/grids.bYYp8S` on WSL.
+
+### Three-step schedules for previews and finished images
+
+**Validation (2026-12-23).** The earlier second evaluation is a promising
+standalone three-step option for matching four-step composition.
+For an interactive preview that may continue to four steps, prefer
+the existing clean prediction. Keep the current defaults.
+
+We kept the two single changes from the [first schedule trial](#alternative-quality-schedules-at-two-and-three-steps)
+fixed before testing four new subjects. Each subject used a single seed
+and one saved 128-row embedding for all runs. We used the same scratch
+binary, 512×512 Quality, TAEF2 and four OpenBLAS threads on the MX330.
+The four-step control also saved clean predictions via
+[`--save-predictions`](../README.md#saving-intermediate-images).
+Each prediction used work from the ongoing four-step run.
+
+- **Default** evaluated at 1, 0.939 and 0.793 (times rounded).
+- **Earlier second** moved only the second evaluation to 0.958. This
+  shares the first two evaluations with four steps. The next Euler
+  update goes to 0.793 instead of 0.884, so finishing on the original
+  four-step path requires branching after the second evaluation.
+- **Later last** moved only the last evaluation to 0.717. It keeps the
+  first two evaluations of the default three-step run.
+
+**Composition.** We averaged each 16×16 patch of the 512×512 image,
+then measured mean absolute RGB difference from the four-step image on
+the resulting 32×32 grid. Lower is closer in layout and color. The score
+can also change with lighting, even when objects stay put.
+
+| Subject and seed | Default | Earlier second | Later last | Prediction 2 | Prediction 3 |
+|---|---:|---:|---:|---:|---:|
+| Café portrait, 2731 | 14.90 | 5.60 | 13.56 | 13.42 | 7.45 |
+| Venetian courtyard, 6083 | 8.81 | 7.14 | 9.18 | 15.14 | 7.05 |
+| Fox, 4357 | 5.84 | 5.37 | 5.41 | 14.86 | 7.30 |
+| Amalfi poster, 9751 | 10.32 | 6.74 | 9.85 | 15.39 | 6.87 |
+| **Mean** | **9.97** | **6.21** | **9.50** | **14.70** | **7.17** |
+
+Moving the second evaluation earlier reduced mean error by 38% versus
+three default steps. The direction held in all four cases, including
+with a coarser 16×16 grid. The largest change was the café portrait.
+The earlier pass recovered a background diner where the default image
+had a lamp. On the poster it recovered the size and position of the red
+boat. The fox barely moved. The courtyard recovered the peaked stonework
+over the door.
+
+The built-in third prediction was a close alternative, especially for
+the courtyard and poster. If users want to continue, it leaves just
+one transformer evaluation. A separate three-step preview followed
+by a fresh four-step run costs seven evaluations. Sharing the prefix
+could reduce that to five but would require new sampler state handling.
+
+**Detail.** We inspected the images at native resolution. As a secondary
+check we averaged absolute differences between adjacent luminance values
+horizontally and vertically. This measures local contrast, which includes
+grain and artifacts.
+
+Moving the last evaluation later increased local contrast by 2.1%,
+3.3%, 3.7% and 1.6% in table order. Beard hairs and fox fur looked
+more distinct. The courtyard difference was subtle. The title stayed
+legible, but a dark mark on the water became an extra boat. This is
+weak evidence for a general detail advantage.
+
+**Cost and limits.** Across 16 runs, sampled VRAM peaked at 363 MiB
+and RSS at 4.14–4.15 GiB. Median transformer time was 15.71 s over the
+12 three-step runs and 20.26 s over the four controls. This excludes
+text encoding, image decoding and the cost of saving predictions.
+The four-step denoising timer includes those extra decodes. Transformer
+pages were warm and WSL swap counters stayed flat. Each subject used
+one seed, schedules ran in a fixed order and laptop load varied. Small
+timing differences between three-step variants are inconclusive.
+
+Scratch binary, prompts, patch, logs and images are in
+`~/iris-lite-laptop/validate.NH3HGW` on WSL.
 
 ---
 
