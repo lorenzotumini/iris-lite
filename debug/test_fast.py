@@ -2,10 +2,36 @@
 """Check an installed Fast model and its companion Quality directory."""
 
 import argparse
+import os
 import struct
 import subprocess
 import tempfile
 from pathlib import Path
+
+
+def check_schedules(binary, fast, quality, folder):
+    """Exercise startup and REPL state without generating more images."""
+    for model, args, expected in (
+        (fast, ["--steps", "3", "--detail"], "require Iris Lite Quality"),
+        (quality, ["--composition"], "exactly 3 steps"),
+        (quality, ["--detail", "--steps", "2"], "exactly 3 steps"),
+        (quality, ["--steps", "3", "--composition", "--detail"], "either"),
+        (quality, ["--linear", "--steps", "3", "--detail"], "another schedule"),
+        (quality, ["--composition", "--power-alpha", "2", "--steps", "3"], "another schedule"),
+    ):
+        result = subprocess.run([binary, "-d", model, *args], input="!quit\n",
+                                capture_output=True, text=True, env=dict(os.environ, HOME=str(folder)))
+        assert result.returncode != 0 and expected in result.stderr, result
+
+    commands = "!composition\n!detail\n!steps 0\n!composition\n!steps 3\n!detail\n!quit\n"
+    result = subprocess.run([binary, "-d", quality, "--steps", "3", "--composition"],
+                            input=commands, capture_output=True, text=True,
+                            env=dict(os.environ, HOME=str(folder)), check=True)
+    schedules = [s for s in result.stdout.splitlines() if s.startswith("Schedule: ")]
+    assert schedules == ["Schedule: composition", "Schedule: sigmoid (default)",
+                         "Schedule: detail", "Schedule: sigmoid (default)",
+                         "Schedule: detail"], result
+    assert result.stderr.count("exactly 3 steps") == 1, result
 
 
 def check(binary, fast, quality, shared):
@@ -30,6 +56,7 @@ def check(binary, fast, quality, shared):
 
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
+        check_schedules(binary, fast, quality, folder)
         prompt = " ".join(["cat"] * 36)  # 36 single tokens plus 12 template tokens
         exact = folder / "exact.f32"
         over = folder / "over.f32"

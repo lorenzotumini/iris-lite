@@ -23,6 +23,6 @@ int iris_cli_end_previews(void);
  * Run the interactive CLI. Called when iris is invoked without a prompt.
  * Returns 0 on success, non-zero on error.
  */
-int iris_cli_run(iris_ctx *ctx, const char *model_dir, int previews);
+int iris_cli_run(iris_ctx *ctx, const char *model_dir, int previews, const iris_params *params);
 
 #endif /* IRIS_CLI_H */

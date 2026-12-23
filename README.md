@@ -269,7 +269,13 @@ under a session-specific name such as `iris-a1b2c3-0001-prediction-1.png`.
 `!save` and `$` still refer to the final image. Use `!load` to make any
 saved preview a new reference.
 
-**Commands:** `!help`, `!save`, `!load`, `!seed`, `!size`, `!steps`, `!guidance`, `!linear`, `!power`, `!explore`, `!show`, `!quit`
+For [three-step Quality presets](#three-step-quality-presets), use
+`!steps 3`, then `!composition` or `!detail`. Repeat the active command
+to return to the default schedule. Changing the step count away from
+three also clears the preset. The session honors startup step and
+schedule flags, including `--steps 3 --composition`.
+
+**Commands:** `!help`, `!save`, `!load`, `!seed`, `!size`, `!steps`, `!guidance`, `!linear`, `!power`, `!composition`, `!detail`, `!explore`, `!show`, `!quit`
 
 ### Command Line Options
 
@@ -290,6 +296,8 @@ saved preview a new reference.
     --linear          Use linear timestep schedule (see below)
     --power           Use power curve timestep schedule (see below)
     --power-alpha N   Set power schedule exponent (default: 2.0)
+    --composition     Favor four-step framing (Quality --steps 3, experimental)
+    --detail          Favor fine texture (Quality --steps 3, experimental)
     --base            Force base model mode (undistilled, CFG enabled)
 ```
 
@@ -508,6 +516,7 @@ make test-reference-cache  # Check pixel matching, eviction and ownership withou
 make test        # Compare with original-decoder references
 make test-quick  # Run only the quick 64x64 test
 make test-predictions  # Test all six FLUX.2 Euler samplers without weights
+make test-schedules    # Check three-step Quality presets without weights
 make test-taef2 MODEL_DIR=flux-klein-4b  # CPU encoder and decoder tests with TAEF2 installed
 ```
 
@@ -747,7 +756,8 @@ Image tokens are modulated by the timestep, text and reference tokens by timeste
 
 ## Timestep Schedules
 
-Each model family has its own default schedule. Alternative schedules (`--linear`, `--power`, `--sigmoid`, `--flowmatch`) are available for experimentation. Any schedule can be used with any model.
+Each model family has its own default schedule. The general alternatives
+(`--linear`, `--power`, `--sigmoid`, `--flowmatch`) work across models.
 
 ### Flux Distilled (4B / 9B)
 
@@ -755,6 +765,36 @@ Quality and the original distilled Klein models use four steps by default.
 For quicker drafts, try `--steps 2` or `--steps 3` with the default
 schedule. Fast uses a transformer distilled separately for one step.
 Setting `--steps 1` on Quality does not reproduce Fast.
+
+#### Three-step Quality presets
+
+Iris Lite Quality supports two experimental schedules with `--steps 3`.
+Choose one preset per run. Omit both for the usual three-step schedule.
+
+| Option | Use it to | What changes |
+|---|---|---|
+| `--composition` | Preview the framing of a four-step image with the same seed | Moves the second evaluation to the four-step schedule's second time |
+| `--detail` | Try stronger texture in a finished three-step image | Moves the last evaluation to the four-step schedule's last time |
+
+```bash
+./iris -d iris-lite-quality --steps 3 --composition -W 512 -H 512 \
+  -p "A red fox on a mossy log" --seed 4357 -o composition.png
+./iris -d iris-lite-quality --steps 3 --detail -W 512 -H 512 \
+  -p "A red fox on a mossy log" --seed 4357 -o detail.png
+```
+
+Both use three full transformer evaluations. In [four 512×512 trials](docs/mx330-baseline-and-setup.md#three-step-schedules-for-previews-and-finished-images),
+`--composition` tracked the four-step layout more closely. Faces and text
+can still change. `--detail` increased local contrast but sometimes added
+objects. The presets also apply to Quality edits, where visual fidelity
+is still untested. For previews during a four-step run, use
+[`--show-predictions` or `--save-predictions`](#saving-intermediate-images).
+A three-step output cannot be resumed as the fourth step.
+
+In C, set `params.num_steps = 3` and `params.schedule` to
+`IRIS_SCHEDULE_COMPOSITION` or `IRIS_SCHEDULE_DETAIL`.
+`iris_validate_schedule(ctx, &params)` returns zero for a compatible
+schedule. Generation checks this automatically.
 
 ### Flux Base (4B-base / 9B-base)
 

@@ -12,6 +12,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Two, three, and four denoising steps](#two-three-and-four-denoising-steps)
 - [Alternative Quality schedules at two and three steps](#alternative-quality-schedules-at-two-and-three-steps)
   - [Three-step schedules for previews and finished images](#three-step-schedules-for-previews-and-finished-images)
+  - [Quality preset integration](#quality-preset-integration)
 - [End-to-end baseline before compact checkpoints](#end-to-end-baseline-before-compact-checkpoints)
 - [One-step Klein on the MX330](#one-step-klein-on-the-mx330)
   - [RDM prompt and resolution checks](#rdm-prompt-and-resolution-checks)
@@ -329,6 +330,29 @@ timing differences between three-step variants are inconclusive.
 
 Scratch binary, prompts, patch, logs and images are in
 `~/iris-lite-laptop/validate.NH3HGW` on WSL.
+
+### Quality preset integration
+
+The [experimental presets](../README.md#three-step-quality-presets) use
+the current resolution's three- and four-step grids. `--composition`
+copies the second evaluation from four steps and `--detail` copies the
+last. Both require Quality and three steps. The shared FLUX.2 selector
+covers prompt input, saved embeddings, external noise and references.
+
+On the MX330 hybrid build, the café portrait (512×512, seed 2731,
+saved 128-row embedding, TAEF2) reproduced the validation PNGs byte
+for byte for both presets and the default three-step schedule.
+The first two saved composition predictions also matched those of the
+four-step control exactly. This verifies the common prefix. Resuming
+from an alternate schedule remains outside the CLI.
+
+`make test-schedules` checked grid selection at four token counts
+and rejected invalid preset combinations. CLI checks covered Fast,
+step counts, conflicting flags and interactive toggling. A 256×256
+interactive edit with `!detail` saved two predictions and the final
+image. Edit quality was not compared across schedules. All six
+prediction samplers and the three original checkpoint regression
+cases passed. Logs and outputs are in `~/iris-lite-laptop/presets.FDobsk`.
 
 ---
 

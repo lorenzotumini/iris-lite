@@ -83,6 +83,8 @@ enum {
     IRIS_SCHEDULE_POWER     = 2,
     IRIS_SCHEDULE_SIGMOID   = 3,  /* Flux shifted sigmoid */
     IRIS_SCHEDULE_FLOWMATCH = 4,  /* Z-Image FlowMatch Euler */
+    IRIS_SCHEDULE_COMPOSITION = 5, /* Quality, 3 steps: earlier second evaluation */
+    IRIS_SCHEDULE_DETAIL      = 6, /* Quality, 3 steps: later last evaluation */
 };
 
 typedef struct {
@@ -162,6 +164,11 @@ int iris_is_distilled(iris_ctx *ctx);
 
 /* One-step FLUX.2 Klein RDM (Iris Lite Fast). */
 int iris_is_rdm(iris_ctx *ctx);
+
+/* Check schedule compatibility before generation. The experimental Quality
+ * presets require num_steps = 3. Returns 0 on success, -1 with iris_get_error()
+ * on failure. Generation also performs this check. */
+int iris_validate_schedule(const iris_ctx *ctx, const iris_params *params);
 
 /*
  * Check if model is Z-Image (S3-DiT architecture).

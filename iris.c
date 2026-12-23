@@ -104,13 +104,24 @@ extern float *iris_sample_euler_zimage(void *transformer,
                                         const float *schedule, int num_steps,
                                         void (*progress_callback)(int step, int total));
 
-/* Return schedule for Flux models based on params.
- * Default is shifted sigmoid; overrides: linear, power, flowmatch. */
+/* Each Quality preset replaces one interior time on the three-step grid
+ * with the corresponding four-step time at the same resolution. */
 static float *iris_selected_schedule(const iris_params *p, int image_seq_len) {
     switch (p->schedule) {
     case IRIS_SCHEDULE_LINEAR:    return iris_schedule_linear(p->num_steps);
     case IRIS_SCHEDULE_POWER:     return iris_schedule_power(p->num_steps, p->power_alpha);
     case IRIS_SCHEDULE_FLOWMATCH: return iris_schedule_zimage(p->num_steps, image_seq_len);
+    case IRIS_SCHEDULE_COMPOSITION:
+    case IRIS_SCHEDULE_DETAIL: {
+        float *three = iris_schedule_flux(3, image_seq_len);
+        float *four = iris_schedule_flux(4, image_seq_len);
+        if (p->schedule == IRIS_SCHEDULE_COMPOSITION)
+            three[1] = four[1];
+        else
+            three[2] = four[3];
+        free(four);
+        return three;
+    }
     default:                      return iris_schedule_flux(p->num_steps, image_seq_len);
     }
 }
@@ -658,6 +669,20 @@ int iris_is_distilled(iris_ctx *ctx) {
 
 int iris_is_rdm(iris_ctx *ctx) {
     return ctx && ctx->is_rdm;
+}
+
+int iris_validate_schedule(const iris_ctx *ctx, const iris_params *params) {
+    if (!ctx) {
+        set_error("Invalid context");
+        return -1;
+    }
+    if (params && (params->schedule == IRIS_SCHEDULE_COMPOSITION ||
+                   params->schedule == IRIS_SCHEDULE_DETAIL) &&
+        (!ctx->is_quality || params->num_steps != 3)) {
+        set_error("Composition and detail schedules require Iris Lite Quality and exactly 3 steps.");
+        return -1;
+    }
+    return 0;
 }
 
 int iris_text_rows(iris_ctx *ctx) {
@@ -1347,6 +1372,8 @@ iris_image *iris_generate(iris_ctx *ctx, const char *prompt,
         return NULL;
     }
 
+    if (iris_validate_schedule(ctx, params) != 0) return NULL;
+
     /* Route to Z-Image / FLUX.3 pipelines if appropriate */
     if (ctx->is_zimage) {
         return iris_generate_zimage(ctx, prompt, params);
@@ -1481,7 +1508,7 @@ iris_image *iris_generate_with_embeddings(iris_ctx *ctx,
         set_error("Invalid context or embeddings");
         return NULL;
     }
-    if (!valid_rdm_context(ctx, text_seq)) return NULL;
+    if (iris_validate_schedule(ctx, params) != 0 || !valid_rdm_context(ctx, text_seq)) return NULL;
 
     if (ctx->is_zimage) {
         return iris_generate_zimage_with_embeddings(ctx, text_emb, text_seq, params);
@@ -1581,7 +1608,7 @@ iris_image *iris_generate_with_embeddings_and_noise(iris_ctx *ctx,
         set_error("Invalid context, embeddings, or noise");
         return NULL;
     }
-    if (!valid_rdm_context(ctx, text_seq)) return NULL;
+    if (iris_validate_schedule(ctx, params) != 0 || !valid_rdm_context(ctx, text_seq)) return NULL;
 
     if (ctx->is_zimage || ctx->is_flux3) {
         set_error("This model does not support the external embedding/noise "
@@ -1752,6 +1779,7 @@ iris_image *iris_img2img(iris_ctx *ctx, const char *prompt,
         set_error("Invalid parameters");
         return NULL;
     }
+    if (iris_validate_schedule(ctx, params) != 0) return NULL;
     if (ctx->is_zimage) {
         set_error("img2img is not supported for Z-Image");
         return NULL;
@@ -1952,6 +1980,7 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
         set_error("Invalid parameters");
         return NULL;
     }
+    if (iris_validate_schedule(ctx, params) != 0) return NULL;
     if (ctx->is_zimage) {
         set_error("multi-reference img2img is not supported for Z-Image");
         return NULL;
@@ -2327,10 +2356,7 @@ float *iris_denoise_step(iris_ctx *ctx, const float *z, float t,
 
 /* Debug function: img2img with external inputs from Python */
 iris_image *iris_img2img_debug_py(iris_ctx *ctx, const iris_params *params) {
-    if (!ctx) {
-        set_error("Invalid context");
-        return NULL;
-    }
+    if (iris_validate_schedule(ctx, params) != 0) return NULL;
 
     iris_params p;
     if (params) {

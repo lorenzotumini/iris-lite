@@ -231,7 +231,9 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "      --power           Use power curve timestep schedule (default alpha: 2.0)\n");
     fprintf(stderr, "      --power-alpha N   Set power schedule exponent (default: 2.0)\n");
     fprintf(stderr, "      --sigmoid         Use Flux shifted sigmoid schedule\n");
-    fprintf(stderr, "      --flowmatch       Use Z-Image FlowMatch Euler schedule\n\n");
+    fprintf(stderr, "      --flowmatch       Use Z-Image FlowMatch Euler schedule\n");
+    fprintf(stderr, "      --composition     Match four-step framing (Quality --steps 3, experimental)\n");
+    fprintf(stderr, "      --detail          Favor fine texture (Quality --steps 3, experimental)\n\n");
     fprintf(stderr, "Model options:\n");
     fprintf(stderr, "      --base            Force base model mode (undistilled, CFG enabled)\n\n");
     fprintf(stderr, "Reference images (img2img / multi-reference):\n");
@@ -308,6 +310,8 @@ int main(int argc, char *argv[]) {
         {"power-alpha",required_argument, 0, 257},
         {"sigmoid",    no_argument,       0, 260},
         {"flowmatch",  no_argument,       0, 261},
+        {"composition",no_argument,       0, 269},
+        {"detail",     no_argument,       0, 270},
         {"debug-py",   no_argument,       0, 'D'},
         {"no-license-info", no_argument, 0, 258},
         {"blas-threads",required_argument, 0, 259},
@@ -341,6 +345,7 @@ int main(int argc, char *argv[]) {
     };
 
     int width_set = 0, height_set = 0, steps_set = 0;
+    int preset = IRIS_SCHEDULE_DEFAULT;
     int use_mmap = 1;  /* mmap is default (fastest on MPS) */
     int show_image = 0;
     int previews = 0;
@@ -392,6 +397,16 @@ int main(int argc, char *argv[]) {
             case 257: params.power_alpha = atof(optarg); params.schedule = IRIS_SCHEDULE_POWER; break;
             case 260: params.schedule = IRIS_SCHEDULE_SIGMOID; break;
             case 261: params.schedule = IRIS_SCHEDULE_FLOWMATCH; break;
+            case 269:
+            case 270: {
+                int choice = opt == 269 ? IRIS_SCHEDULE_COMPOSITION : IRIS_SCHEDULE_DETAIL;
+                if (preset && preset != choice) {
+                    fprintf(stderr, "Error: Choose either --composition or --detail.\n");
+                    return 1;
+                }
+                preset = choice;
+                break;
+            }
             case 258: no_license_info = 1; break;
             case 'D': debug_py = 1; break;
             case 259: blas_threads = atoi(optarg); break;
@@ -506,6 +521,13 @@ int main(int argc, char *argv[]) {
     }
 
     /* Validate parameters */
+    if (preset) {
+        if (params.schedule != IRIS_SCHEDULE_DEFAULT) {
+            fprintf(stderr, "Error: --composition and --detail cannot be combined with another schedule.\n");
+            return 1;
+        }
+        params.schedule = preset;
+    }
     if (params.width < 64 || params.width > 4096) {
         fprintf(stderr, "Error: Width must be between 64 and 4096\n");
         return 1;
@@ -587,6 +609,12 @@ int main(int argc, char *argv[]) {
     if (params.guidance <= 0)
         params.guidance = iris_default_guidance(ctx);
 
+    if (iris_validate_schedule(ctx, &params) != 0) {
+        fprintf(stderr, "\nError: %s\n", iris_get_error());
+        iris_free(ctx);
+        return 1;
+    }
+
     double load_time = timer_end();
     LOG_NORMAL(" done (%.1fs)\n", load_time);
     LOG_NORMAL("Model: %s\n", iris_model_info(ctx));
@@ -594,6 +622,7 @@ int main(int argc, char *argv[]) {
     LOG_NORMAL("Decoder: %s\n", iris_decoder_name(ctx));
     LOG_VERBOSE("Size: %dx%d\n", params.width, params.height);
     LOG_VERBOSE("Steps: %d\n", params.num_steps);
+    if (preset) LOG_VERBOSE("Schedule: %s\n", preset == IRIS_SCHEDULE_COMPOSITION ? "composition" : "detail");
     if (iris_is_rdm(ctx) && params.num_steps != 1)
         fprintf(stderr, "Warning: Fast was trained for one step. Omit --steps for the recommended schedule.\n");
 
@@ -611,7 +640,7 @@ int main(int argc, char *argv[]) {
 
     /* Interactive mode: start REPL */
     if (interactive_mode) {
-        int rc = iris_cli_run(ctx, model_dir, previews);
+        int rc = iris_cli_run(ctx, model_dir, previews, &params);
         iris_free(ctx);
         return rc;
     }

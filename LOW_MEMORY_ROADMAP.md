@@ -25,6 +25,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
   - **TAEF2** is the default for compatible FLUX.2 models, with the original VAE as fallback. At 512×512 it saved about 10 s of decode time and lowered peak VRAM. A [first edit](docs/encoder-and-vae.md#taef2-encoder-trial) took 1.81 s to encode the reference versus 15.84 s with the original encoder. Z-Image and FLUX.3 keep their original VAEs. The hybrid build tiles 3×3 VAE convolutions on GPU unless `IRIS_CUDA_VAE=0`.
   - **Reference caching.** Interactive FLUX.2 edits reuse exact reference encodings across prompts. Up to four entries share 8 MiB of host memory. Library clients can opt in with `iris_set_reference_cache(ctx, 1)`.
   - **Predicted previews.** Multi-step FLUX.2 runs can [show or save clean predictions](README.md#saving-intermediate-images) independently of the ordinary step images. A per-context callback allows deferred decoding.
+  - **Three-step Quality presets.** [Optional experimental schedules](README.md#three-step-quality-presets) adjust a single evaluation for composition or detail. The CLI, interactive mode and library share the same resolution-dependent grids. Default schedules are unchanged.
 - **Host RAM reductions:**
   - Transformer page release after sampling (`madvise(MADV_DONTNEED)` on Linux), one-pass VAE scratch, and 32 MiB RGB convolution tiles (peak RSS 7.36 → 5.46 GiB).
   - Mapped shared transformer weights and 512-row tiled FP32 modulation (4-step 512×512 peak RSS 5.46 → **4.47 GiB** saved embedding, **4.50 GiB** fresh prompt; **~4.2 GiB** with TAEF2).
@@ -61,7 +62,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Research backlog
 
-- **Alternative sampling.** Keep the default schedule. [Four more subjects](docs/mx330-baseline-and-setup.md#three-step-schedules-for-previews-and-finished-images) supported moving the second evaluation earlier for a standalone three-step composition match. Check more faces and text before offering a preset. For previews that may continue, use the built-in predictions. A later last pass raised contrast but sometimes added an object. Check reduced step counts on edits. Compare progressive resolution (start at 384×384 and finish at 512×512) with native three-step generation and simple upscaling.
+- **Alternative sampling.** Broaden [three-step preset validation](docs/mx330-baseline-and-setup.md#three-step-schedules-for-previews-and-finished-images) to more faces, text and edits. For previews that may continue, use the built-in predictions. Compare progressive resolution (start at 384×384 and finish at 512×512) with native three-step generation and simple upscaling.
 - **Smaller networks and images.** Try generating at 384×384 and upscaling to 512×512. If TAEF2 loses important texture or lettering, compare [Black Forest Labs' small decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder) on saved latents. A distilled text encoder would need to reproduce the three Qwen3 hidden states used for 7,680-wide conditioning.
 - **Offload cutoffs.** Profile smaller projections separately. Treat Intel Iris Plus / DirectML as a separate backend investigation.
 

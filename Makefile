@@ -49,6 +49,7 @@ endif
 	@echo "  make test-compact - Check installed Quality and Fast models"
 	@echo "  make test-downloads - Test the downloaders offline (no weights needed)"
 	@echo "  make test-predictions - Check FLUX.2 preview math (no weights needed)"
+	@echo "  make test-schedules - Check Quality three-step schedules (no weights needed)"
 	@echo "  make iris-quantize - Build the FLUX.2 INT8 checkpoint and sidecar packer"
 	@echo "  make pngtest  - Compare PNG load on compressed image"
 	@echo "  make info     - Show build configuration"
@@ -193,7 +194,7 @@ test:
 test-quick:
 	@python3 run_test.py --flux-binary ./$(TARGET) --quick
 
-.PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions
+.PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions test-schedules
 QUALITY_DIR ?= iris-lite-quality
 FAST_DIR ?= iris-lite-fast
 test-compact:
@@ -210,6 +211,11 @@ test-predictions:
 test-reference-cache:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
 	$(CC) $(CFLAGS_BASE) -DGENERIC_BUILD -I. debug/test_reference_cache.c $(filter-out iris.c,$(SRCS)) $(LDFLAGS) -o "$$tmp/test"; \
+	"$$tmp/test"
+
+test-schedules:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
+	$(CC) $(CFLAGS_BASE) -DGENERIC_BUILD -I. debug/test_schedules.c $(filter-out iris.c,$(SRCS)) $(LDFLAGS) -o "$$tmp/test"; \
 	"$$tmp/test"
 
 MODEL_DIR ?= flux-klein-4b
