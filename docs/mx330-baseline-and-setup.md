@@ -10,6 +10,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [CUDA projection phase breakdown](#cuda-projection-phase-breakdown)
 - [Double-buffered weight upload (Dropped)](#double-buffered-weight-upload-dropped)
 - [Two, three, and four denoising steps](#two-three-and-four-denoising-steps)
+- [Alternative Quality schedules at two and three steps](#alternative-quality-schedules-at-two-and-three-steps)
 - [End-to-end baseline before compact checkpoints](#end-to-end-baseline-before-compact-checkpoints)
 - [One-step Klein on the MX330](#one-step-klein-on-the-mx330)
   - [RDM prompt and resolution checks](#rdm-prompt-and-resolution-checks)
@@ -191,6 +192,69 @@ Tested at 512×512 with 4 OpenBLAS threads, the default shifted schedule, and pr
 Across the three INT8 prompts, mean wall time fell **20.4%** at 3 steps (60.06 s) and **41.3%** at 2 steps (44.32 s), at identical sampled GPU peaks (599 MiB INT8, 655 MiB FP32) and RSS (7.88–8.24 GiB INT8, 10.08–10.94 GiB FP32). Bookshop `OPEN` text stayed legible at all counts; 2 steps softened fine detail and 3 steps is a candidate for faster generation (tested on one seed per prompt).
 
 Archive: `~/iris-lite-laptop/flux2-fewer-steps.oi2vJ5`.
+
+---
+
+## Alternative Quality schedules at two and three steps
+
+**Decision (2026-12-23).** Keep the default FLUX.2 schedule. Moving
+the second evaluation earlier brought both scenes closer to four-step
+output in pixel space, but introduced visible defects in the portrait
+at three steps and weakened the shop lettering at two.
+
+A scratch hybrid CUDA build of `4fe35de` changed only the interior
+times returned by `iris_schedule_flux`. Quality ran at 512×512 on the
+MX330 with four OpenBLAS threads, saved 128-row prompt embeddings and
+TAEF2. We used the [raincoat and shop prompts](#one-step-klein-on-the-mx330)
+with seeds 831 and 122. The four-step images and default three-step
+shop came from the [block reuse controls](block-residency-and-chaining.md#reusing-block-corrections-across-steps).
+The scratch build reproduced the default three-step portrait byte for byte.
+
+Euler sampling starts at t = 1 (noise) and finishes at 0. Higher times
+come earlier. Each step evaluates the whole transformer at its starting
+time. The four-step reference used 1 → 0.95808542 → 0.88398182 →
+0.71749657 → 0. The tables omit 1 and 0 and report mean absolute RGB
+difference from the four-step PNG on a 0–255 scale. A dash means untested.
+
+| Three steps | Second evaluation | Third evaluation | Portrait | Shop |
+|---|---:|---:|---:|---:|
+| Default | 0.93883032 | 0.79325998 | 22.08 | 23.62 |
+| Earlier second pass | 0.95808542 | 0.79325998 | 16.03 | 20.05 |
+| Halfway | 0.94846 | 0.79325998 | 18.94 | 20.43 |
+| Later last pass | 0.93883032 | 0.71749657 | 21.32 | 23.80 |
+| Omit the third of four evaluations | 0.95808542 | 0.71749657 | 18.17 | 23.76 |
+| Wider spacing | 0.91 | 0.68 | 27.08 | — |
+
+Using the four-step second evaluation alone produced the lowest error
+on both prompts. The shop kept a readable “BLOOM”, but one pupil in the
+portrait almost disappeared. A halfway adjustment partly restored it.
+Moving only the final evaluation changed coat texture and contrast with
+little effect on the overall error.
+
+| Two steps | Second evaluation | Portrait | Shop |
+|---|---:|---:|---:|
+| Default | 0.88543963 | 30.92 | 35.04 |
+| Earlier | 0.92 | 28.65 | 30.13 |
+| Last three-step time | 0.79325998 | 36.27 | — |
+| Last four-step time | 0.71749657 | 38.75 | — |
+
+At 0.92 the smile returned, but the first letter on the shop sign faded.
+Against the default **three-step** images, the two-step errors also fell
+from 23.31 to 20.15 for the portrait and 28.34 to 23.24 for the shop.
+Later second evaluations exaggerated the magenta light on the umbrella
+and softened the face.
+
+**Cost.** The new runs used one full CUDA chain per step, 363 MiB
+sampled peak VRAM and about 4.14 GiB peak RSS. Transformer pages were
+warm, WSL swap counters stayed flat and median active GPU clocks were
+1,708–1,733 MHz. Three steps took 15.70–16.45 s of denoising except
+for the halfway portrait (20.18 s). Two steps took 9.70–13.03 s.
+Average sampled GPU utilization fell to 62–63% on the slow halfway
+portrait and two-step shop runs. Each schedule ran once per tested scene.
+No speed advantage at a fixed step count can be inferred from these times.
+
+Scratch patch, PNGs, commands and measurements are in
+`~/iris-lite-laptop/grids.bYYp8S` on WSL.
 
 ---
 
