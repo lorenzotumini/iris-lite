@@ -33,6 +33,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Dropped or superseded
 
+- **Reusing block corrections across steps.** Reusing S3–S19 on steps 2 and 4 saved time over four full steps. Three full steps were faster on both prompts and stayed closer to the original images at 14 MiB less sampled peak VRAM. [Comparison with matched skips](docs/block-residency-and-chaining.md#reusing-block-corrections-across-steps)
 - **Selective block skipping.** At roughly three-step runtime, four steps with 28 block calls removed distorted a portrait and shop sign. Keep all blocks and use `--steps 3` for faster Quality generation. [Profile and comparison](docs/block-residency-and-chaining.md#selective-block-skipping)
 - **Chaining double blocks.** The estimated four-step saving was 0.24 s in FP32 and 0.44 s in INT8. Keep activations on CUDA within each double block and hand off to the host between blocks. [Trial](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks)
 - **Mixed Q5_K / Q6_K MLPs.** Splitting single-block inputs cost about 3.85 s over four steps. Keeping those inputs fused in INT8 with Q5_K double MLPs and Q6_K Qwen3 gave an estimated 6.48 GiB model, no clear speed gain and worse geometry on one seed. Keep the shipped INT8 recipe. [Calibration](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights) · [Combined runs](docs/quantization.md#fused-int8-single-blocks-with-q5_k-double-blocks-and-q6_k-qwen3)

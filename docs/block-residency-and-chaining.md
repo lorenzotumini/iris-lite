@@ -19,6 +19,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Host RAM during denoising](#host-ram-during-denoising)
 - [Dropped and superseded transformer trials](#dropped-and-superseded-transformer-trials)
   - [Selective block skipping](#selective-block-skipping)
+  - [Reusing block corrections across steps](#reusing-block-corrections-across-steps)
 
 ---
 
@@ -1034,6 +1035,74 @@ other skip schedules, trained pruning or reuse of earlier block outputs.
 
 Scratch patch, measurements, commands and images are in
 `~/iris-lite-laptop/skip.pf7rSX` on WSL.
+
+### Reusing block corrections across steps
+
+**Decision (2026-12-23).** Keep `--steps 3` as the faster Quality option.
+Reusing earlier work preserved the portrait where skipping the same
+blocks destroyed it. Three full passes were faster in both spot checks,
+used less VRAM and stayed closer to the four-step images.
+
+We repeated the [block skipping setup](#selective-block-skipping) in a
+scratch build of `d0d3af9`. We profiled the portrait, selected a schedule
+and tested it unchanged on the shop. The profile and both pairs of
+three- and four-step controls reproduced their archived PNGs exactly.
+
+**What carries over?** For each block we recorded its correction
+Δ = output − input on each of four full passes. We measured image and
+text tokens separately. The table shows image-token error
+`‖Δprevious − Δcurrent‖₂ / ‖Δcurrent‖₂`. Zero means exact reuse.
+At 100%, the local error is as large as omitting the correction entirely.
+The profile includes extra CUDA readbacks and is excluded from timings.
+
+| Block or range | 1 → 2 | 2 → 3 | 3 → 4 |
+|---|---:|---:|---:|
+| D4 | 33% | 49% | 32% |
+| S9 | 95% | 107% | 91% |
+| S19 | 53% | 68% | 62% |
+| S3–S19 combined | 74% | 78% | 64% |
+
+D4 had the lowest individual image error on all three transitions.
+Its consecutive corrections had cosine similarity of 0.94–0.96, yet
+reusing just D4 changed the face and the grip on the umbrella. S9 made
+one of the smallest updates in the earlier trial, but that update was
+hard to predict from the previous step.
+
+**Timed runs.** Steps 1 and 3 saved the correction. Steps 2 and 4 added
+it to the new input in place of running those blocks. To approach the
+cost of three steps, we cached the output of S19 minus the input to S3
+as one FP32 tensor on CUDA. This removed 34 single-block calls, leaving
+46 single and 20 double calls with one CUDA chain per step. The matched
+skip control removed the same calls and added nothing.
+
+| Schedule | Portrait denoise (s) | Portrait RGB MAE | Shop denoise (s) | Shop RGB MAE |
+|---|---:|---:|---:|---:|
+| Four full steps | 21.80 | 0 | 20.58 | 0 |
+| Three full steps | 14.71 | 22.08 | 15.61 | 23.62 |
+| Reuse S3–S19 | 16.06 | 30.06 | 16.90 | 33.76 |
+| Reuse S3–S19 × 0.72 | 16.65 | 29.86 | — | — |
+| Skip S3–S19 | 16.53 | 72.88 | — | — |
+| Reuse D4 only | 19.66 | 24.09 | — | — |
+
+RGB MAE measures distance from the four-step pixels on a 0–255 scale.
+With reuse, the portrait and umbrella remained recognizable and the
+shop retained its layout, though the lettering was less clear than at
+three steps. Skipping alone produced a texture with no recognizable
+portrait. The best scalar fits to the S3–S19 image corrections on the
+original trajectory were 0.735 and 0.703 for steps 2 and 4. Applying
+0.72 to the whole cached tensor softened the portrait with little change
+in pixel error.
+
+The single-block cache used 13.5 MiB (1,152 × 3,072 FP32 values).
+Sampled peak VRAM rose from 363 to 377 MiB with host RSS near 4.14 GiB.
+D4 used a host buffer of the same size, reaching 4.15 GiB RSS at
+363 MiB VRAM. All transformer pages were warm, WSL swap counters stayed
+flat and median active GPU clocks were 1,708–1,721 MHz. One timing per
+case limits conclusions about small differences. These results cover
+two prompts and this four-step schedule.
+
+Scratch sources, commands, profiles and images are in
+`~/iris-lite-laptop/reuse.7dvoBw` on WSL.
 
 ### Chained FP32 double-block MLPs (Superseded)
 
