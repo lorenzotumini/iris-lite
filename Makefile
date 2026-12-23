@@ -48,6 +48,7 @@ endif
 	@echo "  make test     - Run inference test"
 	@echo "  make test-compact - Check installed Quality and Fast models"
 	@echo "  make test-downloads - Test the downloaders offline (no weights needed)"
+	@echo "  make test-predictions - Check FLUX.2 preview math (no weights needed)"
 	@echo "  make iris-quantize - Build the FLUX.2 INT8 checkpoint and sidecar packer"
 	@echo "  make pngtest  - Compare PNG load on compressed image"
 	@echo "  make info     - Show build configuration"
@@ -192,7 +193,7 @@ test:
 test-quick:
 	@python3 run_test.py --flux-binary ./$(TARGET) --quick
 
-.PHONY: test-compact test-downloads test-taef2 test-reference-cache
+.PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions
 QUALITY_DIR ?= iris-lite-quality
 FAST_DIR ?= iris-lite-fast
 test-compact:
@@ -200,6 +201,11 @@ test-compact:
 
 test-downloads:
 	@python3 debug/test_download.py
+
+test-predictions:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
+	$(CC) $(CFLAGS_BASE) -DGENERIC_BUILD -I. debug/test_predictions.c $(filter-out iris_sample.c,$(SRCS)) $(LDFLAGS) -o "$$tmp/test"; \
+	"$$tmp/test"
 
 test-reference-cache:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
@@ -253,7 +259,7 @@ endif
 # =============================================================================
 # Dependencies
 # =============================================================================
-iris.o: iris.c iris.h iris_kernels.h iris_safetensors.h iris_qwen3.h
+iris.o: iris.c iris.h iris_sample.h iris_kernels.h iris_safetensors.h iris_qwen3.h
 iris_kernels.o: iris_kernels.c iris_kernels.h iris_cuda_offload.h
 iris_tokenizer.o: iris_tokenizer.c iris.h
 iris_vae.o: iris_vae.c iris.h iris_kernels.h iris_taef2.h
@@ -262,7 +268,7 @@ iris_vae.mps.o iris_taef2.mps.o: iris_taef2.h
 iris_transformer_flux.o: iris_transformer_flux.c iris.h iris_kernels.h iris_safetensors.h iris_dev.h iris_cuda_offload.h
 iris_transformer_zimage.o: iris_transformer_zimage.c iris.h iris_kernels.h iris_safetensors.h iris_dev.h
 iris_transformer_flux3.o: iris_transformer_flux3.c iris.h iris_kernels.h iris_safetensors.h iris_dev.h
-iris_sample.o: iris_sample.c iris.h iris_kernels.h
+iris_sample.o: iris_sample.c iris.h iris_sample.h iris_kernels.h
 iris_image.o: iris_image.c iris.h
 iris_safetensors.o: iris_safetensors.c iris_safetensors.h
 iris_qwen3.o: iris_qwen3.c iris_qwen3.h iris_safetensors.h iris_cuda_offload.h

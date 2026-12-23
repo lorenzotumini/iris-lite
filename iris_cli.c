@@ -16,7 +16,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 
-#include "iris.h"
+#include "iris_cli.h"
 #include "iris_kernels.h"
 #include "embcache.h"
 #include "linenoise.h"
@@ -64,7 +64,8 @@ typedef struct {
     float power_alpha;
     int image_count;
     int show_enabled;
-    int show_steps_enabled;
+    int previews;
+    int preview_count;
     int open_enabled;
     /* Reference tracking (dynamic array, never forgets) */
     cli_ref *refs;               /* Dynamic array of references */
@@ -241,10 +242,111 @@ static void get_image_path(char *buf, size_t size) {
  * Image Display
  * ====================================================================== */
 
+/* Both CLI modes use the same output naming and decode each requested
+ * image once, even when it is displayed and saved together. */
+static struct {
+    iris_ctx *ctx;
+    int flags, quiet, error;
+    int64_t seed;
+    char stem[CLI_MAX_PATH];
+} preview;
+
+int iris_cli_check_previews(iris_ctx *ctx, int *flags) {
+    if ((*flags & (IRIS_SHOW_PREDICTIONS | IRIS_SAVE_PREDICTIONS)) &&
+        (iris_is_zimage(ctx) || iris_is_flux3(ctx) || iris_is_rdm(ctx))) {
+        fprintf(stderr, "Error: predicted previews require a multi-step FLUX.2 model\n");
+        return -1;
+    }
+    cli_term_proto = detect_terminal_graphics();
+    if ((*flags & (IRIS_SHOW_STEPS | IRIS_SHOW_PREDICTIONS)) &&
+        cli_term_proto == TERM_PROTO_NONE) {
+        fprintf(stderr, "Warning: preview display requires a graphics terminal. "
+                        "Use --save-steps or --save-predictions to write PNGs.\n");
+        *flags &= ~(IRIS_SHOW_STEPS | IRIS_SHOW_PREDICTIONS);
+    }
+    return 0;
+}
+
+static void output_preview(const iris_image *img, int step, int prediction) {
+    const char *kind = prediction ? "prediction" : "step";
+    if (!img) {
+        fprintf(stderr, "\nError: could not decode %s %d\n", kind, step);
+        preview.error = 1;
+        return;
+    }
+    if (preview.flags & (prediction ? IRIS_SAVE_PREDICTIONS : IRIS_SAVE_STEPS)) {
+        char path[CLI_MAX_PATH + 32];
+        snprintf(path, sizeof(path), "%s-%s-%d.png", preview.stem, kind, step);
+        if (iris_image_save_with_seed(img, path, preview.seed) != 0) {
+            fprintf(stderr, "\nError: cannot save %s\n", path);
+            preview.error = 1;
+        } else if (!preview.quiet) {
+            fprintf(stderr, "\nSaved %s\n", path);
+        }
+    }
+    if (preview.flags & (prediction ? IRIS_SHOW_PREDICTIONS : IRIS_SHOW_STEPS)) {
+        fprintf(stderr, "\n[%s %d]\n", prediction ? "Prediction" : "Step", step);
+        terminal_display_image(img, cli_term_proto);
+    }
+}
+
 static void cli_step_image_cb(int step, int total, const iris_image *img) {
     (void)total;
-    fprintf(stderr, "\n[Step %d]\n", step);
-    terminal_display_image(img, cli_term_proto);
+    output_preview(img, step, 0);
+}
+
+static void cli_prediction_cb(int step, int total, const float *latent,
+                              int h, int w, void *user) {
+    (void)total;
+    iris_image *img = iris_decode_latent(user, latent, h, w);
+    output_preview(img, step, 1);
+    iris_image_free(img);
+}
+
+void iris_cli_start_previews(iris_ctx *ctx, int flags, const char *output,
+                             int64_t seed, int steps, int quiet) {
+    memset(&preview, 0, sizeof(preview));
+    if (!flags) return;
+    if (steps == 1) {
+        fprintf(stderr, "Warning: a single step has no intermediate previews\n");
+        return;
+    }
+    preview.ctx = ctx;
+    preview.flags = flags;
+    preview.seed = seed;
+    preview.quiet = quiet;
+    if (flags & (IRIS_SAVE_STEPS | IRIS_SAVE_PREDICTIONS)) {
+        if (output) {
+            const char *name = strrchr(output, '/');
+            name = name ? name + 1 : output;
+            const char *ext = strrchr(name, '.');
+            size_t n = ext && ext != name ? (size_t)(ext - output) : strlen(output);
+            if (n >= sizeof(preview.stem)) {
+                fprintf(stderr, "Error: preview path too long\n");
+                preview.error = 1;
+                return;
+            }
+            memcpy(preview.stem, output, n);
+        } else {
+            /* The session directory has a unique name. Keep the files in
+             * the working directory, outside the temporary reference list. */
+            snprintf(preview.stem, sizeof(preview.stem), "%s-%04d",
+                     strrchr(state.tmpdir, '/') + 1, ++state.preview_count);
+        }
+    }
+    if (flags & (IRIS_SHOW_STEPS | IRIS_SAVE_STEPS))
+        iris_set_step_image_callback(ctx, cli_step_image_cb);
+    if (flags & (IRIS_SHOW_PREDICTIONS | IRIS_SAVE_PREDICTIONS))
+        iris_set_prediction_callback(ctx, cli_prediction_cb, ctx);
+}
+
+int iris_cli_end_previews(void) {
+    if (preview.ctx) {
+        iris_set_step_image_callback(preview.ctx, NULL);
+        iris_set_prediction_callback(preview.ctx, NULL, NULL);
+        preview.ctx = NULL;
+    }
+    return preview.error;
 }
 
 static void display_image(const char *path) {
@@ -407,8 +509,7 @@ static int generate_image(const char *prompt, const char *ref_image,
     /* Set up progress callbacks */
     cli_prepare_next_generation();
     cli_progress_start();
-    if (state.show_steps_enabled)
-        iris_set_step_image_callback(state.ctx, cli_step_image_cb);
+    iris_cli_start_previews(state.ctx, state.previews, NULL, actual_seed, state.steps, 0);
 
     /* Generate */
     iris_image *img = NULL;
@@ -447,7 +548,7 @@ static int generate_image(const char *prompt, const char *ref_image,
     }
 
     cli_progress_end();
-    iris_set_step_image_callback(state.ctx, NULL);
+    iris_cli_end_previews();
     if (ref) iris_image_free(ref);
 
     /* End timing */
@@ -529,8 +630,7 @@ static int generate_multiref(const char *prompt, const char **ref_paths, int num
 
     cli_prepare_next_generation();
     cli_progress_start();
-    if (state.show_steps_enabled)
-        iris_set_step_image_callback(state.ctx, cli_step_image_cb);
+    iris_cli_start_previews(state.ctx, state.previews, NULL, actual_seed, state.steps, 0);
 
     iris_image *img = iris_multiref(state.ctx, prompt,
                                      (const iris_image **)refs, num_refs, &params);
@@ -542,7 +642,7 @@ static int generate_multiref(const char *prompt, const char **ref_paths, int num
     free(refs);
 
     cli_progress_end();
-    iris_set_step_image_callback(state.ctx, NULL);
+    iris_cli_end_previews();
 
     /* End timing */
     clock_gettime(CLOCK_MONOTONIC, &end_time);
@@ -595,6 +695,9 @@ static void cmd_help(void) {
     printf("  !explore <n> <prompt> Generate n thumbnail variations\n");
     printf("  !show                 Toggle terminal display\n");
     printf("  !show-steps           Toggle showing each denoising step\n");
+    printf("  !show-predictions     Toggle FLUX.2 clean predictions\n");
+    printf("  !save-steps           Toggle saving intermediate step PNGs here\n");
+    printf("  !save-predictions     Toggle saving FLUX.2 predictions here\n");
     printf("  !zoom <n>             Set display zoom (default: 2 for Retina)\n");
     printf("  !open                 Toggle auto-open (macOS)\n");
     printf("  !quit                 Exit\n");
@@ -833,7 +936,9 @@ static void cmd_explore(char *arg) {
             fflush(stdout);
 
             cli_prepare_next_generation();
+            iris_cli_start_previews(state.ctx, state.previews, NULL, seed, state.steps, 0);
             iris_image *img = iris_generate(state.ctx, prompt, &params);
+            iris_cli_end_previews();
             if (img) {
                 terminal_display_image(img, cli_term_proto);
                 iris_image_free(img);
@@ -859,8 +964,10 @@ static void cmd_explore(char *arg) {
             fflush(stdout);
 
             cli_prepare_next_generation();
+            iris_cli_start_previews(state.ctx, state.previews, NULL, seed, state.steps, 0);
             iris_image *img = iris_generate_with_embeddings(state.ctx, embeddings,
                                                              seq_len, &params);
+            iris_cli_end_previews();
             if (img) {
                 terminal_display_image(img, cli_term_proto);
                 iris_image_free(img);
@@ -882,14 +989,11 @@ static void cmd_show(void) {
     printf("Display: %s\n", state.show_enabled ? "ON" : "OFF");
 }
 
-static void cmd_show_steps(void) {
-    if (cli_term_proto == TERM_PROTO_NONE) {
-        fprintf(stderr, "Error: show-steps requires a supported terminal "
-                        "(Kitty, Ghostty, iTerm2, or Konsole)\n");
-        return;
-    }
-    state.show_steps_enabled = !state.show_steps_enabled;
-    printf("Show steps: %s\n", state.show_steps_enabled ? "ON" : "OFF");
+static void toggle_preview(int flag, const char *label) {
+    int flags = state.previews ^ flag;
+    if (iris_cli_check_previews(state.ctx, &flags) != 0) return;
+    state.previews = flags;
+    printf("%s: %s\n", label, flags & flag ? "ON" : "OFF");
 }
 
 static void cmd_zoom(char *arg) {
@@ -923,6 +1027,10 @@ static int process_command(char *line) {
 
     if (starts_with_ci(cmd, "help")) {
         cmd_help();
+    } else if (starts_with_ci(cmd, "save-predictions")) {
+        toggle_preview(IRIS_SAVE_PREDICTIONS, "Save predictions");
+    } else if (starts_with_ci(cmd, "save-steps")) {
+        toggle_preview(IRIS_SAVE_STEPS, "Save steps");
     } else if (starts_with_ci(cmd, "save")) {
         cmd_save(cmd + 4);
     } else if (starts_with_ci(cmd, "load")) {
@@ -962,7 +1070,9 @@ static int process_command(char *line) {
         cmd_explore(cmd + 7);
     } else if (starts_with_ci(cmd, "show-steps") ||
                starts_with_ci(cmd, "showsteps")) {
-        cmd_show_steps();
+        toggle_preview(IRIS_SHOW_STEPS, "Show steps");
+    } else if (starts_with_ci(cmd, "show-predictions")) {
+        toggle_preview(IRIS_SHOW_PREDICTIONS, "Show predictions");
     } else if (starts_with_ci(cmd, "show") &&
                (cmd[4] == '\0' || isspace((unsigned char)cmd[4]))) {
         cmd_show();
@@ -1089,10 +1199,11 @@ static void print_banner(void) {
            state.seed < 0 ? "random" : "fixed");
 }
 
-int iris_cli_run(iris_ctx *ctx, const char *model_dir) {
+int iris_cli_run(iris_ctx *ctx, const char *model_dir, int previews) {
     /* Initialize state */
     memset(&state, 0, sizeof(state));
     state.ctx = ctx;
+    state.previews = previews;
     strncpy(state.model_dir, model_dir, sizeof(state.model_dir) - 1);
     state.width = iris_is_rdm(ctx) ? IRIS_RDM_SIZE : CLI_DEFAULT_WIDTH;
     state.height = iris_is_rdm(ctx) ? IRIS_RDM_SIZE : CLI_DEFAULT_HEIGHT;

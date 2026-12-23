@@ -325,6 +325,15 @@ const char *iris_get_error(void);
 typedef void (*iris_step_image_cb_t)(int step, int total, const iris_image *img);
 void iris_set_step_image_callback(iris_ctx *ctx, iris_step_image_cb_t callback);
 
+/* FLUX.2 clean predictions before the final step. Steps are one-based.
+ * The borrowed FP32 latent [1, IRIS_LATENT_CHANNELS, h, w] is valid only
+ * during the callback. Copy it to retain it, or use iris_decode_latent().
+ * No image is decoded automatically. Pass NULL to disable. Returns -1 for
+ * unsupported models. One-step runs produce no intermediate predictions. */
+typedef void (*iris_prediction_cb_t)(int step, int total, const float *latent,
+                                     int h, int w, void *user);
+int iris_set_prediction_callback(iris_ctx *ctx, iris_prediction_cb_t callback, void *user);
+
 /* ========================================================================
  * Advanced / Low-level API
  * ======================================================================== */

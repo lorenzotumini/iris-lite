@@ -6,6 +6,7 @@
  */
 
 #include "iris.h"
+#include "iris_sample.h"
 #if defined(IRIS_DEV) && !defined(USE_METAL)
 #include "iris_dev.h"
 #endif
@@ -65,58 +66,6 @@ extern float *iris_transformer_forward_flux(iris_transformer_flux_t *tf,
                                         const float *txt_emb, int txt_seq,
                                         float timestep);
 
-extern float *iris_sample_euler_flux(void *transformer, void *text_encoder,
-                                float *z, int batch, int channels, int h, int w,
-                                const float *text_emb, int text_seq,
-                                const float *schedule, int num_steps,
-                                void (*progress_callback)(int step, int total));
-extern float *iris_sample_euler_refs_flux(void *transformer, void *text_encoder,
-                                          float *z, int batch, int channels, int h, int w,
-                                          const float *ref_latent, int ref_h, int ref_w,
-                                          int t_offset,
-                                          const float *text_emb, int text_seq,
-                                          const float *schedule, int num_steps,
-                                          void (*progress_callback)(int step, int total));
-
-/* Multi-reference support */
-typedef struct {
-    const float *latent;
-    int h, w;
-    int t_offset;
-} iris_ref_t;
-
-extern float *iris_sample_euler_multirefs_flux(void *transformer, void *text_encoder,
-                                                float *z, int batch, int channels, int h, int w,
-                                                const iris_ref_t *refs, int num_refs,
-                                                const float *text_emb, int text_seq,
-                                                const float *schedule, int num_steps,
-                                                void (*progress_callback)(int step, int total));
-
-/* CFG sampling (for base model) */
-extern float *iris_sample_euler_cfg_flux(void *transformer, void *text_encoder,
-                                     float *z, int batch, int channels, int h, int w,
-                                     const float *text_emb_cond, int text_seq_cond,
-                                     const float *text_emb_uncond, int text_seq_uncond,
-                                     float guidance_scale,
-                                     const float *schedule, int num_steps,
-                                     void (*progress_callback)(int step, int total));
-extern float *iris_sample_euler_cfg_refs_flux(void *transformer, void *text_encoder,
-                                               float *z, int batch, int channels, int h, int w,
-                                               const float *ref_latent, int ref_h, int ref_w,
-                                               int t_offset,
-                                               const float *text_emb_cond, int text_seq_cond,
-                                               const float *text_emb_uncond, int text_seq_uncond,
-                                               float guidance_scale,
-                                               const float *schedule, int num_steps,
-                                               void (*progress_callback)(int step, int total));
-extern float *iris_sample_euler_cfg_multirefs_flux(void *transformer, void *text_encoder,
-                                                     float *z, int batch, int channels, int h, int w,
-                                                     const iris_ref_t *refs, int num_refs,
-                                                     const float *text_emb_cond, int text_seq_cond,
-                                                     const float *text_emb_uncond, int text_seq_uncond,
-                                                     float guidance_scale,
-                                                     const float *schedule, int num_steps,
-                                                     void (*progress_callback)(int step, int total));
 
 extern float *iris_schedule_linear(int num_steps);
 extern float *iris_schedule_power(int num_steps, float alpha);
@@ -216,6 +165,7 @@ struct iris_ctx {
     iris_vae_t *vae;
     iris_encoder encoder;
     iris_decoder decoder;
+    iris_prediction_sink predictions;
     iris_transformer_flux_t *transformer;
     zi_transformer_t *zi_transformer;
     iris_transformer_flux3_t *flux3_transformer;
@@ -269,14 +219,24 @@ const char *iris_get_error(void) {
     return g_error_msg;
 }
 
-void iris_set_step_image_callback(iris_ctx *ctx, iris_step_image_cb_t callback) {
-    iris_step_image_callback = callback;
-    iris_step_image_vae = callback ? ctx->vae : NULL;
-}
-
 static void set_error(const char *msg) {
     strncpy(g_error_msg, msg, sizeof(g_error_msg) - 1);
     g_error_msg[sizeof(g_error_msg) - 1] = '\0';
+}
+
+int iris_set_prediction_callback(iris_ctx *ctx, iris_prediction_cb_t callback, void *user) {
+    if (!ctx || (callback && (ctx->is_zimage || ctx->is_flux3 || ctx->is_rdm))) {
+        set_error("Predicted previews require a multi-step FLUX.2 model");
+        return -1;
+    }
+    ctx->predictions.callback = callback;
+    ctx->predictions.user = callback ? user : NULL;
+    return 0;
+}
+
+void iris_set_step_image_callback(iris_ctx *ctx, iris_step_image_cb_t callback) {
+    iris_step_image_callback = callback;
+    iris_step_image_vae = callback ? ctx->vae : NULL;
 }
 
 /* ========================================================================
@@ -1464,7 +1424,7 @@ iris_image *iris_generate(iris_ctx *ctx, const char *prompt,
     float *latent;
     if (ctx->is_distilled) {
         latent = iris_sample_euler_flux(
-            ctx->transformer, ctx->qwen3_encoder,
+            ctx->transformer, &ctx->predictions,
             z, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
             text_emb, text_seq,
             schedule, p.num_steps,
@@ -1472,7 +1432,7 @@ iris_image *iris_generate(iris_ctx *ctx, const char *prompt,
         );
     } else {
         latent = iris_sample_euler_cfg_flux(
-            ctx->transformer, ctx->qwen3_encoder,
+            ctx->transformer, &ctx->predictions,
             z, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
             text_emb, text_seq,
             text_emb_uncond, text_seq_uncond,
@@ -1581,7 +1541,7 @@ iris_image *iris_generate_with_embeddings(iris_ctx *ctx,
     /* Sample - note: pre-computed embeddings only support distilled path.
      * CFG requires two embeddings which the caller doesn't provide. */
     float *latent = iris_sample_euler_flux(
-        ctx->transformer, ctx->qwen3_encoder,
+        ctx->transformer, &ctx->predictions,
         z, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
         text_emb, text_seq,
         schedule, p.num_steps,
@@ -1678,7 +1638,7 @@ iris_image *iris_generate_with_embeddings_and_noise(iris_ctx *ctx,
 
     /* Sample */
     float *latent = iris_sample_euler_flux(
-        ctx->transformer, ctx->qwen3_encoder,
+        ctx->transformer, &ctx->predictions,
         z, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
         text_emb, text_seq,
         schedule, p.num_steps,
@@ -1931,7 +1891,7 @@ iris_image *iris_img2img(iris_ctx *ctx, const char *prompt,
     float *latent;
     if (ctx->is_distilled) {
         latent = iris_sample_euler_refs_flux(
-            ctx->transformer, ctx->qwen3_encoder,
+            ctx->transformer, &ctx->predictions,
             z, 1, IRIS_LATENT_CHANNELS, out_lat_h, out_lat_w,
             img_latent, latent_h, latent_w,
             t_offset,
@@ -1941,7 +1901,7 @@ iris_image *iris_img2img(iris_ctx *ctx, const char *prompt,
         );
     } else {
         latent = iris_sample_euler_cfg_refs_flux(
-            ctx->transformer, ctx->qwen3_encoder,
+            ctx->transformer, &ctx->predictions,
             z, 1, IRIS_LATENT_CHANNELS, out_lat_h, out_lat_w,
             img_latent, latent_h, latent_w,
             t_offset,
@@ -2164,7 +2124,7 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
     float *latent;
     if (ctx->is_distilled) {
         latent = iris_sample_euler_multirefs_flux(
-            ctx->transformer, ctx->qwen3_encoder,
+            ctx->transformer, &ctx->predictions,
             z, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
             ref_latents, num_refs,
             text_emb, text_seq,
@@ -2173,7 +2133,7 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
         );
     } else {
         latent = iris_sample_euler_cfg_multirefs_flux(
-            ctx->transformer, ctx->qwen3_encoder,
+            ctx->transformer, &ctx->predictions,
             z, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
             ref_latents, num_refs,
             text_emb, text_seq,
@@ -2444,7 +2404,7 @@ iris_image *iris_img2img_debug_py(iris_ctx *ctx, const iris_params *params) {
 
     /* Sample with refs */
     float *latent = iris_sample_euler_refs_flux(
-        ctx->transformer, NULL,
+        ctx->transformer, &ctx->predictions,
         noise, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
         ref_latent, latent_h, latent_w,
         10,  /* t_offset */

@@ -7,10 +7,22 @@
 
 #include "iris.h"
 
+enum {
+    IRIS_SHOW_STEPS = 1,
+    IRIS_SAVE_STEPS = 2,
+    IRIS_SHOW_PREDICTIONS = 4,
+    IRIS_SAVE_PREDICTIONS = 8
+};
+
+int iris_cli_check_previews(iris_ctx *ctx, int *flags);
+void iris_cli_start_previews(iris_ctx *ctx, int flags, const char *output,
+                             int64_t seed, int steps, int quiet);
+int iris_cli_end_previews(void);
+
 /*
  * Run the interactive CLI. Called when iris is invoked without a prompt.
  * Returns 0 on success, non-zero on error.
  */
-int iris_cli_run(iris_ctx *ctx, const char *model_dir);
+int iris_cli_run(iris_ctx *ctx, const char *model_dir, int previews);
 
 #endif /* IRIS_CLI_H */

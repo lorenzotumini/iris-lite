@@ -6,6 +6,7 @@
  */
 
 #include "iris.h"
+#include "iris_sample.h"
 #include "iris_kernels.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -243,7 +244,7 @@ float *iris_schedule_flux3(int num_steps) {
  * z_next = z_t + (t_next - t_curr) * v(z_t, t_curr)
  *
  * Where v is the velocity predicted by the model.
- * In rectified flow: v = (z_data - z_noise) at timestep t
+ * For the noise-at-t=1 convention, the predicted endpoint is z_t - t * v.
  */
 
 typedef struct iris_transformer_flux iris_transformer_flux_t;
@@ -273,12 +274,6 @@ extern float *iris_transformer_forward_refs_flux(iris_transformer_flux_t *tf,
                                                  const float *txt_emb, int txt_seq,
                                                  float timestep);
 
-/* Forward declaration for multi-reference conditioning */
-typedef struct {
-    const float *latent;  /* Reference latent in NCHW format */
-    int h, w;             /* Latent dimensions */
-    int t_offset;         /* RoPE T coordinate (10, 20, 30, ...) */
-} iris_ref_t;
 
 extern float *iris_transformer_forward_multirefs_flux(iris_transformer_flux_t *tf,
                                                        const float *img_latent, int img_h, int img_w,
@@ -291,17 +286,31 @@ extern iris_image *iris_vae_decode(iris_vae_t *vae, const float *latent,
                                    int batch, int latent_h, int latent_w);
 extern void iris_image_free(iris_image *img);
 
+/* All six FLUX.2 samplers use the same velocity for the Euler update
+ * and the optional clean prediction. Reuse the spent velocity buffer
+ * for the callback, keeping the sampler's latent private. */
+static void euler_step_flux(float *z, float *cond, const float *uncond, float guidance,
+                            int n, int h, int w, float t, float dt, int step, int total,
+                            const iris_prediction_sink *sink) {
+    int predict = sink && sink->callback && step < total;
+    for (int i = 0; i < n; i++) {
+        float v = uncond ? uncond[i] + guidance * (cond[i] - uncond[i]) : cond[i];
+        if (predict) cond[i] = z[i] - t * v;
+        z[i] += dt * v;
+    }
+    if (predict) sink->callback(step, total, cond, h, w, sink->user);
+}
+
 /* Euler ODE sampler for Flux distilled models (txt2img). Iterates
  * z_{n+1} = z_n + dt * v(z_n, t) where v is the velocity predicted by
  * the transformer. The schedule provides sigma values from 1 to 0;
  * the timestep passed to the transformer equals sigma, which it scales
  * internally by 1000 for the sinusoidal embedding. */
-float *iris_sample_euler_flux(void *transformer, void *text_encoder,
+float *iris_sample_euler_flux(void *transformer, const iris_prediction_sink *predictions,
                          float *z, int batch, int channels, int h, int w,
                          const float *text_emb, int text_seq,
                          const float *schedule, int num_steps,
                          void (*progress_callback)(int step, int total)) {
-    (void)text_encoder;  /* Reserved for future use */
     iris_transformer_flux_t *tf = (iris_transformer_flux_t *)transformer;
     int latent_size = batch * channels * h * w;
 
@@ -331,8 +340,8 @@ float *iris_sample_euler_flux(void *transformer, void *text_encoder,
         v_cond = iris_transformer_forward_flux(tf, z_curr, h, w,
                                           text_emb, text_seq, t_curr);
 
-        /* Euler step: z_next = z_curr + dt * v */
-        iris_axpy(z_curr, dt, v_cond, latent_size);
+        euler_step_flux(z_curr, v_cond, NULL, 0, latent_size, h, w,
+                        t_curr, dt, step + 1, num_steps, predictions);
 
         free(v_cond);
 
@@ -509,14 +518,13 @@ float *iris_sample_euler_zimage(void *transformer,
  * A RoPE T offset (default 10) distinguishes reference from target in
  * the positional encoding. The transformer attends to both via joint
  * attention, implementing in-context conditioning. */
-float *iris_sample_euler_refs_flux(void *transformer, void *text_encoder,
+float *iris_sample_euler_refs_flux(void *transformer, const iris_prediction_sink *predictions,
                                    float *z, int batch, int channels, int h, int w,
                                    const float *ref_latent, int ref_h, int ref_w,
                                    int t_offset,
                                    const float *text_emb, int text_seq,
                                    const float *schedule, int num_steps,
                                    void (*progress_callback)(int step, int total)) {
-    (void)text_encoder;  /* Reserved for future use */
     iris_transformer_flux_t *tf = (iris_transformer_flux_t *)transformer;
     int latent_size = batch * channels * h * w;
 
@@ -548,8 +556,8 @@ float *iris_sample_euler_refs_flux(void *transformer, void *text_encoder,
                                                       text_emb, text_seq,
                                                       t_curr);
 
-        /* Euler step: z_next = z_curr + dt * v */
-        iris_axpy(z_curr, dt, v, latent_size);
+        euler_step_flux(z_curr, v, NULL, 0, latent_size, h, w,
+                        t_curr, dt, step + 1, num_steps, predictions);
 
         free(v);
 
@@ -588,13 +596,12 @@ float *iris_sample_euler_refs_flux(void *transformer, void *text_encoder,
  * Sample using Euler method with multiple reference images.
  * Each reference gets a different T offset in RoPE (10, 20, 30, ...).
  */
-float *iris_sample_euler_multirefs_flux(void *transformer, void *text_encoder,
+float *iris_sample_euler_multirefs_flux(void *transformer, const iris_prediction_sink *predictions,
                                          float *z, int batch, int channels, int h, int w,
                                          const iris_ref_t *refs, int num_refs,
                                          const float *text_emb, int text_seq,
                                          const float *schedule, int num_steps,
                                          void (*progress_callback)(int step, int total)) {
-    (void)text_encoder;
     iris_transformer_flux_t *tf = (iris_transformer_flux_t *)transformer;
     int latent_size = batch * channels * h * w;
 
@@ -622,8 +629,8 @@ float *iris_sample_euler_multirefs_flux(void *transformer, void *text_encoder,
                                                             text_emb, text_seq,
                                                             t_curr);
 
-        /* Euler step */
-        iris_axpy(z_curr, dt, v, latent_size);
+        euler_step_flux(z_curr, v, NULL, 0, latent_size, h, w,
+                        t_curr, dt, step + 1, num_steps, predictions);
         free(v);
 
         step_times[step] = get_time_ms() - step_start;
@@ -667,14 +674,13 @@ float *iris_sample_euler_multirefs_flux(void *transformer, void *text_encoder,
  * and once with real prompt (conditional). Combined as
  * v = v_uncond + guidance_scale * (v_cond - v_uncond), which steers
  * generation toward the prompt at the cost of 2x compute per step. */
-float *iris_sample_euler_cfg_flux(void *transformer, void *text_encoder,
+float *iris_sample_euler_cfg_flux(void *transformer, const iris_prediction_sink *predictions,
                               float *z, int batch, int channels, int h, int w,
                               const float *text_emb_cond, int text_seq_cond,
                               const float *text_emb_uncond, int text_seq_uncond,
                               float guidance_scale,
                               const float *schedule, int num_steps,
                               void (*progress_callback)(int step, int total)) {
-    (void)text_encoder;
     iris_transformer_flux_t *tf = (iris_transformer_flux_t *)transformer;
     int latent_size = batch * channels * h * w;
 
@@ -705,11 +711,8 @@ float *iris_sample_euler_cfg_flux(void *transformer, void *text_encoder,
                                                   text_emb_cond, text_seq_cond,
                                                   t_curr);
 
-        /* CFG combine: v = v_uncond + scale * (v_cond - v_uncond) */
-        for (int i = 0; i < latent_size; i++) {
-            float v = v_uncond[i] + guidance_scale * (v_cond[i] - v_uncond[i]);
-            z_curr[i] += dt * v;
-        }
+        euler_step_flux(z_curr, v_cond, v_uncond, guidance_scale, latent_size, h, w,
+                        t_curr, dt, step + 1, num_steps, predictions);
 
         free(v_uncond);
         free(v_cond);
@@ -745,7 +748,7 @@ float *iris_sample_euler_cfg_flux(void *transformer, void *text_encoder,
 /*
  * Euler sampler with CFG and single reference image (img2img).
  */
-float *iris_sample_euler_cfg_refs_flux(void *transformer, void *text_encoder,
+float *iris_sample_euler_cfg_refs_flux(void *transformer, const iris_prediction_sink *predictions,
                                         float *z, int batch, int channels, int h, int w,
                                         const float *ref_latent, int ref_h, int ref_w,
                                         int t_offset,
@@ -754,7 +757,6 @@ float *iris_sample_euler_cfg_refs_flux(void *transformer, void *text_encoder,
                                         float guidance_scale,
                                         const float *schedule, int num_steps,
                                         void (*progress_callback)(int step, int total)) {
-    (void)text_encoder;
     iris_transformer_flux_t *tf = (iris_transformer_flux_t *)transformer;
     int latent_size = batch * channels * h * w;
 
@@ -787,11 +789,8 @@ float *iris_sample_euler_cfg_refs_flux(void *transformer, void *text_encoder,
                             ref_latent, ref_h, ref_w, t_offset,
                             text_emb_cond, text_seq_cond, t_curr);
 
-        /* CFG combine */
-        for (int i = 0; i < latent_size; i++) {
-            float v = v_uncond[i] + guidance_scale * (v_cond[i] - v_uncond[i]);
-            z_curr[i] += dt * v;
-        }
+        euler_step_flux(z_curr, v_cond, v_uncond, guidance_scale, latent_size, h, w,
+                        t_curr, dt, step + 1, num_steps, predictions);
 
         free(v_uncond);
         free(v_cond);
@@ -827,7 +826,7 @@ float *iris_sample_euler_cfg_refs_flux(void *transformer, void *text_encoder,
 /*
  * Euler sampler with CFG and multiple reference images.
  */
-float *iris_sample_euler_cfg_multirefs_flux(void *transformer, void *text_encoder,
+float *iris_sample_euler_cfg_multirefs_flux(void *transformer, const iris_prediction_sink *predictions,
                                               float *z, int batch, int channels, int h, int w,
                                               const iris_ref_t *refs, int num_refs,
                                               const float *text_emb_cond, int text_seq_cond,
@@ -835,7 +834,6 @@ float *iris_sample_euler_cfg_multirefs_flux(void *transformer, void *text_encode
                                               float guidance_scale,
                                               const float *schedule, int num_steps,
                                               void (*progress_callback)(int step, int total)) {
-    (void)text_encoder;
     iris_transformer_flux_t *tf = (iris_transformer_flux_t *)transformer;
     int latent_size = batch * channels * h * w;
 
@@ -868,11 +866,8 @@ float *iris_sample_euler_cfg_multirefs_flux(void *transformer, void *text_encode
                             refs, num_refs,
                             text_emb_cond, text_seq_cond, t_curr);
 
-        /* CFG combine */
-        for (int i = 0; i < latent_size; i++) {
-            float v = v_uncond[i] + guidance_scale * (v_cond[i] - v_uncond[i]);
-            z_curr[i] += dt * v;
-        }
+        euler_step_flux(z_curr, v_cond, v_uncond, guidance_scale, latent_size, h, w,
+                        t_curr, dt, step + 1, num_steps, predictions);
 
         free(v_uncond);
         free(v_cond);

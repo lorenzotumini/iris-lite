@@ -59,12 +59,23 @@ def check(binary, fast, quality, shared):
         assert "Expected 48 embedding rows" in info and not output.exists(), info
         info = run(fast, "--base", "-p", prompt, "-o", output, fail=True)
         assert "--base" in info and not output.exists(), info
+        info = run(fast, "--save-predictions", "-e", exact, "-o", output, fail=True)
+        assert "multi-step FLUX.2" in info and not output.exists(), info
         info = run(fast, "-e", exact, "--seed", "42", "-o", output)
         assert "Steps: 1\n" in info and struct.unpack(">II", output.read_bytes()[16:24]) == (512, 512), info
         # Exercise the Quality transformer with the saved prompt at minimal resolution.
-        output = folder / "quality.png"
-        info = run(quality, "-e", normal, "--seed", "42", "-W", "64", "-H", "64", "-o", output)
+        output = folder / "quality.test.png"
+        info = run(quality, "-e", normal, "--seed", "42", "-W", "64", "-H", "64",
+                   "--save-steps", "--save-predictions", "-o", output)
         assert "Steps: 4\n" in info and struct.unpack(">II", output.read_bytes()[16:24]) == (64, 64), info
+        for kind in ("step", "prediction"):
+            paths = sorted(folder.glob(f"quality.test-{kind}-*.png"))
+            assert paths == [folder / f"quality.test-{kind}-{i}.png" for i in range(1, 4)], info
+            for path in paths:
+                data = path.read_bytes()
+                assert struct.unpack(">II", data[16:24]) == (64, 64) and b"iris:seed\x0042" in data
+        assert (folder / "quality.test-step-1.png").read_bytes() != (
+            folder / "quality.test-prediction-1.png").read_bytes()
     print("Fast and Quality profile checks passed.")
 
 

@@ -15,6 +15,7 @@ This document covers Qwen3 prompt encoding, text conditioning, reference encodin
   - [Detail and two-step preview checks](#detail-and-two-step-preview-checks)
   - [TAEF2 integration](#taef2-integration)
 - [Predicted previews during four-step Quality sampling](#predicted-previews-during-four-step-quality-sampling)
+  - [Prediction integration](#prediction-integration)
 - [Reference caching and the TAEF2 encoder](#reference-caching-and-the-taef2-encoder)
 - [Host RAM during final decode](#host-ram-during-final-decode)
 - [Chained FP32 VAE residual blocks (Dropped)](#chained-fp32-vae-residual-blocks-dropped)
@@ -603,6 +604,41 @@ across the runs, with no WSL swap activity. This trial covered two
 text-to-image examples. Editing and other samplers remain untested.
 Scratch code, timings and images are in
 `~/iris-lite-laptop/predicted.5rJ111` on WSL.
+
+### Prediction integration
+
+The [FLUX.2 Euler update](../iris_sample.c) now computes a clean prediction
+only when requested, before each non-final update replaces the current
+latent. The distilled and classifier-free guidance paths share this code
+for generation and both kinds of editing. With guidance, both outputs
+use the combined velocity. The prediction reuses the spent velocity
+buffer. No extra transformer pass or separate persistent latent is needed.
+
+The [CLI](../README.md#saving-intermediate-images) can display or save
+predictions independently of the ordinary step images. A [library
+callback](../README.md#capturing-predictions-without-decoding) can retain
+the FP32 values for later decoding. At 512×512, retaining all three
+predictions from a four-step run costs 1.5 MiB. Pausing remains a
+prototype feature.
+
+Checks on 2026-12-23 used the MX330 hybrid build and TAEF2 for Quality.
+
+- The railway poster command saved six intermediate PNGs without terminal
+  graphics. Every decoded RGB byte matched the corresponding scratch
+  preview. The final PNG matched the archived four-step output exactly.
+- The two-step raincoat edit saved one prediction and reproduced the
+  previous final PNG byte for byte. An interactive two-reference run
+  at 128×96 saved both kinds of previews with seed 88. The final image
+  remained available to `!save` and kept its expected reference number.
+- Captured iTerm2 payloads matched the saved 48×32 test images. A missing
+  output directory reported a save failure.
+- All three original VAE BF16 regression comparisons passed.
+  `make test-predictions` uses known velocities and a nonuniform schedule
+  to check all six samplers, callback counts and equal final latents
+  with and without predictions. The guidance checks use synthetic inputs.
+
+Integration outputs and logs are in `~/iris-lite-laptop/previews.Ew5MFT`
+on WSL.
 
 ---
 

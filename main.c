@@ -72,7 +72,6 @@ static output_level_t output_level = OUTPUT_NORMAL;
 
 static int cli_current_step = 0;
 static int cli_legend_printed = 0;
-static term_graphics_proto cli_graphics_proto = TERM_PROTO_NONE;
 
 /* Called at the start of each sampling step */
 static void cli_step_callback(int step, int total) {
@@ -156,13 +155,6 @@ static void cli_phase_callback(const char *phase, int done) {
 }
 
 /* Set up CLI progress callbacks */
-/* Step image callback - display intermediate images in terminal */
-static void cli_step_image_callback(int step, int total, const iris_image *img) {
-    (void)total;
-    fprintf(stderr, "\n[Step %d]\n", step);
-    terminal_display_image(img, cli_graphics_proto);
-}
-
 static void cli_setup_progress(void) {
     cli_current_step = 0;
     cli_legend_printed = 0;
@@ -250,6 +242,9 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -v, --verbose         Detailed output\n");
     fprintf(stderr, "      --show            Display image in terminal (auto-detects Kitty/Ghostty/iTerm2/WezTerm/Konsole)\n");
     fprintf(stderr, "      --show-steps      Display each denoising step (slower)\n");
+    fprintf(stderr, "      --show-predictions Display FLUX.2 clean predictions before the final step\n");
+    fprintf(stderr, "      --save-steps      Save intermediate latents as NAME-step-N.png\n");
+    fprintf(stderr, "      --save-predictions Save FLUX.2 predictions as NAME-prediction-N.png\n");
     fprintf(stderr, "      --zoom N          Terminal image zoom factor (default: 2 for Retina)\n\n");
     fprintf(stderr, "Other options:\n");
     fprintf(stderr, "  -e, --embeddings PATH Load pre-computed text embeddings\n");
@@ -303,6 +298,9 @@ int main(int argc, char *argv[]) {
         {"no-mmap",    no_argument,       0, 'M'},
         {"show",       no_argument,       0, 'k'},
         {"show-steps", no_argument,       0, 'K'},
+        {"show-predictions", no_argument, 0, 266},
+        {"save-steps", no_argument,       0, 267},
+        {"save-predictions", no_argument, 0, 268},
         {"zoom",       required_argument, 0, 'z'},
         {"base",       no_argument,       0, 'B'},
         {"linear",     no_argument,       0, 'L'},
@@ -345,7 +343,7 @@ int main(int argc, char *argv[]) {
     int width_set = 0, height_set = 0, steps_set = 0;
     int use_mmap = 1;  /* mmap is default (fastest on MPS) */
     int show_image = 0;
-    int show_steps = 0;
+    int previews = 0;
     int debug_py = 0;
     int force_base = 0;
     int no_license_info = 0;
@@ -383,7 +381,10 @@ int main(int argc, char *argv[]) {
             case 'm': use_mmap = 1; break;
             case 'M': use_mmap = 0; break;
             case 'k': show_image = 1; break;
-            case 'K': show_steps = 1; break;
+            case 'K': previews |= IRIS_SHOW_STEPS; break;
+            case 266: previews |= IRIS_SHOW_PREDICTIONS; break;
+            case 267: previews |= IRIS_SAVE_STEPS; break;
+            case 268: previews |= IRIS_SAVE_PREDICTIONS; break;
             case 'z': terminal_set_zoom(atoi(optarg)); break;
             case 'B': force_base = 1; break;
             case 'L': params.schedule = IRIS_SCHEDULE_LINEAR; break;
@@ -484,7 +485,7 @@ int main(int argc, char *argv[]) {
     }
     if (save_embeddings_path &&
         (!prompt || embeddings_path || output_path || num_inputs || noise_path ||
-         debug_py || show_image || show_steps)) {
+         debug_py || show_image || previews)) {
         fprintf(stderr, "Error: --save-embeddings requires -p and runs in encode-only mode\n");
         return 1;
     }
@@ -603,9 +604,14 @@ int main(int argc, char *argv[]) {
                         "(use --no-license-info to suppress this message)\n\n", license);
     }
 
+    if (iris_cli_check_previews(ctx, &previews) != 0) {
+        iris_free(ctx);
+        return 1;
+    }
+
     /* Interactive mode: start REPL */
     if (interactive_mode) {
-        int rc = iris_cli_run(ctx, model_dir);
+        int rc = iris_cli_run(ctx, model_dir, previews);
         iris_free(ctx);
         return rc;
     }
@@ -625,15 +631,8 @@ int main(int argc, char *argv[]) {
         return rc != 0;
     }
 
-    /* Set up step image callback if requested */
-    if (show_steps) {
-        if (graphics_proto == TERM_PROTO_NONE) {
-            fprintf(stderr, "Warning: --show-steps requires a supported terminal (Kitty, Ghostty, iTerm2, WezTerm, or Konsole)\n");
-        } else {
-            cli_graphics_proto = graphics_proto;
-            iris_set_step_image_callback(ctx, cli_step_image_callback);
-        }
-    }
+    iris_cli_start_previews(ctx, previews, output_path, actual_seed, params.num_steps,
+                            output_level == OUTPUT_QUIET);
 
     /* Generate image */
     iris_image *output = NULL;
@@ -779,10 +778,7 @@ int main(int argc, char *argv[]) {
     /* Finish progress display */
     cli_finish_progress();
 
-    /* Clear step image callback if it was set */
-    if (show_steps) {
-        iris_set_step_image_callback(ctx, NULL);
-    }
+    int preview_error = iris_cli_end_previews();
 
     if (!output) {
         fprintf(stderr, "Error: Generation failed: %s\n", iris_get_error());
@@ -835,5 +831,5 @@ int main(int argc, char *argv[]) {
     iris_dev_cleanup();
 #endif
 
-    return 0;
+    return preview_error ? 1 : 0;
 }
