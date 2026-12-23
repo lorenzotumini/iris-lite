@@ -33,6 +33,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Dropped or superseded
 
+- **Selective block skipping.** At roughly three-step runtime, four steps with 28 block calls removed distorted a portrait and shop sign. Keep all blocks and use `--steps 3` for faster Quality generation. [Profile and comparison](docs/block-residency-and-chaining.md#selective-block-skipping)
 - **Chaining double blocks.** The estimated four-step saving was 0.24 s in FP32 and 0.44 s in INT8. Keep activations on CUDA within each double block and hand off to the host between blocks. [Trial](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks)
 - **Mixed Q5_K / Q6_K MLPs.** Splitting single-block inputs cost about 3.85 s over four steps. Keeping those inputs fused in INT8 with Q5_K double MLPs and Q6_K Qwen3 gave an estimated 6.48 GiB model, no clear speed gain and worse geometry on one seed. Keep the shipped INT8 recipe. [Calibration](docs/quantization.md#calibrated-q5_k-and-q6_k-mlp-weights) · [Combined runs](docs/quantization.md#fused-int8-single-blocks-with-q5_k-double-blocks-and-q6_k-qwen3)
 - **VRAM weight caching across steps (BF16 / INT8):** Retaining up to 847 MiB skipped ~2.5 GiB of uploads but added no gain in BF16 and ≤0.55 s in INT8 at +504–878 MiB VRAM. [VRAM controls](docs/quantization.md#fixed-precision-vram-controls)
@@ -59,7 +60,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Research backlog
 
-- **Alternative sampling.** Three and two steps saved 20.4% and 41.3% in [earlier expanded INT8 runs](docs/mx330-baseline-and-setup.md#two-three-and-four-denoising-steps). Evaluate alternate grids and edits. Compare selective block skipping or Cache-DiT-style reuse against fewer steps at matched runtime.
+- **Alternative sampling.** Three and two steps saved 20.4% and 41.3% in [earlier expanded INT8 runs](docs/mx330-baseline-and-setup.md#two-three-and-four-denoising-steps). Evaluate alternate grids and edits. Compare reuse of earlier block outputs against fewer steps at matched runtime.
 - **Smaller networks and images.** Try generating at 384×384 and upscaling to 512×512. If TAEF2 loses important texture or lettering, compare [Black Forest Labs' small decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder) on saved latents. A distilled text encoder would need to reproduce the three Qwen3 hidden states used for 7,680-wide conditioning.
 - **Offload cutoffs.** Profile smaller projections separately. Treat Intel Iris Plus / DirectML as a separate backend investigation.
 

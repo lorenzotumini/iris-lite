@@ -18,6 +18,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Overlapping uploads with INT8 matrix multiplication](#overlapping-uploads-with-int8-matrix-multiplication)
 - [Host RAM during denoising](#host-ram-during-denoising)
 - [Dropped and superseded transformer trials](#dropped-and-superseded-transformer-trials)
+  - [Selective block skipping](#selective-block-skipping)
 
 ---
 
@@ -956,6 +957,83 @@ Archive in `~/iris-lite-laptop/flux2-denoise-ram.VUSxib`.
 ---
 
 ## Dropped and superseded transformer trials
+
+### Selective block skipping
+
+**Decision (2026-12-23).** Keep all blocks and use `--steps 3` for a
+faster Quality run. At roughly equal denoising time, three full passes
+preserved the portrait and shop lettering much better than the tested
+four-pass shortcut. The engine is unchanged.
+
+A scratch hybrid CUDA build of `a0d9dff` ran Quality at 512×512 on the
+MX330 with TAEF2, four OpenBLAS threads and saved 128-row embeddings.
+We used the [raincoat and flower shop prompts](mx330-baseline-and-setup.md#one-step-klein-on-the-mx330)
+with seeds 831 and 122 respectively. The portrait determined the block
+choices. The shop used the same choices without retuning.
+
+**Measuring changes.** For the portrait, we recorded the inputs and
+outputs of each of the five double blocks (D0–D4) and twenty single
+blocks (S0–S19) on all four steps. We measured image and text separately
+even in the shared single-block sequence. For each stream we computed
+the L2 norm of the update divided by the input norm. We also measured
+direction change by centering each token across channels, computing
+one minus cosine similarity before and after the block, and averaging
+over tokens. The extra CUDA readbacks were confined to the profile run,
+which reproduced the original PNG exactly.
+
+| Image update relative to input | Step 1 | Step 2 | Step 3 | Step 4 |
+|---|---:|---:|---:|---:|
+| S8 | 20.9% | 36.5% | 39.8% | 40.0% |
+| S9 | 20.9% | 36.0% | 38.8% | 40.0% |
+| S10 | 27.8% | 36.2% | 36.8% | 37.2% |
+
+S9 and S8 made the smallest first-step image updates. S8–S10 were
+the three smallest on steps 2–4. Even a small change in direction can
+affect later attention and the next step's input. The profile measures
+how much a block changes its own input. Only a run with that block
+removed tests the effect on the generated image.
+
+**Skip schedules.** A skipped block passed its input through unchanged
+and skipped weight loading. Timed runs retained one CUDA chain per
+step. We checked the executed block counts in the engine logs.
+
+- **Middle** skipped S8–S10 at every step.
+- **Early** skipped single blocks {1,3,6,8,10,12}, {1,5,8,10}, {1,9},
+  then none. **Late** reversed those sets. Each removed 12 of 100 calls.
+- **Ranked** targeted the cost of three full passes. We removed D1
+  and six of S1–S18 per step using the smallest mean direction change
+  across the two streams. The single-block sets were {1,7,8,9,10,11},
+  {1,2,7,8,9,10}, {1,2,8,9,10,11} and {1,2,5,8,9,10}. This left 16
+  double and 56 single calls versus 15 and 60 for three full passes.
+
+| Schedule | Portrait denoise (s) | Portrait RGB MAE | Shop denoise (s) | Shop RGB MAE |
+|---|---:|---:|---:|---:|
+| Four full steps | 21.45 / 23.69 | 0 | 25.53 | 0 |
+| Three full steps | 16.97 / 16.82 | 22.08 | 15.94 | 23.62 |
+| Middle | 20.01 | 39.26 | 24.68 | 45.42 |
+| Early | 22.88 | 52.99 | — | — |
+| Late | 20.57 | 33.97 | — | — |
+| Ranked | 17.03 | 65.68 | 16.01 | 67.30 |
+
+RGB MAE measures pixel differences from each four-step image on a
+0–255 scale. For visual quality, the ranked run severely distorted the
+face and umbrella and lost the shop sign and bicycle geometry. Middle
+kept recognizable subjects but changed the portrait and misspelled
+“BLOOM”. Early disrupted the umbrella and added a cup. Late retained
+more of the layout but damaged the face and hands. Three steps retained
+the main composition and readable lettering in these examples.
+
+Sampled peak VRAM stayed at 363 MiB. Peak host RSS fell from 4.14 GiB
+to 3.46 GiB for Ranked because some mapped weights went unused on every
+step. Both four-step controls matched their archived outputs. Transformer
+pages were warmed before timing, no WSL swap activity was recorded, and
+median active clocks were 1,708–1,721 MHz. Windows load varied and the
+shop runs slowed down late in the series. These are spot checks, so
+small speed differences are inconclusive. The two examples do not test
+other skip schedules, trained pruning or reuse of earlier block outputs.
+
+Scratch patch, measurements, commands and images are in
+`~/iris-lite-laptop/skip.pf7rSX` on WSL.
 
 ### Chained FP32 double-block MLPs (Superseded)
 
