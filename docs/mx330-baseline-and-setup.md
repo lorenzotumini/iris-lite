@@ -19,6 +19,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Native Quality generation at 512, 768 and 1024](#native-quality-generation-at-512-768-and-1024)
 - [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
   - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
+  - [Lanczos color with x2plus detail](#lanczos-color-with-x2plus-detail)
 
 ---
 
@@ -708,3 +709,50 @@ x2plus and 11.33 with GFPGAN. This favors selective use on small or
 damaged faces. Keep it experimental and test highlight preservation
 directly for close-ups. The local test harness and per-stage timings are
 in `~/iris-lite-laptop/scale.P2gAe4/faces`.
+
+### Lanczos color with x2plus detail
+
+On 2026-12-24, a standalone C test combined the existing 2× Lanczos
+and x2plus outputs for five inputs. It kept the Lanczos lighting while
+bringing out the glasses, beard and sweater texture from x2plus. Both
+upscales still have to run. No face detector or restoration model is needed.
+
+For each pixel, compute the difference in luma between x2plus and
+Lanczos (Rec. 709 coefficients on 8-bit RGB). Subtract a Gaussian blur
+of that difference and add the remainder equally to all three Lanczos
+channels. The fine setting uses σ = 1 output pixel. The wide setting
+uses σ = 2.5 pixels, transferring more texture. Both use a separable
+filter with radius `ceil(3σ)` and replicated borders.
+
+For highlight and shadow protection, let `h` be the smallest distance
+of any Lanczos channel to the boundary in the adjustment direction
+(255 for positive, 0 for negative). Above half that distance, reduce the
+adjustment magnitude `v` to `h - h²/(4v)`. Cap the magnitude at
+`max(0, h - 1)` before rounding. Across all five inputs this preserved
+the exact RGB channel differences of Lanczos and never drove a new
+channel to 0 or 255. An unprotected fine variant clipped channels
+independently and lost that guarantee.
+
+| Café 768 → 1536, same face region | Mean luma | Luma ≥240 | Red at 255 | Edge difference from x2plus |
+|---|---:|---:|---:|---:|
+| Lanczos | 150.49 | 4.19% | 0.48% | 16.49 |
+| x2plus | 151.39 | 5.87% | 4.74% | 0 |
+| Fine, unprotected | 150.49 | 4.06% | 0.28% | 3.78 |
+| Fine, protected | 150.50 | 4.05% | 0.14% | 3.88 |
+| Wide, protected | 150.49 | 4.04% | 0.11% | 1.88 |
+
+Edge difference is the RMS difference of four-neighbor luma Laplacians.
+It measures similarity to x2plus, including any artifacts. The wide
+setting matched x2plus edges more closely on all five inputs. The fine
+setting kept more of the original texture. On the known 1024 portrait
+reduced to 512 and enlarged again, mean absolute RGB error over the
+face was 5.92 for Lanczos, 6.89 for fine, 7.65 for wide and 8.44 for
+x2plus. This one control favors fine for fidelity. Inspect the Amalfi
+poster too, where the wide setting smooths some of the paper grain.
+
+Combining the images on one CPU thread took 19–27 ms for 1024 output
+and 48 ms for 1536 with the wide setting (median of seven calls after
+one warm-up per input, excluding both upscalers and file I/O). Three
+temporary float planes took 12 and 27 MiB respectively. The local
+WSL directory `~/iris-lite-laptop/scale.P2gAe4/detail` holds the
+prototype, checks, measurements and comparison viewer source.
