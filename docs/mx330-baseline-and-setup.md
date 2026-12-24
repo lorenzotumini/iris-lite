@@ -18,6 +18,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
   - [RDM prompt and resolution checks](#rdm-prompt-and-resolution-checks)
 - [Native Quality generation at 512, 768 and 1024](#native-quality-generation-at-512-768-and-1024)
 - [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
+  - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
 
 ---
 
@@ -668,3 +669,42 @@ alongside Lanczos. They do not establish a universal quality ranking.
 The local WSL directory `~/iris-lite-laptop/scale.P2gAe4` holds
 the scratch programs, weights, logs and images for both experiments.
 The production CLI has no dedicated learned upscaling command yet.
+
+### Face restoration with GFPGAN
+
+On 2026-12-24, a separate CPU test applied [GFPGAN v1.4](https://github.com/TencentARC/GFPGAN)
+to the central face in each source image. It followed the [reference
+pipeline](https://github.com/TencentARC/GFPGAN/blob/master/gfpgan/utils.py)
+with RetinaFace ResNet50 detection, a 512×512 aligned crop and a ParseNet
+mask. Each restored face was blended onto the existing CUDA x2plus result.
+The three checkpoints total 543 MB. The WSL scratch environment used
+PyTorch 2.7.1 CPU, four inference threads, two OpenCV threads and a
+fixed PyTorch seed of 0 per input.
+
+| Input | Extra CPU time | Lanczos highlights | x2plus highlights | x2plus + GFPGAN highlights |
+|---|---:|---:|---:|---:|
+| Café 512 | 6.39 s | 1.94% | 2.83% | 1.40% |
+| Café 768 | 6.83 s | 4.19% | 5.87% | 2.47% |
+| Raincoat 512 | 6.30 s | 0% | 0% | 0% |
+| Café 1024 reduced to 512 | 6.22 s | 2.81% | 4.42% | 1.25% |
+
+These are individual measurements after model loading, including reading
+both PNGs, detection, restoration, blending and saving. The four-image
+process took 29.97 s including startup and peaked at 1.67 GiB RSS.
+Restoration itself took 2.63–2.82 s per face and parsing and blending
+took another 3.03–3.09 s per image. CUDA face restoration remains untested.
+
+Highlights are the share of pixels with luma ≥240 using Rec. 709
+coefficients on 8-bit RGB within a fixed face ellipse for each scene.
+On the 768 portrait, mean luma increased by only 0.90 with x2plus
+relative to Lanczos, but the red channel reached 255 on 4.74% of pixels,
+up from 0.48%. GFPGAN reduced that share to 0.15%.
+
+The small raincoat face gained clearer eyes and teeth but the smile
+changed. On the café portraits the restored faces lost fine lines and
+detail near the glasses. Against the known 1024 original, mean absolute
+RGB error in the face region rose from 5.92 with Lanczos to 8.44 with
+x2plus and 11.33 with GFPGAN. This favors selective use on small or
+damaged faces. Keep it experimental and test highlight preservation
+directly for close-ups. The local test harness and per-stage timings are
+in `~/iris-lite-laptop/scale.P2gAe4/faces`.
