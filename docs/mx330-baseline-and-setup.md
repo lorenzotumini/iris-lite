@@ -612,7 +612,8 @@ changed the 1024 image slightly on average (mean absolute RGB difference
 Both 1024 runs exceeded the 4096-token cutoff for Q/K packing and
 register-cached softmax in [the CUDA backend](../iris_cuda_offload.cu).
 The image alone contributes 4096 tokens before adding text.
-Test those kernels above the cutoff separately from the memory budget.
+The [follow-up attention trial](block-residency-and-chaining.md#attention-above-4096-tokens)
+tested those kernels above the cutoff at both memory budgets.
 The 1 GiB setting remains opt-in. Available memory varies with other GPU users.
 
 ## Final image upscaling on the MX330
@@ -794,3 +795,12 @@ In a two-step 96×64 Quality run, the enlarged final PNG and both types
 of enlarged intermediate previews matched separate upscales of the
 native PNGs byte for byte. The interactive load, Fast upscale and save
 sequence also preserved the seed and matched the standalone command.
+
+**Deferred x2plus profiling.** The measurements above cover the whole
+upscale. We have not timed individual convolutions. On the same saved
+512 and 768 inputs, separate CUDA time for the residual blocks, final
+strips, im2col, matrix multiplication and activation kernels from CPU
+resizing, color preservation and PNG I/O. Use the existing outputs as
+references and record workspace and peak VRAM alongside wall time.
+Use those measurements to decide whether to test convolution changes,
+kernel fusion or lower precision.

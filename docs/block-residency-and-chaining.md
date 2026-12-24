@@ -5,6 +5,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Tiled FP32 single-block attention](#tiled-fp32-single-block-attention)
 - [Tiled FP32 joint attention](#tiled-fp32-joint-attention)
 - [Pascal FP32 attention tuning](#pascal-fp32-attention-tuning)
+  - [Attention above 4096 tokens](#attention-above-4096-tokens)
 - [Chained INT8 single-block SwiGLU](#chained-int8-single-block-swiglu)
 - [Within-block activation residency — Single blocks](#within-block-activation-residency--single-blocks)
 - [Within-block activation residency — Double blocks](#within-block-activation-residency--double-blocks)
@@ -180,6 +181,72 @@ packing enabled, the outputs matched the original at 11 lengths. At
 `make test` passed all three FLUX.2 cases with and without the expanded
 INT8 sidecar. Scripts, timings, and resource samples are in
 `~/iris-lite-laptop/flux2-attention-tiles.JtUesN`.
+
+### Attention above 4096 tokens
+
+On 2026-12-24, a scratch build based on `95bf72c` extended the SM 6.1
+attention optimizations to 4,608 tokens. A 1024×1024 image already uses
+4,096 tokens. Adding even the shortest Fast prompt takes the sequence
+past the production cutoff.
+
+The trial packed Q and K by head and added a softmax kernel holding
+36 values per lane across 128 threads. The previous 32-value kernel
+cannot cover a row longer than 4,096. The compiler reported no register
+spills for the new kernel. The trial used 128 query rows when the other
+live buffers left enough room within the configured workspace, or 64
+rows when tighter. A 128-row tile takes 49.5 MiB for scores at 4,224
+tokens. The old 32 MiB score budget fits 82 rows at that length.
+
+Median CUDA event times in milliseconds per FP32 attention call, including
+packing, with 24 heads of width 128 and fixed random inputs. The six
+variants ran in rotating and reversed order for six rounds at 4,224 and
+4,608 tokens and four rounds at the other lengths. The first four columns
+of timings use the original tile size. The last two use both optimizations.
+
+| Tokens | Original rows | Original | Packed Q/K | Cached softmax | Both | Both, 64 rows | Both, 128 rows |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4,144 | 84 | 700.82 | 517.71 | 596.69 | 413.96 | 395.92 | 342.67 |
+| 4,224 | 82 | 731.00 | 535.81 | 628.16 | 434.03 | 405.20 | 363.09 |
+| 4,352 | 80 | 834.18 | 625.77 | 722.34 | 515.71 | 480.17 | 436.65 |
+| 4,608 | 75 | 958.71 | 713.39 | 835.04 | 591.41 | 534.66 | 485.16 |
+
+At 4,224 tokens, the 128-row variant saved 361–371 ms in each paired
+round. The same 100 attention calls run in a four-step Quality generation.
+Standalone and joint attention agreed exactly at 4,096, 4,097, 4,144,
+4,224, 4,352, 4,608 and 4,609 tokens under the default 640 MiB budget.
+Compared with both optimizations disabled, only 4,097 differed (maximum
+absolute error `1.86e-7`). At 4,609 the original fallback ran.
+
+The end-to-end check repeated the [native 1024 portrait](mx330-baseline-and-setup.md#native-quality-generation-at-512-768-and-1024)
+with the saved 128-row embedding, seed 2731, four Quality steps, TAEF2,
+and four OpenBLAS threads. Each budget used a fresh process for the
+earlier control (`4a3c9b8`) and the scratch build. Wall time excludes
+prompt encoding and warming the OS cache.
+
+| Workspace cap | Run | Double blocks | Single blocks | Denoising | TAEF2 | Wall | Peak workspace | Sampled VRAM |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 640 MiB (default) | Control | 32.19 s | 137.02 s | 170.70 s | 24.8 s CPU | 197.59 s | 588.5 MiB | 637 MiB |
+| 640 MiB (default) | Scratch | 24.51 s | 98.75 s | 124.27 s | 21.0 s CPU | 146.58 s | 588.5 MiB | 637 MiB |
+| 1 GiB | Control | 32.92 s | 85.64 s | 120.61 s | 2.5 s GPU | 123.82 s | 935 MiB | 983 MiB |
+| 1 GiB | Scratch | 24.89 s | 55.51 s | 81.64 s | 2.5 s GPU | 85.47 s | 935 MiB | 983 MiB |
+
+Both scratch runs used packed Q/K and cached softmax for all 100 calls.
+Each PNG matched its own control byte for byte. All runs kept 20 double
+blocks resident. Only the 1 GiB runs kept all four single-block chains
+resident. The laptop ran on AC with no WSL swap I/O, a maximum of 72 °C
+and median active SM clocks of 1,695–1,708 MHz.
+
+The paired attention measurements predict about 37 s saved across 100
+calls, close to the 38.35 s wall-time reduction at 1 GiB. At 640 MiB,
+single-block attention alone fell from 64.85 to 34.70 s. Other timings
+also varied, including 3.8 s less CPU decoding, so the full 51.01 s
+difference cannot be attributed to attention. Each row represents one
+generation. Other prompt lengths were tested only in isolation.
+
+The production cutoff and workspace default are unchanged. The local WSL
+directory `~/iris-lite-laptop/scale-attention.gQ5R81` holds
+`attention-4608.patch`, the scratch build, sweep, interface checks,
+output and resource samples.
 
 ---
 
