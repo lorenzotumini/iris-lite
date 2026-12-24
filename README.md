@@ -196,13 +196,13 @@ FLUX.2 uses **in-context conditioning** for image-to-image generation. Unlike tr
 - Good: `"oil painting of a woman with sunglasses, impressionist style"`
 - Less good: `"make it an oil painting"` (instructional prompts may work less well)
 
-**Super Resolution:** Since the reference image can be a different size than the output, you can use img2img for upscaling:
+**Higher-resolution image-to-image generation.** Use a smaller image as a reference for a new generation at the desired output size.
 
 ```bash
 ./iris -d flux-klein-4b -i small.png -W 1024 -H 1024 -o big.png -p "Create an exact copy of the input image."
 ```
 
-The model will generate a higher-resolution version while preserving the composition and details of the input.
+This runs diffusion at the larger size and can change composition and details. For measurements of separate upscalers applied to a finished PNG, see the [MX330 experiments](docs/mx330-baseline-and-setup.md#final-image-upscaling-on-the-mx330).
 
 ### Multi-Reference Generation
 

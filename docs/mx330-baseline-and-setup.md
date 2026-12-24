@@ -16,6 +16,8 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [End-to-end baseline before compact checkpoints](#end-to-end-baseline-before-compact-checkpoints)
 - [One-step Klein on the MX330](#one-step-klein-on-the-mx330)
   - [RDM prompt and resolution checks](#rdm-prompt-and-resolution-checks)
+- [Native Quality generation at 512, 768 and 1024](#native-quality-generation-at-512-768-and-1024)
+- [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
 
 ---
 
@@ -565,3 +567,104 @@ Use 512×512 as the starting point for further quality checks.
 
 The same WSL experiment directory holds `eval.sh`, `mains.sh`,
 `alternate.sh`, `checktokens.sh`, the PNGs and per-run resource logs.
+
+## Native Quality generation at 512, 768 and 1024
+
+On 2026-12-24, the hybrid CUDA build at `4a3c9b8` kept the full
+single-block chain and TAEF2 decode on the MX330 through 768×768.
+At 1024×1024, setting `IRIS_CUDA_OFFLOAD_MIB=1024` restored both
+and saved 73.77 s (37%) over the default 640 MiB budget.
+
+| Square side | Workspace cap | Workspace peak | Sampled VRAM | Peak RSS | Denoising | TAEF2 | Wall |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 512 | 640 MiB | 314.0 MiB | 363 MiB | 4.14 GiB | 21.33 s | 0.6 s GPU | 23.58 s |
+| 768 | 640 MiB | 572.8 MiB | 621 MiB | 4.19 GiB | 43.07 s | 1.4 s GPU | 46.81 s |
+| 1024 | 640 MiB | 588.5 MiB | 637 MiB | 5.37 GiB | 170.70 s | 24.8 s CPU | 197.59 s |
+| 1024 | 1024 MiB | 935.0 MiB | 983 MiB | 4.26 GiB | 120.61 s | 2.5 s GPU | 123.82 s |
+
+Each row used a fresh process, Quality, four default steps, four OpenBLAS
+threads, seed 2731 and the same saved 128-row café portrait embedding.
+Wall time includes loading the saved embedding, model setup and PNG output.
+It excludes Qwen3 encoding and warming the transformer in the OS page cache.
+The laptop ran on AC with no WSL swap activity. Sampling every 200 ms
+showed median active SM clocks of 1708–1733 MHz and a maximum of 72 °C.
+These are single runs. The 512 PNG matched the earlier four-step result
+byte for byte. Changing dimensions changes the noise grid even at a fixed seed.
+
+| Side / cap in MiB | Total tokens | Single blocks | Double blocks | GPU chains | Packed Q/K calls | Cached softmax calls |
+|---|---:|---:|---:|---:|---:|---:|
+| 512 / 640 | 1152 | 12.06 s | 8.24 s | 4/4 | 100/100 | 0/100 |
+| 768 / 640 | 2432 | 27.58 s | 14.27 s | 4/4 | 100/100 | 100/100 |
+| 1024 / 640 | 4224 | 137.02 s | 32.19 s | 0/4 | 0/100 | 0/100 |
+| 1024 / 1024 | 4224 | 85.64 s | 32.92 s | 4/4 | 0/100 | 0/100 |
+
+At 1024 the resident single-block path needs 935 MiB. The three
+full-resolution FP32 feature buffers for TAEF2 alone take 768 MiB.
+With the smaller cap, individual projections and tiled attention still
+ran on CUDA. All four runs kept all 20 double-block calls resident
+and overlapped uploads for 220 panel multiplications. Switching the cap
+changed the 1024 image slightly on average (mean absolute RGB difference
+3.17 on a 0–255 scale, maximum 155).
+
+Both 1024 runs exceeded the 4096-token cutoff for Q/K packing and
+register-cached softmax in [the CUDA backend](../iris_cuda_offload.cu).
+The image alone contributes 4096 tokens before adding text.
+Test those kernels above the cutoff separately from the memory budget.
+The 1 GiB setting remains opt-in. Available memory varies with other GPU users.
+
+## Final image upscaling on the MX330
+
+On 2026-12-24, a standalone experiment enlarged finished RGB images
+after the generator exited. This allows a user to select one result
+and pay for upscaling only once. The experiment leaves the sampler and
+latent resolution unchanged.
+
+| Input → output (square side) | CPU Lanczos | General x4v3 wall | Sampled VRAM | x2plus wall | Sampled VRAM |
+|---|---:|---:|---:|---:|---:|
+| 512 → 1024 café portrait | 36.5 ms | 3.89 s | 195 MiB | 12.77 s | 655 MiB |
+| 512 → 1024 Amalfi poster | 24.2 ms | 4.29 s | 195 MiB | 12.83 s | 655 MiB |
+| 768 → 1536 café portrait | 74.7 ms | 7.23 s | 359 MiB | 28.30 s | 1299 MiB |
+
+For the portrait, generating at 512 then running x2plus took **36.35 s**
+in total with saved text. Generating at 768 then running x2plus took
+**75.11 s** for a 1536 image. The two processes ran sequentially, so
+their memory peaks do not add. The larger x2plus run used about twice
+the default Iris workspace budget. Test overlapping image tiles before
+targeting smaller GPUs or larger inputs.
+
+The [official Real-ESRGAN checkpoints](https://github.com/xinntao/Real-ESRGAN/blob/master/docs/model_zoo.md)
+ran in a scratch CUDA program using Iris's FP32 convolution and cuBLAS.
+It loaded preconverted weights, kept full-frame activations and tiled
+the convolution work. `RealESRGAN_x2plus` used the EMA weights and
+produced 2× directly. `realesr-general-x4v3` used the standard weights
+without denoising interpolation and produced 4×, followed by Iris
+Lanczos downsampling to 2×. Neither used face enhancement. Compared
+with an independent CPU calculation on a 16×16 input, maximum absolute
+errors before clipping were below 0.000003 for both models.
+
+Each learned time covers one new process including CUDA startup, weight
+loading, PNG I/O and any final resize. VRAM was sampled every 80 ms.
+On the 512 portrait the networks alone took 2.76 s for General and
+12.23 s for x2plus. CPU Lanczos times cover only `iris_image_resize`
+(median of ten calls after one warm-up, excluding I/O).
+
+**Fidelity check.** Reduce the native 1024 portrait from the 1 GiB run
+to 512 with Lanczos, enlarge it, then compare against that same original.
+
+| Method | Mean absolute RGB error (0–255) | PSNR |
+|---|---:|---:|
+| Lanczos | 1.79 | 34.62 dB |
+| General x4v3 | 3.41 | 31.45 dB |
+| x2plus | 3.57 | 31.35 dB |
+
+Lanczos stayed closest to the original pixels on this control.
+On the generated 512 portrait, x2plus gave the skin, beard and knitwear
+more natural texture than General, which smoothed the forehead and
+emphasized edges. General sharpened the poster lettering well. Both
+learned methods removed some paper grain and can invent detail.
+These two subjects support trying x2plus as an optional final pass
+alongside Lanczos. They do not establish a universal quality ranking.
+
+The local WSL directory `~/iris-lite-laptop/scale.P2gAe4` holds
+the scratch programs, weights, logs and images for both experiments.
+The production CLI has no dedicated learned upscaling command yet.

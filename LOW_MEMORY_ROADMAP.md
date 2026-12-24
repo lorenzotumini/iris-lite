@@ -56,7 +56,8 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 ### Planned
 
 - **Quality conditioning coverage.** Compare adaptive and original 512-row results on additional portrait seeds and multi-reference edits.
-- **TAEF2 coverage.** Check larger resolutions. Investigate smaller activation buffers when the workspace limit forces CPU execution and GPU acceleration outside the hybrid build.
+- **High-resolution generation.** At [1024×1024](docs/mx330-baseline-and-setup.md#native-quality-generation-at-512-768-and-1024), a 1 GiB workspace restored Quality single-block chaining and TAEF2 GPU decode, saving 74 s. Test increasing the budget when enough VRAM is free, smaller TAEF2 buffers for tighter budgets, and Q/K packing and cached softmax above 4096 tokens. Check TAEF2 acceleration outside the hybrid build.
+- **Final image upscaling.** Test an optional pass on a selected PNG after releasing generation buffers. [Real-ESRGAN x2plus](docs/mx330-baseline-and-setup.md#final-image-upscaling-on-the-mx330) took 12.77 s for 512 → 1024 and 28.30 s for 768 → 1536. Compare overlapping image tiles against full-frame inference for seams, memory and speed. Keep Lanczos available for preserving the source texture.
 - **Fast resolution coverage.** Broaden the [384×384 and 768×768 checks](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) before recommending those sizes. Check hands and object geometry.
 - **Compact weights on the device backend.** The current `make cuda` transformer and Qwen3 paths bypass device execution for compact INT8 weights. Implement and measure compact streaming and residency separately from the hybrid backend. Profile uploads, partial retention, prefetch and host memory cost. Compare first and repeated generations, including high-resolution VAE decode and transformer eviction.
 
