@@ -433,19 +433,34 @@ __global__ static void interleave_heads(float *out, const float *in, int seq,
     out[index] = in[(head * seq + token) * dim + index % dim];
 }
 
+// Cover up to 1536x1536 plus 512 text rows without changing reduction order.
+static const int max_cached_items = 76;
+static const int max_tuned_tokens = max_cached_items * softmax_threads;
+
 static bool long_attention_shape(int seq, int heads) {
-    return long_attention_enabled && heads == 24 && seq >= 2048 && seq <= 4096;
+    return long_attention_enabled && heads == 24 && seq >= 2048 && seq <= max_tuned_tokens;
 }
 
-static int attention_tile(int seq, int heads, size_t score_budget) {
+static int attention_tile(int seq, int heads, size_t fixed_bytes, bool resident = true) {
+    if (fixed_bytes >= workspace_limit) return 0;
     const size_t score_row_bytes = (size_t)seq * heads * sizeof(float);
-    size_t tile = score_budget / score_row_bytes;
+    const size_t capacity = (workspace_limit - fixed_bytes) / score_row_bytes;
+    const bool tuned = long_attention_shape(seq, heads);
+    // At 1024x1024 and above, 32 MiB gives short, unaligned score tiles.
+    // Prefer 128 or 64 rows when the other live buffers leave room.
+    if (tuned && seq > 4096) {
+        if (capacity >= 128) return 128;
+        if (capacity >= 64) return 64;
+    }
+    size_t tile = 32 * mib / score_row_bytes;
     if (tile > 256) tile = 256;
     // At these long shapes, cuBLAS scores tiles of 128 rows faster than
     // the larger unaligned tiles that fit in the score budget.
-    if (long_attention_shape(seq, heads) && seq > 2048 && tile > 128)
+    if (tuned && seq > 2048 && tile > 128)
         tile = 128;
     if (tile > (size_t)seq) tile = seq;
+    // Standalone attention can shrink further after a resident block fails.
+    if (tile > capacity) return resident ? 0 : (int)capacity;
     return (int)tile;
 }
 
@@ -467,7 +482,7 @@ static float *device_attention(float *result, float *dq, float *dk, const float 
     const int hidden = heads * dim;
     const long long head_stride = (long long)seq * dim;
     const bool cached_softmax = long_attention_shape(seq, heads);
-    const bool pack_qk = pack_attention_qk_enabled && heads == 24 && seq >= 512 && seq <= 4096;
+    const bool pack_qk = pack_attention_qk_enabled && heads == 24 && seq >= 512 && seq <= max_tuned_tokens;
     const int qk_leading = pack_qk ? dim : hidden;
     const long long qk_stride = pack_qk ? head_stride : dim;
     if (pack_qk) {
@@ -499,8 +514,14 @@ static float *device_attention(float *result, float *dq, float *dk, const float 
             softmax_rows_cached<16><<<score_rows, softmax_threads, 0, stream>>>(scores, seq);
         else if (seq <= 24 * softmax_threads)
             softmax_rows_cached<24><<<score_rows, softmax_threads, 0, stream>>>(scores, seq);
-        else
+        else if (seq <= 32 * softmax_threads)
             softmax_rows_cached<32><<<score_rows, softmax_threads, 0, stream>>>(scores, seq);
+        else if (seq <= 36 * softmax_threads)
+            softmax_rows_cached<36><<<score_rows, softmax_threads, 0, stream>>>(scores, seq);
+        else if (seq <= 56 * softmax_threads)
+            softmax_rows_cached<56><<<score_rows, softmax_threads, 0, stream>>>(scores, seq);
+        else
+            softmax_rows_cached<max_cached_items><<<score_rows, softmax_threads, 0, stream>>>(scores, seq);
         if (cudaGetLastError() != cudaSuccess ||
             cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, dim, rows, seq, &one,
                                      dv, hidden, dim, scores, seq, score_stride, &zero,
@@ -528,10 +549,8 @@ static int offload_attention(float *first_out, float *second_out,
     if (positions > workspace_limit / (4 * dim * sizeof(float))) return 0;
     size_t elements = positions * dim;
     size_t matrix_bytes = elements * sizeof(float);
-    size_t score_budget = workspace_limit - 4 * matrix_bytes;
-    if (score_budget > 32 * mib) score_budget = 32 * mib;
     size_t score_row_bytes = positions * sizeof(float);
-    int tile = attention_tile(seq, heads, score_budget);
+    int tile = attention_tile(seq, heads, 4 * matrix_bytes, false);
     if (!tile || !prepare(4 * matrix_bytes + tile * score_row_bytes, 0)) return 0;
 
     float *dq = (float *)workspace;
@@ -1339,11 +1358,12 @@ int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *b
     const size_t combined_bytes = align_bytes(combined_elements * sizeof(float));
 
     const size_t score_row = (size_t)heads * seq;
-    const int tile = attention_tile(seq, heads, 32 * mib);
-    if (!tile) return 0;
     const size_t rope_elements = (size_t)seq * dim;
-    const size_t attention_bytes = align_bytes(
-        (4 * matrix_elements + tile * score_row + 2 * rope_elements + 2 * dim) * sizeof(float));
+    const size_t state_bytes = block->chain ? matrix_bytes + (size_t)3 * hidden * sizeof(float) : 0;
+    const size_t fixed = (4 * matrix_elements + 2 * rope_elements + 2 * dim) * sizeof(float);
+    const int tile = attention_tile(seq, heads, fused_bytes + combined_bytes + state_bytes + fixed);
+    if (!tile) return 0;
+    const size_t attention_bytes = align_bytes(fixed + tile * score_row * sizeof(float));
 
     const size_t input_weight_count = (size_t)hidden * fused_width;
     const size_t output_weight_count = (size_t)hidden * combined_width;
@@ -1366,7 +1386,7 @@ int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *b
     const size_t after_input = combined_offset + combined_bytes;
     const size_t scratch_bytes = input_stage_bytes > after_input ? input_stage_bytes : after_input;
     const size_t state_offset = fused_bytes + scratch_bytes;
-    const size_t bytes = state_offset + (block->chain ? matrix_bytes + (size_t)3 * hidden * sizeof(float) : 0);
+    const size_t bytes = state_offset + state_bytes;
     if (bytes > workspace_limit) return 0;
     if (!prepare(bytes, pin_bytes)) return abort_offload(true);
 
@@ -1589,13 +1609,8 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
     const size_t norm_bytes = align_bytes((size_t)rows_max * hidden * sizeof(float));
     const size_t mod_bytes = align_bytes((size_t)12 * hidden * sizeof(float));
     const size_t score_row = (size_t)heads * seq;
-    const int tile = attention_tile(seq, heads, 32 * mib);
-    if (!tile) return 0;
     const size_t rope_elements = (size_t)seq * dim;
-    const size_t attention_bytes = align_bytes(
-        (4 * matrix_elements + tile * score_row + 2 * rope_elements + 4 * dim) * sizeof(float));
     const size_t gate_bytes = align_bytes((size_t)rows_max * mlp * sizeof(float) * (int8_mlp ? 1 : 2));
-    const size_t middle_bytes = gate_bytes > attention_bytes ? gate_bytes : attention_bytes;
     const size_t attention_weights = (size_t)hidden * hidden;
     const size_t mlp_weights = (size_t)mlp * hidden;
     const size_t max_bf16_count = !int8_mlp && mlp_weights > attention_weights ? mlp_weights : attention_weights;
@@ -1612,7 +1627,13 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
         if (input_scratch > projection_bytes) projection_bytes = input_scratch;
         if (output_scratch > projection_bytes) projection_bytes = output_scratch;
     }
-    const size_t bytes = matrix_bytes + norm_bytes + mod_bytes + middle_bytes + projection_bytes;
+    const size_t outside = matrix_bytes + norm_bytes + mod_bytes + projection_bytes;
+    const size_t fixed = (4 * matrix_elements + 2 * rope_elements + 4 * dim) * sizeof(float);
+    const int tile = attention_tile(seq, heads, outside + fixed);
+    if (!tile) return 0;
+    const size_t attention_bytes = align_bytes(fixed + tile * score_row * sizeof(float));
+    const size_t middle_bytes = gate_bytes > attention_bytes ? gate_bytes : attention_bytes;
+    const size_t bytes = outside + middle_bytes;
     const size_t largest_upload = int8_mlp && mlp_weights > bf16_bytes ? mlp_weights : bf16_bytes;
     const size_t pin_bytes = capped_staging_bytes(largest_upload);
     if (bytes > workspace_limit) return 0;

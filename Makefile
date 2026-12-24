@@ -47,6 +47,7 @@ endif
 	@echo "  make clean    - Remove build artifacts"
 	@echo "  make test     - Run inference test"
 	@echo "  make test-compact - Check installed Quality and Fast models"
+	@echo "  make test-cuda-attention - Check long attention on SM 6.1 (no weights needed)"
 	@echo "  make test-downloads - Test the downloaders offline (no weights needed)"
 	@echo "  make test-upscale - Check 2x enlargement (Quality when x2plus is installed)"
 	@echo "  make test-predictions - Check FLUX.2 preview math (no weights needed)"
@@ -195,7 +196,12 @@ test:
 test-quick:
 	@python3 run_test.py --flux-binary ./$(TARGET) --quick
 
-.PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions test-schedules test-upscale
+.PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions test-schedules test-upscale test-cuda-attention
+test-cuda-attention:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
+	$(NVCC) -O3 -arch=$(or $(GPU_ARCH),sm_61) debug/test_cuda_attention.cu -L$(CUDA_HOME)/lib64 -lcublas -o "$$tmp/test"; \
+	IRIS_CUDA_OFFLOAD_MIB=640 "$$tmp/test"
+
 QUALITY_DIR ?= iris-lite-quality
 FAST_DIR ?= iris-lite-fast
 test-compact:

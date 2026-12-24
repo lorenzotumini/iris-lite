@@ -501,6 +501,8 @@ The device backend keeps weights resident when there is room and streams them wh
 
 The hybrid build keeps activations on the GPU across consecutive single blocks by default when the workspace fits. This works with BF16 weights, Quality and Fast. Reference images in ordinary Klein and Quality increase the workspace required. Fast supports text-to-image only. The engine can fall back to one resident block at a time, then to separate CUDA or CPU operations. The verbose log reports completed GPU-resident single-block sequences and peak device workspace.
 
+On SM 6.1, Klein 4B uses [tuned attention](docs/block-residency-and-chaining.md#attention-above-4096-tokens) for up to 9,728 combined image, text and reference tokens. Larger sequences use the original tiled attention when it fits. The workspace also affects which operations stay on the GPU. On the 2 GiB MX330, `IRIS_CUDA_OFFLOAD_MIB=1024` kept Quality single blocks and TAEF2 decoding on the GPU at 1024×1024 with 128 text rows. Leave room for other applications and CUDA allocations when raising the limit.
+
 | Setting | Effect |
 | --- | --- |
 | `IRIS_CUDA_OFFLOAD_MIB` | Sets the GPU workspace budget in MiB. Default is 640. |

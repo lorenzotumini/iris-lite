@@ -80,7 +80,7 @@ into the old K buffer. The transforms and result fit in the existing
 scratch space for resident single blocks, joint attention, and separate
 projections.
 The hybrid engine selects this packing on compute capability 6.1 for
-24 heads and 512–4,096 tokens. Set `IRIS_CUDA_ATTENTION_PACK_QK=0` to
+24 heads and 512–9,728 tokens. Set `IRIS_CUDA_ATTENTION_PACK_QK=0` to
 compare with the interleaved layout.
 
 A synthetic sweep timed six alternating full attention pairs per shape,
@@ -133,9 +133,10 @@ reduction. At the original tile, the cached variants with and without
 shuffles saved 23.15 and 23.06 ms, respectively.
 
 The long-sequence path caches scores and exponentials in registers at
-2,048–4,096 tokens for 24 heads on compute capability 6.1. Above 2,048
-tokens it caps the query tile at 128 rows, subject to the existing score
-buffer budget. The cached softmax uses the original FP32 arithmetic and
+2,048–9,728 tokens for 24 heads on compute capability 6.1. Above 2,048
+tokens it caps the query tile at 128 rows. The [high-resolution extension](#attention-above-4096-tokens)
+can use more than 32 MiB for scores within the workspace limit.
+The cached softmax uses the original FP32 arithmetic and
 reduction order. At the same tile size, the sweep reproduced the original
 outputs exactly. Changing tile size led cuBLAS to use a different FP32
 summation order at some shapes. The largest observed absolute difference
@@ -187,7 +188,7 @@ INT8 sidecar. Scripts, timings, and resource samples are in
 On 2026-12-24, a scratch build based on `95bf72c` extended the SM 6.1
 attention optimizations to 4,608 tokens. A 1024×1024 image already uses
 4,096 tokens. Adding even the shortest Fast prompt takes the sequence
-past the production cutoff.
+past the previous cutoff.
 
 The trial packed Q and K by head and added a softmax kernel holding
 36 values per lane across 128 threads. The previous 32-value kernel
@@ -243,10 +244,94 @@ also varied, including 3.8 s less CPU decoding, so the full 51.01 s
 difference cannot be attributed to attention. Each row represents one
 generation. Other prompt lengths were tested only in isolation.
 
-The production cutoff and workspace default are unchanged. The local WSL
-directory `~/iris-lite-laptop/scale-attention.gQ5R81` holds
+The local WSL directory `~/iris-lite-laptop/scale-attention.gQ5R81` holds
 `attention-4608.patch`, the scratch build, sweep, interface checks,
 output and resource samples.
+
+#### Larger images and integration
+
+The hybrid engine now tunes attention through 9,728 tokens, enough for a
+1536×1536 image and 512 text rows. The same code serves single blocks,
+double blocks and separate attention calls for BF16 and compact weights.
+The additional softmax kernels hold 36, 56 or 76 values per thread.
+CUDA 12.4 reported no register spills on SM 6.1. Above 9,728 tokens the
+original tiled implementation remains available. The default workspace
+limit is still 640 MiB.
+
+On the MX330, four alternating rounds per length used fixed FP32 inputs,
+24 heads of width 128 and 128 text rows. Each column adds one optimization
+to the previous one. Times are median milliseconds per attention call,
+including packing. The sweep timed just the attention operation.
+
+| Equivalent side | Tokens | Original rows | Original | Packed Q/K | 128 rows | Cached softmax |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1152 | 5,312 | 65 | 1,384.65 | 1,013.93 | 820.47 | 713.03 |
+| 1280 | 6,528 | 53 | 2,251.60 | 1,405.64 | 1,225.71 | 987.60 |
+| 1536 | 9,344 | 37 | 5,720.16 | 3,253.14 | 2,494.64 | 2,059.23 |
+
+At 6,528 tokens, changing the tile size changed the output by at most
+`7.53e-7`. The other two lengths matched exactly. The standalone benchmark
+held extra copies of the inputs on the device for repeatability.
+
+`make test-cuda-attention` checks the tile budget and compares joint
+attention with the untuned standalone path on SM 6.1. At 4,097, 4,608,
+4,609, 7,168, 7,169, 9,728 and 9,729 tokens the largest absolute error
+was `2.69e-7` or less. The last case used the original path.
+
+#### Workspace at higher resolutions
+
+These are workspace estimates in MiB from the hybrid allocation formulas
+for Klein 4B with 128 text rows, no references and room for 128 query
+rows. The columns describe alternative uses of one allocation. TAEF2
+also needs weights and convolution scratch beyond the three feature
+buffers shown.
+
+| Side | INT8 single chain | BF16 single chain | INT8 double block | Separate INT8 input with SwiGLU | Separate INT8 input alone | TAEF2 features |
+|---:|---:|---:|---:|---:|---:|---:|
+| 768 | 572.8 | 669.5 | 315.3 | 427.6 | 373.2 | 432 |
+| 1024 | 935.0 | 944.7 | 532.3 | 742.6 | 588.5 | 768 |
+| 1152 | 1,155.0 | 1,188.0 | 664.1 | 933.9 | 719.2 | 972 |
+| 1280 | 1,400.8 | 1,459.9 | 811.3 | 1,147.6 | 865.3 | 1,200 |
+| 1536 | 1,970.1 | 2,089.7 | 1,152.3 | 1,642.6 | 1,203.5 | 1,728 |
+
+The INT8 transposed layouts, panel multiplication and upload overlap
+have no upper row cutoff. They require a GPU projection. At 1024 and
+640 MiB the separate projection fits only after moving SwiGLU to the
+host. At 1152 the input projection itself exceeds the cap and compact
+weights fall back to the CPU. Shorter score tiles can rescue some double
+blocks but do not shrink the single-block input accumulator. At 1536
+the INT8 chain would leave too little room for CUDA and the desktop on
+a 2 GiB card. Test smaller projection buffers and TAEF2 strips before
+raising the cap further.
+
+On 2026-12-24, a scratch build allowed growth beyond 640 MiB up to
+1,536 MiB if CUDA reported enough free memory plus reusable workspace.
+The MX330 reported about 1,627 MiB combined. Two fresh processes generated
+the same Fast prompt at 1280×1280 using 48 saved text rows, seed 2731,
+one step, TAEF2 and four OpenBLAS threads. Wall times exclude the
+6.0 s text encode and OS cache warm-up.
+
+| Reserve | Peak workspace | Sampled VRAM | Peak RSS | Denoising | Decode | Wall |
+|---:|---:|---:|---:|---:|---:|---:|
+| 512 MiB | 855.6 MiB | 903 MiB | 5.98 GiB | 60.80 s | 29.8 s CPU | 91.64 s |
+| 192 MiB | 1,384.6 MiB | 1,433 MiB | 4.29 GiB | 41.40 s | 3.9 s GPU | 46.17 s |
+
+Both runs used 25 tuned attention calls, five resident double blocks
+and 55 panel multiplications with overlapped uploads. The smaller
+reserve allowed all 20 single blocks to run as one chain and the
+1,214 MiB decoder to reuse the allocation. The resulting images differed
+by 2.45 RGB levels on average (maximum 113, range 0–255).
+
+These are individual trials on AC. The first run recorded 1,247 pages
+of WSL swap-out and no swap-in. It also released and reallocated the
+projection workspace after repeated refusals to grow. The second run
+had no swap activity. Treat the times as evidence of which paths fit.
+Before enabling automatic growth, check the budget before freeing
+buffers, preserve explicit limits and test with other GPU users.
+
+The sweep, allocation estimates, trial patch and logs are in
+`~/iris-lite-laptop/scale-next.0olBP2`. The integrated build passed
+all three FLUX.2 `make test` comparisons, including image-to-image.
 
 ---
 

@@ -17,7 +17,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
   - Within-block residency for double blocks and across-block chaining for single blocks (`IRIS_CUDA_SINGLE_CHAIN`) across txt2img, img2img, and multi-ref.
   - Fused INT8 SwiGLU epilogue and transposed INT8 weights on Pascal SM 6.1 for both single-block projections and the double-block MLPs. Transposition starts at 512 rows, counted separately for each double-block stream.
   - Overlapped uploads, transposes and matrix multiplication for those INT8 projections. Each group of output channels uses the existing pinned and device buffers.
-  - Tiled GPU attention and joint attention with head-major Q/K packing and long-sequence tuning on SM 6.1.
+  - Tiled GPU attention and joint attention with head-major Q/K packing and long-sequence tuning on SM 6.1 [through 9,728 tokens](docs/block-residency-and-chaining.md#larger-images-and-integration), including text and references.
   - Shared forward pass (`flux_forward_internal`) and unified single-block runner (`iris_cuda_offload_single_block`).
 - **Text conditioning and VAE:**
   - Qwen3 padding skip (saved 2.0–2.8 s), mapped token lookup (encoding RSS 7.93 → 5.79 GiB), INT8 Qwen3 weights with FP32 activations (encoding RSS 5.76 → 3.21 GiB), and exact FP32 embedding export/reuse (`-e` / `--save-embeddings`).
@@ -57,7 +57,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 ### Planned
 
 - **Quality conditioning coverage.** Compare adaptive and original 512-row results on additional portrait seeds and multi-reference edits.
-- **High-resolution generation.** Consider integrating [attention tuning through 4,608 tokens](docs/block-residency-and-chaining.md#attention-above-4096-tokens) on SM 6.1. At 1024×1024, the Quality trial took 146.58 s at the default 640 MiB and 85.47 s at 1 GiB. The [larger workspace](docs/mx330-baseline-and-setup.md#native-quality-generation-at-512-768-and-1024) also enabled single-block chaining and TAEF2 GPU decode. Test raising the budget when enough VRAM is free, smaller TAEF2 buffers for tighter budgets and TAEF2 acceleration outside the hybrid build.
+- **High-resolution generation.** At [1024×1024](docs/block-residency-and-chaining.md#attention-above-4096-tokens), Quality took 146.58 s at 640 MiB and 85.47 s at 1 GiB. Refine the [adaptive workspace trial](docs/block-residency-and-chaining.md#workspace-at-higher-resolutions) using the actual buffer requirements and free VRAM. Preserve explicit limits and check fallback under memory pressure. Test smaller INT8 projection buffers, TAEF2 strips and TAEF2 acceleration outside the hybrid build.
 - **Upscaling coverage.** Check tile joins on larger inputs, especially text and regular patterns under tight memory limits. Keep [GFPGAN](docs/mx330-baseline-and-setup.md#face-restoration-with-gfpgan) experimental given the changes to facial features.
 - **Fast resolution coverage.** Broaden the [384×384 and 768×768 checks](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) before recommending those sizes. Check hands and object geometry.
 - **Compact weights on the device backend.** The current `make cuda` transformer and Qwen3 paths bypass device execution for compact INT8 weights. Implement and measure compact streaming and residency separately from the hybrid backend. Profile uploads, partial retention, prefetch and host memory cost. Compare first and repeated generations, including high-resolution VAE decode and transformer eviction.
