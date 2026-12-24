@@ -11,7 +11,7 @@ UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
 # Source files
-SRCS = iris.c iris_kernels.c iris_tokenizer.c iris_vae.c iris_taef2.c iris_transformer_flux.c iris_transformer_zimage.c iris_transformer_flux3.c iris_sample.c iris_image.c jpeg.c iris_safetensors.c iris_qwen3.c iris_qwen3_tokenizer.c terminals.c
+SRCS = iris.c iris_kernels.c iris_tokenizer.c iris_vae.c iris_taef2.c iris_transformer_flux.c iris_transformer_zimage.c iris_transformer_flux3.c iris_sample.c iris_image.c iris_upscale.c jpeg.c iris_safetensors.c iris_qwen3.c iris_qwen3_tokenizer.c terminals.c
 OBJS = $(SRCS:.c=.o)
 CLI_SRCS = iris_cli.c linenoise.c embcache.c
 CLI_OBJS = $(CLI_SRCS:.c=.o)
@@ -48,6 +48,7 @@ endif
 	@echo "  make test     - Run inference test"
 	@echo "  make test-compact - Check installed Quality and Fast models"
 	@echo "  make test-downloads - Test the downloaders offline (no weights needed)"
+	@echo "  make test-upscale - Check 2x enlargement (Quality when x2plus is installed)"
 	@echo "  make test-predictions - Check FLUX.2 preview math (no weights needed)"
 	@echo "  make test-schedules - Check Quality three-step schedules (no weights needed)"
 	@echo "  make iris-quantize - Build the FLUX.2 INT8 checkpoint and sidecar packer"
@@ -107,7 +108,7 @@ cuda-offload: clean
 		DEV_LDFLAGS="-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ -lopenblas"
 	@echo "Built with OpenBLAS and experimental CUDA offload"
 
-iris_cuda_offload.o: iris_cuda_offload.cu iris_cuda_offload.h iris_taef2.h iris.h
+iris_cuda_offload.o: iris_cuda_offload.cu iris_cuda_offload.h iris_taef2.h iris_upscale.h iris.h
 	$(DEV_CC) -c -o $@ $<
 
 rocm: clean
@@ -194,11 +195,14 @@ test:
 test-quick:
 	@python3 run_test.py --flux-binary ./$(TARGET) --quick
 
-.PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions test-schedules
+.PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions test-schedules test-upscale
 QUALITY_DIR ?= iris-lite-quality
 FAST_DIR ?= iris-lite-fast
 test-compact:
 	@python3 debug/test_fast.py "$(FAST_DIR)" "$(QUALITY_DIR)" --binary ./$(TARGET) $(if $(filter 1,$(SHARED)),--shared)
+
+test-upscale:
+	@python3 debug/test_upscale.py ./$(TARGET)
 
 test-downloads:
 	@python3 debug/test_download.py
@@ -266,6 +270,8 @@ endif
 # Dependencies
 # =============================================================================
 iris.o: iris.c iris.h iris_sample.h iris_kernels.h iris_safetensors.h iris_qwen3.h
+iris_upscale.o iris_upscale.mps.o: iris_upscale.h iris.h iris_kernels.h
+iris.o iris.mps.o: iris_upscale.h
 iris_kernels.o: iris_kernels.c iris_kernels.h iris_cuda_offload.h
 iris_tokenizer.o: iris_tokenizer.c iris.h
 iris_vae.o: iris_vae.c iris.h iris_kernels.h iris_taef2.h

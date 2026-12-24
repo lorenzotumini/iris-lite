@@ -20,6 +20,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
   - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
   - [Lanczos color with x2plus detail](#lanczos-color-with-x2plus-detail)
+  - [Integrated 2x upscaling](#integrated-2x-upscaling)
 
 ---
 
@@ -669,7 +670,7 @@ alongside Lanczos. They do not establish a universal quality ranking.
 
 The local WSL directory `~/iris-lite-laptop/scale.P2gAe4` holds
 the scratch programs, weights, logs and images for both experiments.
-The production CLI has no dedicated learned upscaling command yet.
+The [integrated command](#integrated-2x-upscaling) below uses x2plus with color preservation.
 
 ### Face restoration with GFPGAN
 
@@ -756,3 +757,40 @@ one warm-up per input, excluding both upscalers and file I/O). Three
 temporary float planes took 12 and 27 MiB respectively. The local
 WSL directory `~/iris-lite-laptop/scale.P2gAe4/detail` holds the
 prototype, checks, measurements and comparison viewer source.
+
+### Integrated 2x upscaling
+
+On 2026-12-24 the hybrid CUDA build enlarged the saved café portraits
+with `./iris --upscale quality -i input.png -o output.png`. Quality uses
+the wide, protected blend above. Fast uses Lanczos alone and reproduced
+the earlier 512 → 1024 Lanczos PNG byte for byte.
+
+| Square sides | Workspace limit | Peak workspace | Sampled VRAM | Wall | Mean / max RGB difference |
+|---|---:|---:|---:|---:|---:|
+| 512 → 1024 | 640 MiB | 218.7 MiB | 267 MiB | 13.57 s | 0.000036 / 1 |
+| 768 → 1536 | 640 MiB | 378.7 MiB | 427 MiB | 29.12 s | 0.000038 / 1 |
+| 512 → 1024 | 192 MiB | 162.7 MiB | 211 MiB | 39.79 s | 0.065505 / 11 |
+
+Each row covers one fresh process including CUDA startup, model loading,
+both upscales, color preservation and PNG I/O. VRAM was sampled every
+80 ms. Differences use the earlier full-frame x2plus and wide blend as
+the reference on a 0–255 scale. Timings are spot checks.
+
+An initial 512-pixel tile with 32 pixels of context produced visible
+numerical discontinuities at internal edges on the 768 portrait (maximum
+RGB difference 45). The integrated path keeps the residual blocks
+together for inputs up to 1024×1024 at the default budget. It runs the
+last expansion and three convolutions in strips with four extra rows
+per internal edge. A rolling buffer holds the blur rows for the blend.
+The earlier full-frame x2plus experiment peaked at 1299 MiB on the
+768 input. Strips brought that down to 427 MiB including the blend.
+
+Larger inputs and tighter budgets can still require overlapping input
+tiles. The 192 MiB run used 384-pixel tiles with 96 pixels of context
+at internal edges. Expect additional work and possible small differences
+near joins. CPU inference uses 256-pixel tiles.
+
+In a two-step 96×64 Quality run, the enlarged final PNG and both types
+of enlarged intermediate previews matched separate upscales of the
+native PNGs byte for byte. The interactive load, Fast upscale and save
+sequence also preserved the seed and matched the standalone command.

@@ -12,6 +12,7 @@ show_usage() {
     echo "  quality       Iris Lite Quality (FLUX.2 Klein 4B INT8, 4 steps, t2i + edit, 6.87 GiB)"
     echo "  fast          Iris Lite Fast (Klein 4B RDM INT8, 1 step, t2i only, 6.87 GiB)"
     echo "  taef2         FLUX.2 image encoder and decoder only (10.7 MB)"
+    echo "  x2plus        Optional Quality 2x upscaler (67 MB, shared cache)"
     echo ""
     echo "All FLUX.2 downloads include TAEF2 in the shared cache."
     echo "For lite, DIR is the parent of both model folders."
@@ -50,6 +51,10 @@ shift
 case "$MODEL" in
     -h|--help)
         show_usage 0
+        ;;
+    x2plus)
+        # Reuse the standard-library ZIP extractor. Never send HF_TOKEN to GitHub.
+        exec python3 "$(dirname "$0")/download_model.py" x2plus "$@"
         ;;
     lite|quality|fast|taef2)
         OUT=""

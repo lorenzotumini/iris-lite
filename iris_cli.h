@@ -11,9 +11,12 @@ enum {
     IRIS_SHOW_STEPS = 1,
     IRIS_SAVE_STEPS = 2,
     IRIS_SHOW_PREDICTIONS = 4,
-    IRIS_SAVE_PREDICTIONS = 8
+    IRIS_SAVE_PREDICTIONS = 8,
+    IRIS_UPSCALE_PREVIEWS = 16
 };
 
+iris_upscale_mode iris_cli_upscale_mode(const char *arg);
+int iris_cli_upscale_file(const char *src, const char *dst, iris_upscale_mode mode);
 int iris_cli_check_previews(iris_ctx *ctx, int *flags);
 void iris_cli_start_previews(iris_ctx *ctx, int flags, const char *output,
                              int64_t seed, int steps, int quiet);

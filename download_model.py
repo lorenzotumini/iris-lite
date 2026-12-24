@@ -15,6 +15,9 @@ import argparse
 import hashlib
 import os
 import re
+import pickletools
+import urllib.request
+import zipfile
 import shutil
 import sys
 import tempfile
@@ -43,6 +46,7 @@ Compact INT8 models (recommended for low-memory systems):
   quality       Iris Lite Quality (FLUX.2 Klein 4B INT8, 4 steps, t2i + edit, 6.87 GiB)
   fast          Iris Lite Fast (Klein 4B RDM INT8, 1 step, t2i only, 6.87 GiB)
   taef2         FLUX.2 image encoder and decoder only (10.7 MB)
+  x2plus        Optional Quality 2x upscaler (67 MB, shared cache)
 
 All FLUX.2 downloads include TAEF2 in the shared cache.
 For lite, DIR is the parent of both model folders.
@@ -152,7 +156,7 @@ def install_compact(kind, out, token, peer=None):
     print(f"{kind} ready in {out}")
 
 
-def taef2_cache():
+def shared_cache():
     root = Path(os.environ.get("XDG_CACHE_HOME", ""))
     return (root if root.is_absolute() else Path.home() / ".cache") / "iris-lite"
 
@@ -164,11 +168,43 @@ def download_compact(args):
         install_compact("quality", quality, args.token, fast)
         install_compact("fast", fast, args.token, quality)
     elif args.model == "taef2":
-        install_compact("taef2", Path(args.output_dir or taef2_cache()), args.token)
+        install_compact("taef2", Path(args.output_dir or shared_cache()), args.token)
         return
     else:
         install_compact(args.model, Path(args.output_dir or MODELS[args.model][1]), args.token)
-    install_compact("taef2", taef2_cache(), args.token)
+    install_compact("taef2", shared_cache(), args.token)
+
+
+X2PLUS_URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth"
+X2PLUS_SHA256 = "49fafd45f8fd7aa8d31ab2a22d14d91b536c34494a5cfe31eb5d89c2fa266abb"
+X2PLUS_PACKED = "f864583efa5f03d679c5aa081e33bf389070c8c3dbf5d411fe1243b221f87a8c"
+
+
+def install_x2plus(out):
+    """Extract the pinned EMA tensors in network order without executing pickle."""
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / "x2plus.bin"
+    if verified(target, X2PLUS_PACKED):
+        print(f"Already installed: {target}")
+        return
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        source = Path(tmp) / "x2plus.pth"
+        packed = Path(tmp) / target.name
+        print(f"Downloading Real-ESRGAN x2plus to {out}...", flush=True)
+        with urllib.request.urlopen(X2PLUS_URL, timeout=90) as response, source.open("wb") as f:
+            shutil.copyfileobj(response, f)
+        if not verified(source, X2PLUS_SHA256):
+            raise ValueError("Invalid x2plus checkpoint checksum")
+        # This specific archive stores one contiguous FP32 array per tensor.
+        # Storage keys occur in graph order, unlike the ZIP directory.
+        with zipfile.ZipFile(source) as z, packed.open("wb") as f:
+            for op, key, _ in pickletools.genops(z.read("archive/data.pkl")):
+                if op.name == "BINUNICODE" and key.isdecimal():
+                    f.write(z.read("archive/data/" + key))
+        if not verified(packed, X2PLUS_PACKED):
+            raise ValueError("Invalid packed x2plus checksum")
+        packed.replace(target)
+    print(f"Installed {target}")
 
 
 def main():
@@ -181,7 +217,7 @@ def main():
     )
     parser.add_argument(
         'model',
-        choices=[*MODELS, "lite", "taef2"],
+        choices=[*MODELS, "lite", "taef2", "x2plus"],
         help='Model, lite bundle or taef2 image encoder and decoder'
     )
     parser.add_argument(
@@ -195,6 +231,14 @@ def main():
         help='HuggingFace authentication token (for gated models like 9B)'
     )
     args = parser.parse_args()
+
+    if args.model == "x2plus":
+        try:
+            install_x2plus(Path(args.output_dir or shared_cache()))
+        except Exception as exc:
+            print(f"Download failed: {exc}", file=sys.stderr)
+            return 1
+        return 0
 
     try:
         from huggingface_hub import snapshot_download
@@ -251,7 +295,7 @@ def main():
             token=token,
         )
         if args.model in ("4b", "4b-base", "9b", "9b-base"):
-            install_compact("taef2", taef2_cache(), token)
+            install_compact("taef2", shared_cache(), token)
         print()
         print(f"Download complete! Model saved to: {model_dir}")
         print()

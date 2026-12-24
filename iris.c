@@ -7,6 +7,7 @@
 
 #include "iris.h"
 #include "iris_sample.h"
+#include "iris_upscale.h"
 #if defined(IRIS_DEV) && !defined(USE_METAL)
 #include "iris_dev.h"
 #endif
@@ -259,18 +260,40 @@ static int file_exists(const char *path) {
     return stat(path, &st) == 0;
 }
 
-static int find_taef2(char *path, size_t size, const char *dir) {
-    int n = snprintf(path, size, "%s/vae/taef2.safetensors", dir);
-    if (n >= 0 && (size_t)n < size && file_exists(path)) return 1;
+static int cache_path(char *path, size_t size, const char *name) {
+    int n;
     const char *cache = getenv("XDG_CACHE_HOME");
     if (cache && *cache == '/') {
-        n = snprintf(path, size, "%s/iris-lite/taef2.safetensors", cache);
+        n = snprintf(path, size, "%s/iris-lite/%s", cache, name);
     } else {
         const char *home = getenv("HOME");
         if (!home || !*home) return 0;
-        n = snprintf(path, size, "%s/.cache/iris-lite/taef2.safetensors", home);
+        n = snprintf(path, size, "%s/.cache/iris-lite/%s", home, name);
     }
     return n >= 0 && (size_t)n < size && file_exists(path);
+}
+
+static int find_taef2(char *path, size_t size, const char *dir) {
+    int n = snprintf(path, size, "%s/vae/taef2.safetensors", dir);
+    if (n >= 0 && (size_t)n < size && file_exists(path)) return 1;
+    return cache_path(path, size, "taef2.safetensors");
+}
+
+int iris_x2_path(char *path, size_t size) {
+    const char *override = getenv("IRIS_X2PLUS_PATH");
+    if (override && *override) {
+        if (strlen(override) >= size) return 0;
+        strcpy(path, override);
+    } else if (!cache_path(path, size, "x2plus.bin")) return 0;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+           st.st_size == (long)(IRIS_X2_WEIGHTS * sizeof(float)) && access(path, R_OK) == 0;
+}
+
+int iris_upscale_available(iris_upscale_mode mode) {
+    char path[4096];
+    return mode == IRIS_UPSCALE_FAST ||
+           (mode == IRIS_UPSCALE_QUALITY && iris_x2_path(path, sizeof(path)));
 }
 
 /* Published Quality weights predate the Fast variant field. Check both

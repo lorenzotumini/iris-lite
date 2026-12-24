@@ -7,6 +7,7 @@ flux
 /iris-quantize
 
 # Model weights (large files)
+x2plus.bin
 /iris-lite-quality/
 /iris-lite-fast/
 /flux2-klein-1step-rdm/

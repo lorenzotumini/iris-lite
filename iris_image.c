@@ -310,13 +310,12 @@ static int save_png_with_metadata(const iris_image *img, FILE *f, int64_t seed, 
 
     /* Prepare raw image data with filter bytes */
     int channels = img->channels;
-    if (channels == 4) channels = 4;  /* RGBA */
-    else if (channels >= 3) channels = 3;  /* RGB */
-    else channels = 1;  /* Grayscale */
+    if (channels < 1 || channels > 4) return -1;
 
     size_t row_bytes = 1 + img->width * channels;  /* +1 for filter byte */
     size_t raw_len = img->height * row_bytes;
     uint8_t *raw = (uint8_t *)malloc(raw_len);
+    if (!raw) return -1;
 
     for (int y = 0; y < img->height; y++) {
         raw[y * row_bytes] = 0;  /* Filter: None */
@@ -721,7 +720,7 @@ static void png_unfilter_row(uint8_t *row, const uint8_t *prev_row,
     }
 }
 
-static iris_image *load_png(FILE *f) {
+static iris_image *load_png(FILE *f, int64_t *seed) {
     /* Verify signature */
     uint8_t sig[8];
     if (fread(sig, 1, 8, f) != 8) return NULL;
@@ -769,6 +768,15 @@ static iris_image *load_png(FILE *f) {
             /* Include the filter byte in each row before checking the total. */
             if (width > (INT_MAX / height - 1) / channels) goto fail;
             fseek(f, 4, SEEK_CUR);  /* Skip CRC */
+        } else if (seed && !strcmp(chunk_type, "tEXt") && chunk_len > 10 && chunk_len < 32) {
+            char text[32] = {0};
+            if (fread(text, 1, chunk_len, f) != chunk_len) goto fail;
+            if (!memcmp(text, "iris:seed", 10)) {
+                char *end;
+                long long value = strtoll(text + 10, &end, 10);
+                if (end == text + chunk_len && value >= 0) *seed = value;
+            }
+            fseek(f, 4, SEEK_CUR);
         } else if (strcmp(chunk_type, "IDAT") == 0) {
             /* Accumulate IDAT chunks */
             if (!width || chunk_len > SIZE_MAX - idat_len) goto fail;
@@ -873,6 +881,11 @@ static const char *get_extension(const char *path) {
 }
 
 iris_image *iris_image_load(const char *path) {
+    return iris_image_load_with_seed(path, NULL);
+}
+
+iris_image *iris_image_load_with_seed(const char *path, int64_t *seed) {
+    if (seed) *seed = -1;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
 
@@ -880,7 +893,7 @@ iris_image *iris_image_load(const char *path) {
     const char *ext = get_extension(path);
 
     if (strcasecmp(ext, "png") == 0) {
-        img = load_png(f);
+        img = load_png(f, seed);
     } else if (strcasecmp(ext, "ppm") == 0 || strcasecmp(ext, "pgm") == 0) {
         img = load_ppm(f);
     } else if (strcasecmp(ext, "jpg") == 0 || strcasecmp(ext, "jpeg") == 0) {
@@ -891,7 +904,7 @@ iris_image *iris_image_load(const char *path) {
         if (fread(magic, 1, 8, f) == 8) {
             fseek(f, 0, SEEK_SET);
             if (magic[0] == 0x89 && magic[1] == 'P' && magic[2] == 'N' && magic[3] == 'G') {
-                img = load_png(f);
+                img = load_png(f, seed);
             } else if (magic[0] == 'P' && (magic[1] == '5' || magic[1] == '6')) {
                 img = load_ppm(f);
             } else if (magic[0] == 0xFF && magic[1] == 0xD8) {

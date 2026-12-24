@@ -214,7 +214,8 @@ static double timer_end(void) {
 
 static void print_usage(const char *prog) {
     fprintf(stderr, "Iris Lite - C Image Generation\n\n");
-    fprintf(stderr, "Usage: %s [options]\n\n", prog);
+    fprintf(stderr, "Usage: %s [options]\n", prog);
+    fprintf(stderr, "       %s --upscale fast|quality -i INPUT -o OUTPUT (no model directory)\n\n", prog);
     fprintf(stderr, "Required:\n");
     fprintf(stderr, "  -d, --dir PATH        Path to model directory\n");
     fprintf(stderr, "  -p, --prompt TEXT     Text prompt for generation\n");
@@ -243,6 +244,8 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -q, --quiet           Silent mode, no output\n");
     fprintf(stderr, "  -v, --verbose         Detailed output\n");
     fprintf(stderr, "      --show            Display image in terminal (auto-detects Kitty/Ghostty/iTerm2/WezTerm/Konsole)\n");
+    fprintf(stderr, "      --upscale MODE    2x final image: fast (Lanczos), quality (x2plus with Lanczos color)\n");
+    fprintf(stderr, "      --upscale-previews Enlarge displayed and saved previews 2x with Lanczos\n");
     fprintf(stderr, "      --show-steps      Display each denoising step (slower)\n");
     fprintf(stderr, "      --show-predictions Display FLUX.2 clean predictions before the final step\n");
     fprintf(stderr, "      --save-steps      Save intermediate latents as NAME-step-N.png\n");
@@ -302,6 +305,8 @@ int main(int argc, char *argv[]) {
         {"show-steps", no_argument,       0, 'K'},
         {"show-predictions", no_argument, 0, 266},
         {"save-steps", no_argument,       0, 267},
+        {"upscale", required_argument, 0, 271},
+        {"upscale-previews", no_argument, 0, 272},
         {"save-predictions", no_argument, 0, 268},
         {"zoom",       required_argument, 0, 'z'},
         {"base",       no_argument,       0, 'B'},
@@ -349,6 +354,8 @@ int main(int argc, char *argv[]) {
     int use_mmap = 1;  /* mmap is default (fastest on MPS) */
     int show_image = 0;
     int previews = 0;
+    iris_upscale_mode upscale = IRIS_UPSCALE_NONE;
+    int generation_args = 0;
     int debug_py = 0;
     int force_base = 0;
     int no_license_info = 0;
@@ -358,6 +365,8 @@ int main(int argc, char *argv[]) {
     int opt;
     while ((opt = getopt_long(argc, argv, "d:p:o:W:H:s:g:S:i:t:e:n:qvhVmMD",
                               long_options, NULL)) != -1) {
+        if (opt != 271 && opt != 'i' && opt != 'o' && opt != 'k' && opt != 'q' &&
+            opt != 'v' && opt != 259 && opt != 'z') generation_args = 1;
         switch (opt) {
             case 'd': model_dir = optarg; break;
             case 'p': prompt = optarg; break;
@@ -390,6 +399,11 @@ int main(int argc, char *argv[]) {
             case 266: previews |= IRIS_SHOW_PREDICTIONS; break;
             case 267: previews |= IRIS_SAVE_STEPS; break;
             case 268: previews |= IRIS_SAVE_PREDICTIONS; break;
+            case 271:
+                upscale = iris_cli_upscale_mode(optarg);
+                if (!upscale) return 1;
+                break;
+            case 272: previews |= IRIS_UPSCALE_PREVIEWS; break;
             case 'z': terminal_set_zoom(atoi(optarg)); break;
             case 'B': force_base = 1; break;
             case 'L': params.schedule = IRIS_SCHEDULE_LINEAR; break;
@@ -487,6 +501,17 @@ int main(int argc, char *argv[]) {
 #endif
     }
 
+    if (!model_dir && upscale) {
+        if (num_inputs != 1 || !output_path || generation_args || optind != argc) {
+            fprintf(stderr, "Usage: %s --upscale fast|quality -i INPUT -o OUTPUT\n", argv[0]);
+            return 1;
+        }
+        if (iris_cli_upscale_file(input_paths[0], output_path, upscale)) return 1;
+        LOG_NORMAL("Saved 2x upscale to %s\n", output_path);
+        if (show_image) terminal_display_png(output_path, graphics_proto);
+        return 0;
+    }
+
     /* Validate required arguments */
     if (!model_dir) {
         fprintf(stderr, "Error: Model directory (-d) is required\n\n");
@@ -500,13 +525,25 @@ int main(int argc, char *argv[]) {
     }
     if (save_embeddings_path &&
         (!prompt || embeddings_path || output_path || num_inputs || noise_path ||
-         debug_py || show_image || previews)) {
+         debug_py || show_image || previews || upscale)) {
         fprintf(stderr, "Error: --save-embeddings requires -p and runs in encode-only mode\n");
         return 1;
     }
 
     int interactive_mode = (!prompt && !embeddings_path && !output_path && !debug_py);
 
+    if (interactive_mode && upscale) {
+        fprintf(stderr, "Error: use !upscale fast or !upscale quality on the selected interactive image.\n");
+        return 1;
+    }
+    if (upscale && !iris_upscale_available(upscale)) {
+        fprintf(stderr, "Error: install x2plus with ./download_model.sh x2plus or check IRIS_X2PLUS_PATH.\n");
+        return 1;
+    }
+    if (!interactive_mode && previews == IRIS_UPSCALE_PREVIEWS) {
+        fprintf(stderr, "Error: --upscale-previews requires a show or save preview option.\n");
+        return 1;
+    }
     if (!interactive_mode) {
         if (!prompt && !embeddings_path && !debug_py) {
             fprintf(stderr, "Error: Prompt (-p) or embeddings file (-e) is required\n\n");
@@ -822,6 +859,20 @@ int main(int argc, char *argv[]) {
     LOG_VERBOSE("Generated in %.1fs total\n", total_time);
     LOG_VERBOSE("  Output: %dx%d, %d channels\n",
                 output->width, output->height, output->channels);
+
+    if (upscale) {
+        iris_free(ctx);
+        ctx = NULL;
+        LOG_NORMAL("Upscaling to %dx%d...\n", output->width*2, output->height*2);
+        iris_image *large = iris_upscale(output, upscale);
+        if (!large) {
+            fprintf(stderr, "Error: upscaling failed. Saving the native image instead.\n");
+            preview_error = 1;
+        } else {
+            iris_image_free(output);
+            output = large;
+        }
+    }
 
     /* Save output */
     LOG_NORMAL("Saving...");

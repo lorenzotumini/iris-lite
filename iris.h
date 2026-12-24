@@ -252,6 +252,17 @@ iris_image *iris_generate_with_embeddings_and_noise(iris_ctx *ctx,
  * Returns NULL on error.
  */
 iris_image *iris_image_load(const char *path);
+/* Returns -1 in seed if the input has no Iris PNG seed. */
+iris_image *iris_image_load_with_seed(const char *path, int64_t *seed);
+
+typedef enum {
+    IRIS_UPSCALE_NONE, IRIS_UPSCALE_FAST, IRIS_UPSCALE_QUALITY
+} iris_upscale_mode;
+
+/* 2x final RGB enlargement. Quality requires the optional x2plus weights.
+ * Returns a new image or NULL. The input stays owned by the caller. */
+int iris_upscale_available(iris_upscale_mode mode);
+iris_image *iris_upscale(const iris_image *image, iris_upscale_mode mode);
 
 /*
  * Save image to file (format determined by extension).

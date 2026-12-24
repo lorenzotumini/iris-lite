@@ -276,6 +276,16 @@ static void output_preview(const iris_image *img, int step, int prediction) {
         preview.error = 1;
         return;
     }
+    iris_image *large = NULL;
+    if (preview.flags & IRIS_UPSCALE_PREVIEWS) {
+        large = iris_upscale(img, IRIS_UPSCALE_FAST);
+        if (!large) {
+            fprintf(stderr, "\nError: could not upscale %s %d\n", kind, step);
+            preview.error = 1;
+            return;
+        }
+        img = large;
+    }
     if (preview.flags & (prediction ? IRIS_SAVE_PREDICTIONS : IRIS_SAVE_STEPS)) {
         char path[CLI_MAX_PATH + 32];
         snprintf(path, sizeof(path), "%s-%s-%d.png", preview.stem, kind, step);
@@ -290,6 +300,7 @@ static void output_preview(const iris_image *img, int step, int prediction) {
         fprintf(stderr, "\n[%s %d]\n", prediction ? "Prediction" : "Step", step);
         terminal_display_image(img, cli_term_proto);
     }
+    iris_image_free(large);
 }
 
 static void cli_step_image_cb(int step, int total, const iris_image *img) {
@@ -308,7 +319,7 @@ static void cli_prediction_cb(int step, int total, const float *latent,
 void iris_cli_start_previews(iris_ctx *ctx, int flags, const char *output,
                              int64_t seed, int steps, int quiet) {
     memset(&preview, 0, sizeof(preview));
-    if (!flags) return;
+    if (!(flags & ~IRIS_UPSCALE_PREVIEWS)) return;
     if (steps == 1) {
         fprintf(stderr, "Warning: a single step has no intermediate previews\n");
         return;
@@ -698,6 +709,8 @@ static void cmd_help(void) {
     printf("  !detail               Toggle fine texture (Quality, !steps 3)\n");
     printf("  !explore <n> <prompt> Generate n thumbnail variations\n");
     printf("  !show                 Toggle terminal display\n");
+    printf("  !upscale fast|quality Enlarge last image 2x as a new reference\n");
+    printf("  !upscale-previews     Toggle fast 2x previews\n");
     printf("  !show-steps           Toggle showing each denoising step\n");
     printf("  !show-predictions     Toggle FLUX.2 clean predictions\n");
     printf("  !save-steps           Toggle saving intermediate step PNGs here\n");
@@ -715,6 +728,55 @@ static void cmd_help(void) {
     printf("\n");
     printf("Each generated/loaded image gets a $N reference ID.\n");
     printf("\n");
+}
+
+iris_upscale_mode iris_cli_upscale_mode(const char *arg) {
+    if (!strcmp(arg, "fast")) return IRIS_UPSCALE_FAST;
+    if (!strcmp(arg, "quality")) return IRIS_UPSCALE_QUALITY;
+    fprintf(stderr, "Error: choose fast or quality for 2x upscaling.\n");
+    return IRIS_UPSCALE_NONE;
+}
+
+static int save_image(const iris_image *img, const char *path, int64_t seed) {
+    return seed < 0 ? iris_image_save(img, path) : iris_image_save_with_seed(img, path, seed);
+}
+
+int iris_cli_upscale_file(const char *src, const char *dst, iris_upscale_mode mode) {
+    if (!iris_upscale_available(mode)) {
+        fprintf(stderr, "Error: install x2plus with ./download_model.sh x2plus or check IRIS_X2PLUS_PATH.\n");
+        return 1;
+    }
+    int64_t seed;
+    iris_image *img = iris_image_load_with_seed(src, &seed);
+    if (!img) {
+        fprintf(stderr, "Error: cannot load '%s'.\n", src);
+        return 1;
+    }
+    iris_image *out = iris_upscale(img, mode);
+    iris_image_free(img);
+    if (!out) {
+        fprintf(stderr, "Error: failed to upscale '%s'.\n", src);
+        return 1;
+    }
+    int rc = save_image(out, dst, seed);
+    iris_image_free(out);
+    if (rc) fprintf(stderr, "Error: cannot save '%s'.\n", dst);
+    return rc != 0;
+}
+
+static void cmd_upscale(char *arg) {
+    iris_upscale_mode mode = iris_cli_upscale_mode(skip_spaces(arg));
+    if (!mode) return;
+    if (!state.last_image[0]) {
+        fprintf(stderr, "Generate or !load an image first.\n");
+        return;
+    }
+    char path[CLI_MAX_PATH];
+    get_image_path(path, sizeof(path));
+    if (iris_cli_upscale_file(state.last_image, path, mode)) return;
+    snprintf(state.last_image, sizeof(state.last_image), "%s", path);
+    printf("Upscaled -> %s (ref $%d)\n", path, ref_add(path));
+    display_image(path);
 }
 
 static void cmd_save(char *arg) {
@@ -736,12 +798,13 @@ static void cmd_save(char *arg) {
     }
 
     /* Copy file */
-    iris_image *img = iris_image_load(state.last_image);
+    int64_t seed;
+    iris_image *img = iris_image_load_with_seed(state.last_image, &seed);
     if (!img) {
         fprintf(stderr, "Error: Cannot load last image.\n");
         return;
     }
-    if (iris_image_save(img, dest) == 0) {
+    if (save_image(img, dest, seed) == 0) {
         printf("Saved: %s\n", dest);
     } else {
         fprintf(stderr, "Error: Cannot save to '%s'\n", dest);
@@ -757,7 +820,8 @@ static void cmd_load(char *arg) {
         return;
     }
 
-    iris_image *img = iris_image_load(arg);
+    int64_t seed;
+    iris_image *img = iris_image_load_with_seed(arg, &seed);
     if (!img) {
         fprintf(stderr, "Error: Cannot load '%s'\n", arg);
         return;
@@ -766,7 +830,11 @@ static void cmd_load(char *arg) {
     /* Save to temp so we have a consistent path */
     char path[CLI_MAX_PATH];
     get_image_path(path, sizeof(path));
-    iris_image_save(img, path);
+    if (save_image(img, path, seed)) {
+        iris_image_free(img);
+        fprintf(stderr, "Error: cannot save '%s'.\n", path);
+        return;
+    }
 
     /* Update state and register as reference */
     snprintf(state.last_image, sizeof(state.last_image), "%s", path);
@@ -1040,6 +1108,10 @@ static int process_command(char *line) {
 
     if (starts_with_ci(cmd, "help")) {
         cmd_help();
+    } else if (starts_with_ci(cmd, "upscale-previews")) {
+        toggle_preview(IRIS_UPSCALE_PREVIEWS, "Fast 2x previews");
+    } else if (starts_with_ci(cmd, "upscale")) {
+        cmd_upscale(cmd + 7);
     } else if (starts_with_ci(cmd, "save-predictions")) {
         toggle_preview(IRIS_SAVE_PREDICTIONS, "Save predictions");
     } else if (starts_with_ci(cmd, "save-steps")) {

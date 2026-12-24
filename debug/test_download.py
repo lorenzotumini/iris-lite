@@ -3,6 +3,8 @@
 
 import hashlib
 import os
+import pickle
+import zipfile
 from pathlib import Path
 import subprocess
 import sys
@@ -169,6 +171,32 @@ class DownloadTests:
         self.assertFalse((self.out / "escape").exists())
         manifest.write_text("")
         self.download("fast", "-o", self.fast, fail=True)
+
+    def test_x2plus(self):
+        # A local, deliberately out-of-order archive exercises both entry
+        # points without downloading the model or installing torch.
+        source = self.root / "example.pth"
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("archive/data.pkl", pickle.dumps(["20", "10"], protocol=2))
+            archive.writestr("archive/data/10", b"second")
+            archive.writestr("archive/data/20", b"first")
+        py = (ROOT / "download_model.py").read_text()
+        for key, value in (("X2PLUS_URL", source.as_uri()),
+                           ("X2PLUS_SHA256", sha(source.read_bytes())),
+                           ("X2PLUS_PACKED", sha(b"firstsecond"))):
+            line = next(line for line in py.splitlines() if line.startswith(key + " ="))
+            py = py.replace(line, f"{key} = {value!r}")
+        (self.root / "download_model.py").write_text(py)
+        self.download("x2plus")
+        target = self.cache.parent / "x2plus.bin"
+        self.assertEqual(target.read_bytes(), b"firstsecond")
+        self.download("x2plus", "-o", self.out)
+        self.assertEqual((self.out / "x2plus.bin").read_bytes(), target.read_bytes())
+        source.write_bytes(b"corrupt")
+        self.download("x2plus")
+        target.write_bytes(b"old")
+        self.download("x2plus", fail=True)
+        self.assertEqual(target.read_bytes(), b"old")
 
     def test_decoder(self):
         self.download("taef2")

@@ -1,6 +1,7 @@
 /* CPU inference with selective CUDA projections and streamed BF16 or INT8 weights. */
 #include "iris_cuda_offload.h"
 #include "iris_taef2.h"
+#include "iris_upscale.h"
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -748,6 +749,84 @@ static bool vae_conv_device(float *out, const float *in, const float *weight,
                         pixels) != CUBLAS_STATUS_SUCCESS) return false;
     }
     return true;
+}
+
+/* x2plus shares the denoiser's bounded allocation and tiled cuBLAS convolution. */
+static const int x2_tile = 4096;
+static const int x2_columns = x2_tile * 9 * 192;
+
+__global__ static void x2_bias(float *dst, const float *bias, int area, int n, int activate) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = dst[i] + bias[i / area];
+        dst[i] = activate && v < 0 ? 0.2f*v : v;
+    }
+}
+
+static int x2_conv(float *dst, const float *src, const float *weight,
+                   int h, int w, int in, int out, int activate, float *columns) {
+    if (!vae_conv_device(dst, src, weight, h, w, in*9, out, columns, x2_tile)) return 0;
+    int n = h*w*out;
+    x2_bias<<<(n+255)/256,256,0,stream>>>(dst, weight+in*9*out, h*w, n, activate);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+static int x2_copy(float *dst, const float *src, int count) {
+    return cudaMemcpyAsync(dst, src, count*sizeof(float), cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+}
+
+__global__ static void x2_residual(float *dst, const float *a, const float *b, float scale, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = a[i] + scale*b[i];
+}
+
+static int x2_add(float *dst, const float *a, const float *b, float scale, int count) {
+    x2_residual<<<(count+255)/256,256,0,stream>>>(dst, a, b, scale, count);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+__global__ static void x2_nearest(float *dst, const float *src, int h, int w,
+                                  int start, int rows, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        int y = i/(2*w);
+        int sy = (y/rows)*h + (start+y%rows)/2;
+        dst[i] = src[sy*w + (i%(2*w))/2];
+    }
+}
+
+static int x2_expand(float *dst, const float *src, int h, int w, int start, int rows) {
+    int n = 64*rows*2*w;
+    x2_nearest<<<(n+255)/256,256,0,stream>>>(dst, src, h, w, start, rows, n);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+int iris_cuda_x2_limit(int h, int w) {
+    if (!iris_cuda_offload_available()) return 0;
+    for (int side = 1024; side >= 128; side -= 128) {
+        size_t count = iris_x2_elements((h < side ? h : side)/2, (w < side ? w : side)/2);
+        size_t bytes = (count + x2_columns + IRIS_X2_WEIGHTS)*sizeof(float);
+        if (bytes > workspace_limit) continue;
+        if (prepare(bytes, 0)) return side;
+        cudaGetLastError();
+    }
+    return 0;
+}
+
+int iris_cuda_x2_tile(float *io, const float *weights, int h, int w) {
+    static const iris_x2_ops ops = {x2_conv, x2_copy, x2_add, x2_expand};
+    size_t area = (size_t)h*w;
+    if ((iris_x2_elements(h,w) + x2_columns + IRIS_X2_WEIGHTS)*sizeof(float) > workspace_size)
+        return 0;
+    float *buf = (float *)workspace;
+    float *columns = buf + iris_x2_elements(h,w);
+    float *params = columns + x2_columns;
+    if (cudaMemcpyAsync(params, weights, IRIS_X2_WEIGHTS*sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaMemcpyAsync(buf, io, area*12*sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        !iris_x2_run(&ops, buf, params, h, w, columns) ||
+        cudaMemcpyAsync(io, buf, area*48*sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) return abort_offload(true);
+    return 1;
 }
 
 int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,

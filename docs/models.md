@@ -154,6 +154,20 @@ for independent copies. `du` counts linked files once, in the first directory.
 For a custom location, use
 `make test-compact FAST_DIR=~/models/iris-lite-fast QUALITY_DIR=~/models/iris-lite-quality`.
 
+## Optional x2plus upscaler
+
+Install with `./download_model.sh x2plus` or `python3 download_model.py x2plus`.
+Both use the same Python standard-library extractor. It verifies the
+[official RealESRGAN_x2plus checkpoint](https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth)
+before reading its ZIP entries. It inspects the archive metadata without
+executing pickle. The packed file contains 351 FP32 weight and bias pairs
+in execution order. A second SHA-256 check precedes atomic installation.
+Rerunning the command verifies an existing file and repairs it if necessary.
+
+The [upscaler](../README.md#upscaling) is shared across all model families.
+Keep its weights separate from the Quality and Fast releases. Fast
+upscaling uses the built-in Lanczos filter and requires no weights.
+
 ## Releases and maintainer checklist
 
 The recipes, model cards, and checksums above identify the exact
