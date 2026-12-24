@@ -501,11 +501,13 @@ The device backend keeps weights resident when there is room and streams them wh
 
 The hybrid build keeps activations on the GPU across consecutive single blocks by default when the workspace fits. This works with BF16 weights, Quality and Fast. Reference images in ordinary Klein and Quality increase the workspace required. Fast supports text-to-image only. The engine can fall back to one resident block at a time, then to separate CUDA or CPU operations. The verbose log reports completed GPU-resident single-block sequences and peak device workspace.
 
-On SM 6.1, Klein 4B uses [tuned attention](docs/block-residency-and-chaining.md#attention-above-4096-tokens) for up to 9,728 combined image, text and reference tokens. Larger sequences use the original tiled attention when it fits. The workspace also affects which operations stay on the GPU. On the 2 GiB MX330, `IRIS_CUDA_OFFLOAD_MIB=1024` kept Quality single blocks and TAEF2 decoding on the GPU at 1024×1024 with 128 text rows. Leave room for other applications and CUDA allocations when raising the limit.
+By default, the [workspace grows on demand](docs/block-residency-and-chaining.md#adaptive-workspace-and-smaller-projection-buffers). Above 640 MiB, the engine checks that CUDA reports at least 192 MiB to spare before growing. It caps the workspace at 1,536 MiB and releases enlarged buffers after final decoding. Other applications can affect available VRAM, especially on WSL. To keep the previous hard limit, set `IRIS_CUDA_OFFLOAD_MIB=640`.
+
+On SM 6.1, Klein 4B uses [tuned attention](docs/block-residency-and-chaining.md#attention-above-4096-tokens) for up to 9,728 combined image, text and reference tokens. Larger sequences use the original tiled attention when it fits. Automatic mode prefers smaller INT8 projection buffers above 1 GiB. The engine can also [decode TAEF2 in strips](docs/encoder-and-vae.md#taef2-decoding-in-strips).
 
 | Setting | Effect |
 | --- | --- |
-| `IRIS_CUDA_OFFLOAD_MIB` | Sets the GPU workspace budget in MiB. Default is 640. |
+| `IRIS_CUDA_OFFLOAD_MIB` | Overrides automatic growth with a fixed workspace limit of 32–2,048 MiB. Leave unset for adaptive sizing. |
 | `IRIS_CUDA_OFFLOAD=0` | Runs on OpenBLAS alone. Useful for comparing CPU and hybrid runs with the same binary. |
 | `IRIS_CUDA_ATTENTION=0` | Keeps transformer attention on CPU. |
 | `IRIS_CUDA_JOINT_ATTENTION=0` | Uses separate double-block operations and keeps joint attention on CPU. |

@@ -6,6 +6,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Tiled FP32 joint attention](#tiled-fp32-joint-attention)
 - [Pascal FP32 attention tuning](#pascal-fp32-attention-tuning)
   - [Attention above 4096 tokens](#attention-above-4096-tokens)
+  - [Adaptive workspace and smaller projection buffers](#adaptive-workspace-and-smaller-projection-buffers)
 - [Chained INT8 single-block SwiGLU](#chained-int8-single-block-swiglu)
 - [Within-block activation residency — Single blocks](#within-block-activation-residency--single-blocks)
 - [Within-block activation residency — Double blocks](#within-block-activation-residency--double-blocks)
@@ -26,7 +27,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 
 ## Tiled FP32 single-block attention
 
-Enabled by default (`IRIS_CUDA_ATTENTION=0` disables). Runs FLUX.2 single-block self-attention on GPU using strided batched FP32 `cublasSgemm` and a row-wise softmax kernel, tiling queries to cap the score buffer at 32 MiB and reusing the projection workspace.
+Enabled by default (`IRIS_CUDA_ATTENTION=0` disables). Runs FLUX.2 single-block self-attention on GPU using strided batched FP32 `cublasSgemm` and a row-wise softmax kernel. Query tiles reuse the projection workspace. The usual score budget is 32 MiB, with [larger tiles on Pascal](#attention-above-4096-tokens) when space permits.
 
 Tested at 384×384 (apple prompt, seed 123, 4 steps, 4 OpenBLAS threads) in alternating CPU, GPU, GPU, CPU order:
 
@@ -255,8 +256,8 @@ The hybrid engine now tunes attention through 9,728 tokens, enough for a
 double blocks and separate attention calls for BF16 and compact weights.
 The additional softmax kernels hold 36, 56 or 76 values per thread.
 CUDA 12.4 reported no register spills on SM 6.1. Above 9,728 tokens the
-original tiled implementation remains available. The default workspace
-limit is still 640 MiB.
+original tiled implementation remains available. These initial trials
+used the previous default workspace limit of 640 MiB.
 
 On the MX330, four alternating rounds per length used fixed FP32 inputs,
 24 heads of width 128 and 128 text rows. Each column adds one optimization
@@ -280,7 +281,8 @@ was `2.69e-7` or less. The last case used the original path.
 
 #### Workspace at higher resolutions
 
-These are workspace estimates in MiB from the hybrid allocation formulas
+These are historical workspace estimates in MiB from `4669db4`, before
+[adaptive sizing and buffer reuse](#adaptive-workspace-and-smaller-projection-buffers),
 for Klein 4B with 128 text rows, no references and room for 128 query
 rows. The columns describe alternative uses of one allocation. TAEF2
 also needs weights and convolution scratch beyond the three feature
@@ -295,14 +297,11 @@ buffers shown.
 | 1536 | 1,970.1 | 2,089.7 | 1,152.3 | 1,642.6 | 1,203.5 | 1,728 |
 
 The INT8 transposed layouts, panel multiplication and upload overlap
-have no upper row cutoff. They require a GPU projection. At 1024 and
-640 MiB the separate projection fits only after moving SwiGLU to the
-host. At 1152 the input projection itself exceeds the cap and compact
-weights fall back to the CPU. Shorter score tiles can rescue some double
-blocks but do not shrink the single-block input accumulator. At 1536
-the INT8 chain would leave too little room for CUDA and the desktop on
-a 2 GiB card. Test smaller projection buffers and TAEF2 strips before
-raising the cap further.
+have no upper row cutoff. They require a GPU projection. With the old
+640 MiB limit, the separate projection at 1024 fit only after moving
+SwiGLU to the host. At 1152 the input projection itself exceeded the cap.
+Shorter score tiles can rescue some double blocks but do not shrink
+the single-block input accumulator.
 
 On 2026-12-24, a scratch build allowed growth beyond 640 MiB up to
 1,536 MiB if CUDA reported enough free memory plus reusable workspace.
@@ -326,12 +325,61 @@ These are individual trials on AC. The first run recorded 1,247 pages
 of WSL swap-out and no swap-in. It also released and reallocated the
 projection workspace after repeated refusals to grow. The second run
 had no swap activity. Treat the times as evidence of which paths fit.
-Before enabling automatic growth, check the budget before freeing
-buffers, preserve explicit limits and test with other GPU users.
 
 The sweep, allocation estimates, trial patch and logs are in
 `~/iris-lite-laptop/scale-next.0olBP2`. The integrated build passed
 all three FLUX.2 `make test` comparisons, including image-to-image.
+
+### Adaptive workspace and smaller projection buffers
+
+The hybrid engine allocates only what the current operation needs.
+Before growing above 640 MiB, it checks free CUDA memory plus the
+reusable allocation, reserves 192 MiB and caps automatic growth at
+1,536 MiB. A refused request leaves the previous allocation intact.
+The engine releases enlarged scratch after final decoding or context
+teardown. An explicit `IRIS_CUDA_OFFLOAD_MIB` selects a fixed limit
+instead. The standalone x2plus tile budget is unchanged.
+
+After attention, only the result or the old K buffer remains live.
+Both are at the start of attention scratch, so the combined activation
+can overwrite Q, V and scores. The output projection then reuses the
+fused input storage. This layout serves both BF16 and compact weights.
+
+If the full INT8 input projection would exceed the available budget,
+the engine processes fewer token rows at a time. Automatic mode also
+prefers this layout when the full projection would require more than
+1 GiB of workspace. Each chunk reuses
+the INT32 accumulator and streams the weights again. The entire chain
+keeps the same state offset. `make test-cuda-workspace` compares a
+two-block chain at 64 and 128 MiB, including an uneven last chunk and
+a budget change between blocks. Both outputs matched exactly.
+
+MX330 trials on AC used the same saved Fast embedding, seed, threads
+and TAEF2 as above. These are one-step runs with a warm OS file cache.
+The first row checks automatic growth before adding row splitting.
+The next two use the smaller buffers and [strip decoding](encoder-and-vae.md#taef2-decoding-in-strips).
+
+| Native size | Workspace policy | Peak workspace | Sampled VRAM | Denoising | Decode | Wall |
+|---|---|---:|---:|---:|---:|---:|
+| 1280×1280 | Automatic, full projection | 1,384.6 MiB | 1,433 MiB | 41.47 s | 3.9 s | 46.67 s |
+| 1280×1280 | Fixed 1,024 MiB | 982.3 MiB | 1,031 MiB | 42.23 s | 4.1 s | 47.71 s |
+| 1536×1536 | Automatic | 1,411.3 MiB | 1,459 MiB | 76.29 s | 6.0 s | 83.42 s |
+
+Both 1280 PNGs matched the earlier 192 MiB reserve run byte for byte.
+All three runs kept all 20 single blocks in one chain, five double
+blocks resident and all 25 attention calls tuned. WSL recorded no
+swap I/O. Logs and isolated decoder checks are in
+`~/iris-lite-laptop/scale-adapt.AaJBSF`.
+
+For a pressure check, a second CUDA process held 320 MiB throughout
+each 1280 run. With just the free-memory check, CUDA accepted the full
+projection and total sampled usage reached 1,787 MiB. Preferring smaller
+accumulators above 1 GiB reduced the peak to 1,385 MiB including the
+other process. This final automatic run took 47.71 s, kept the chain
+resident, decoded in strips and matched the original 1280 PNG exactly.
+Sampled usage dropped to 401 MiB after decoding. WSL recorded no swap
+I/O on that run. CUDA's free-memory reading alone did not guarantee a
+192 MiB margin in the system-wide samples.
 
 ---
 

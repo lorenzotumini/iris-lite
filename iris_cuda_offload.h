@@ -8,6 +8,8 @@ extern "C" {
 #endif
 
 int iris_cuda_offload_available(void);
+/* Release automatically enlarged scratch between generations. */
+void iris_cuda_offload_trim(void);
 
 typedef enum {
     IRIS_CUDA_INT8_DOUBLE_MLP,

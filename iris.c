@@ -8,6 +8,9 @@
 #include "iris.h"
 #include "iris_sample.h"
 #include "iris_upscale.h"
+#ifdef USE_CUDA_OFFLOAD
+#include "iris_cuda_offload.h"
+#endif
 #if defined(IRIS_DEV) && !defined(USE_METAL)
 #include "iris_dev.h"
 #endif
@@ -669,6 +672,9 @@ void iris_set_reference_cache(iris_ctx *ctx, int enable) {
 
 void iris_free(iris_ctx *ctx) {
     if (!ctx) return;
+#ifdef USE_CUDA_OFFLOAD
+    iris_cuda_offload_trim();
+#endif
     if (ctx->vae && iris_step_image_vae == ctx->vae) iris_set_step_image_callback(ctx, NULL);
 
     iris_set_reference_cache(ctx, 0);
@@ -797,7 +803,11 @@ static iris_image *iris_decode_final(iris_ctx *ctx, const float *latent, int h, 
     return iris_vae_decode_with_retry(ctx->vae, latent, 1, h, w,
                                       iris_release_transformers_for_decode, ctx);
 #else
-    return iris_vae_decode(ctx->vae, latent, 1, h, w);
+    iris_image *image = iris_vae_decode(ctx->vae, latent, 1, h, w);
+#ifdef USE_CUDA_OFFLOAD
+    iris_cuda_offload_trim();
+#endif
+    return image;
 #endif
 }
 

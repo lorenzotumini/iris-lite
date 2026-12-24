@@ -614,7 +614,8 @@ register-cached softmax in [the CUDA backend](../iris_cuda_offload.cu).
 The image alone contributes 4096 tokens before adding text.
 The [follow-up attention trial](block-residency-and-chaining.md#attention-above-4096-tokens)
 tested those kernels above the cutoff at both memory budgets.
-The 1 GiB setting remains opt-in. Available memory varies with other GPU users.
+The [adaptive workspace](block-residency-and-chaining.md#adaptive-workspace-and-smaller-projection-buffers)
+now permits larger allocations automatically when enough VRAM is available.
 
 ## Final image upscaling on the MX330
 

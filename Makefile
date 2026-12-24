@@ -48,6 +48,7 @@ endif
 	@echo "  make test     - Run inference test"
 	@echo "  make test-compact - Check installed Quality and Fast models"
 	@echo "  make test-cuda-attention - Check long attention on SM 6.1 (no weights needed)"
+	@echo "  make test-cuda-workspace - Check INT8 chaining under a tight CUDA limit"
 	@echo "  make test-downloads - Test the downloaders offline (no weights needed)"
 	@echo "  make test-upscale - Check 2x enlargement (Quality when x2plus is installed)"
 	@echo "  make test-predictions - Check FLUX.2 preview math (no weights needed)"
@@ -196,7 +197,12 @@ test:
 test-quick:
 	@python3 run_test.py --flux-binary ./$(TARGET) --quick
 
-.PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions test-schedules test-upscale test-cuda-attention
+.PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions test-schedules test-upscale test-cuda-attention test-cuda-workspace
+test-cuda-workspace:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
+	$(NVCC) -O3 -arch=$(or $(GPU_ARCH),sm_61) debug/test_cuda_workspace.cu -L$(CUDA_HOME)/lib64 -lcublas -o "$$tmp/test"; \
+	IRIS_CUDA_OFFLOAD_MIB=64 "$$tmp/test"
+
 test-cuda-attention:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
 	$(NVCC) -O3 -arch=$(or $(GPU_ARCH),sm_61) debug/test_cuda_attention.cu -L$(CUDA_HOME)/lib64 -lcublas -o "$$tmp/test"; \
@@ -275,7 +281,7 @@ endif
 # =============================================================================
 # Dependencies
 # =============================================================================
-iris.o: iris.c iris.h iris_sample.h iris_kernels.h iris_safetensors.h iris_qwen3.h
+iris.o: iris.c iris.h iris_sample.h iris_kernels.h iris_safetensors.h iris_qwen3.h iris_cuda_offload.h
 iris_upscale.o iris_upscale.mps.o: iris_upscale.h iris.h iris_kernels.h
 iris.o iris.mps.o: iris_upscale.h
 iris_kernels.o: iris_kernels.c iris_kernels.h iris_cuda_offload.h

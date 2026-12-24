@@ -14,6 +14,7 @@ This document covers Qwen3 prompt encoding, text conditioning, reference encodin
 - [TAEF2 preview decoder](#taef2-preview-decoder)
   - [Detail and two-step preview checks](#detail-and-two-step-preview-checks)
   - [TAEF2 integration](#taef2-integration)
+  - [TAEF2 decoding in strips](#taef2-decoding-in-strips)
 - [Predicted previews during four-step Quality sampling](#predicted-previews-during-four-step-quality-sampling)
   - [Prediction integration](#prediction-integration)
 - [Reference caching and the TAEF2 encoder](#reference-caching-and-the-taef2-encoder)
@@ -552,6 +553,34 @@ MX330 checks with the 4B model:
 
 Integration logs and comparisons are in
 `~/iris-lite-laptop/taef2-engine.24FzHE`.
+
+### TAEF2 decoding in strips
+
+The hybrid decoder can keep the three intermediate buffers at half
+resolution and process the last 2× expansion in 128-row strips. The
+five remaining 3×3 convolutions require five rows of context on each
+side. Six rows keep the nearest-neighbor expansion aligned. Only the
+center rows reach the output. Group normalization runs before the split.
+
+Automatic sizing uses strips if a full frame would grow the workspace
+beyond 640 MiB. An explicit cap selects strips when a full frame exceeds
+that cap. Existing buffers large enough for a full decode are reused.
+The encoder still uses full frames.
+
+On 2026-12-24 the MX330 decoded seeded FP32 input tensors in separate
+processes. Times include CUDA initialization. Each cell reports one run.
+
+| Output | Full workspace | Strip workspace | Full decode | Strip decode |
+|---|---:|---:|---:|---:|
+| 1072×1040 | 830.7 MiB | 328.2 MiB | 3.03 s | 2.98 s |
+| 1280×1280 | 1,214.1 MiB | 445.4 MiB | 4.33 s | 4.39 s |
+| 1536×1536 | — | 603.6 MiB | — | 6.06 s |
+
+At 1280 the full and strip outputs matched exactly. At 1072×1040 the
+maximum FP32 error was `1.49e-7` with identical rounded RGB values.
+At 1536, two different strip heights (128 and 192) produced identical
+FP32 outputs. A full-frame check at that size would require over
+1,728 MiB. See the [complete Fast runs](block-residency-and-chaining.md#adaptive-workspace-and-smaller-projection-buffers).
 
 ---
 
