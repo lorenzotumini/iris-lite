@@ -13,6 +13,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Across-block chaining — Single blocks & CUDA event profiling](#across-block-chaining--single-blocks--cuda-event-profiling)
 - [Across-block chaining — Double blocks](#across-block-chaining--double-blocks)
 - [Single-block INT8 projection split](#single-block-int8-projection-split)
+- [FP32 projections at 1280](#fp32-projections-at-1280)
 - [Transposed INT8 fused input weights](#transposed-int8-fused-input-weights)
 - [Transposed INT8 single-block output weights](#transposed-int8-single-block-output-weights)
 - [Transposed INT8 double-block MLP weights](#transposed-int8-double-block-mlp-weights)
@@ -618,6 +619,27 @@ rows and from −2.84 to +5.72 ms at 1,280 rows. Its median saving at
 1,536 rows projects to about 0.21 s across the 80 input projections
 before any integration effects. Keep the existing unsplit GEMM.
 The profiler and partition test are in the same scratch archive.
+
+## FP32 projections at 1280
+
+On 2026-12-25 a short MX330 benchmark at `1a59f2a` used 6,912 rows
+(1280 square plus 512 text rows), deterministic synthetic BF16 weights
+and resident FP32 inputs. Wall times include staging, upload, widening,
+SGEMM and synchronization. Each shape ran one warm-up and two passes in
+opposite orders. Values are the mean milliseconds per call.
+
+| Projection | Stock TN | Transpose while widening, NN | Overlap uploads with TN panels | Explicit algorithm 1 |
+|---|---:|---:|---:|---:|
+| 3,072 → 27,648 | 1,904.7 | 1,371.1 | 1,853.3 | 4,713.9 |
+| 12,288 → 3,072 | 869.7 | 621.5 | 780.3 | 2,106.0 |
+
+Algorithm 0 was unsupported. The NN layout used the same weight buffer
+and 32 MiB staging allowance as stock. In a separate check, both full
+NN output matrices matched stock byte for byte. Across 80 calls of each
+shape, the two timing passes suggest 61.5–63.5 s of potential savings
+against the [403.01 s BF16 run](mx330-baseline-and-setup.md#original-bf16-and-quality-at-1280).
+This is an isolated estimate. No engine change or image run was made.
+Scratch sources and logs are in `~/iris-lite-laptop/fp32-1280.RPHwmX`.
 
 ## Transposed INT8 fused input weights
 
