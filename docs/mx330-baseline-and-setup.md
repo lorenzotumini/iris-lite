@@ -27,6 +27,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
   - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
   - [Lanczos color with x2plus detail](#lanczos-color-with-x2plus-detail)
   - [Integrated 2x upscaling](#integrated-2x-upscaling)
+  - [Packing 3x3 neighborhoods on CUDA](#packing-3x3-neighborhoods-on-cuda)
 
 ---
 
@@ -1035,11 +1036,81 @@ of enlarged intermediate previews matched separate upscales of the
 native PNGs byte for byte. The interactive load, Fast upscale and save
 sequence also preserved the seed and matched the standalone command.
 
-**Deferred x2plus profiling.** The measurements above cover the whole
-upscale. We have not timed individual convolutions. On the same saved
-512 and 768 inputs, separate CUDA time for the residual blocks, final
-strips, im2col, matrix multiplication and activation kernels from CPU
-resizing, color preservation and PNG I/O. Use the existing outputs as
-references and record workspace and peak VRAM alongside wall time.
-Use those measurements to decide whether to test convolution changes,
-kernel fusion or lower precision.
+### Packing 3x3 neighborhoods on CUDA
+
+On 2026-12-25 the MX330 repeated the standalone Quality upscales with
+the same saved café portraits, x2plus weights, color preservation and
+four OpenBLAS threads. The control was the hybrid build at `e30a7d1`.
+The 23 residual blocks already kept their activations on the GPU.
+Preparing the input matrix for each 3×3 convolution (`im2col`) accounted
+for about 65% of the original CUDA time on both portraits.
+
+The original kernel used a separate thread for each of the nine taps
+and repeated the channel and pixel calculations. One thread now finds
+the center pixel once per input channel and writes all nine neighbors,
+including zeros at padded edges. Adjacent threads write consecutive
+pixels. This preserves the FP32 matrix layout, cuBLAS multiplication,
+activation functions, tile sizes and strip boundaries. The same kernel
+serves TAEF2 and the original VAE on the hybrid backend.
+
+**End-to-end check.** Two fresh processes per build and size ran
+`./iris -v --upscale quality -i input.png -o output.png` on AC.
+Wall time includes loading the model, CUDA startup, the color blend
+and PNG I/O. Both builds used the default workspace policy.
+
+| Square sides | Control runs | Integrated runs | Mean time saved | Peak workspace | Sampled VRAM |
+|---|---:|---:|---:|---:|---:|
+| 512 → 1024 | 13.67, 13.13 s | 7.70, 7.78 s | 5.66 s (42%) | 218.7 MiB | 267 MiB |
+| 768 → 1536 | 28.91, 28.63 s | 17.05, 16.56 s | 11.97 s (42%) | 378.7 MiB | 427 MiB |
+
+All eight PNGs matched the [earlier integrated outputs](#integrated-2x-upscaling)
+byte for byte. Peak workspace and sampled VRAM were unchanged. At peak
+memory use the median GPU clock for each run was 1,708–1,733 MHz.
+VRAM sampling used an 80 ms interval. WSL recorded no swap I/O.
+
+**Profile.** A scratch build recorded CUDA events on the inference
+stream, collecting intervals in batches of 1,024. The table shows
+seconds per upscale in one instrumented run per configuration.
+
+| CUDA work | 512 before | 512 after | 768 before | 768 after |
+|---|---:|---:|---:|---:|
+| Pack 3×3 neighborhoods | 8.100 | 2.708 | 18.232 | 6.165 |
+| FP32 matrix multiplication | 3.951 | 3.953 | 8.855 | 8.851 |
+| Bias and activation | 0.175 | 0.174 | 0.387 | 0.387 |
+| Residual additions | 0.095 | 0.095 | 0.214 | 0.214 |
+| Device copies and nearest-neighbor expansion | 0.033 | 0.033 | 0.073 | 0.074 |
+| Uploads and readback | 0.033 | 0.032 | 0.046 | 0.048 |
+| **Total** | **12.387** | **6.995** | **27.807** | **15.739** |
+
+Grouping those intervals by layer, the residual blocks took
+11.32 → 6.34 s at 512 and 25.49 → 14.30 s at 768. The final strips
+took 0.92 → 0.55 s and 2.02 → 1.23 s respectively. CPU wall timers
+in the control measured 43/88 ms for Lanczos, 33/67 ms for color
+preservation and 41/97 ms for PNG input and output at 512/768.
+CUDA initialization, loading weights and CPU work are outside the GPU
+totals. Matrix multiplication is now the largest component.
+
+**Tile sweep.** With the new kernel, 1,024, 2,048, 4,096 and 8,192
+output pixels per matrix multiplication took 8.29, 7.81, 8.08 and
+7.98 s at 512 in single runs. At 768, 2,048 saved 13.5 MiB but took
+17.25 s versus 16.50 s at 4,096. There was no consistent speed gain
+from changing the existing 4,096-pixel setting.
+
+**Shared paths.** The same build also ran the CUDA encoder and decoder
+directly on deterministic FP32 inputs with installed TAEF2 weights.
+Each row shows the median of three calls after a warm-up, including
+the uploads and readback. The last row uses synthetic FP32 weights to
+exercise one convolution through the original VAE offload entry point.
+
+| Isolated operation | Before | After |
+|---|---:|---:|
+| TAEF2 encode, 512×512 | 503 ms | 318 ms |
+| TAEF2 decode, 512×512 | 618 ms | 379 ms |
+| TAEF2 decode, 1024×1024 | 2,588 ms | 1,598 ms |
+| Original VAE convolution, 64 → 64 channels at 256×256 | 30.7 ms | 23.4 ms |
+
+All four FP32 output buffers matched byte for byte. These are component
+times. The transformer does not use this kernel. The weight-free
+`make test-cuda-conv` checks all nine taps across channels, padding,
+partial tiles and both strides. Logs, profiles and comparisons are in
+`~/iris-lite-laptop/x2plus-profile.mx5Rph`.

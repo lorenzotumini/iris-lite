@@ -764,16 +764,23 @@ int iris_cuda_offload_joint_attention(float *first_out, float *second_out,
                               first_seq, second_seq, heads, dim, scale);
 }
 
-__global__ static void vae_im2col(float *columns, const float *in, int h, int w,
-                                  int start, int count, size_t elements, int out_w, int step) {
-    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= elements) return;
-    int channel_tap = index / count;
-    int pixel = start + index % count;
-    int y = pixel / out_w * step + (channel_tap % 9) / 3 - 1;
-    int x = pixel % out_w * step + channel_tap % 3 - 1;
-    columns[index] = y >= 0 && y < h && x >= 0 && x < w
-                   ? in[((size_t)(channel_tap / 9) * h + y) * w + x] : 0.0f;
+/* One thread packs all nine taps for an output pixel in one input channel.
+ * Adjacent threads write adjacent pixels in each row of the SGEMM input. */
+__global__ static void vae_im2col(float *columns, const float *in,
+                                  int h, int w, int start, int count, int out_w, int step) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    int channel = blockIdx.y;
+    int y = (start + i) / out_w * step;
+    int x = (start + i) % out_w * step;
+    const float *plane = in + (size_t)channel * h * w;
+    float *dst = columns + (size_t)channel * 9 * count + i;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            bool valid = (unsigned)(y + dy) < (unsigned)h && (unsigned)(x + dx) < (unsigned)w;
+            dst[((dy + 1) * 3 + dx + 1) * count] = valid ? plane[(y + dy) * w + x + dx] : 0.0f;
+        }
+    }
 }
 
 __global__ static void vae_add_bias(float *out, const float *bias, int pixels,
@@ -782,7 +789,7 @@ __global__ static void vae_add_bias(float *out, const float *bias, int pixels,
     if (index < elements) out[index] += bias[index / pixels];
 }
 
-/* Tiled 3x3 convolution shared by the streamed VAE and resident TAEF2. */
+/* Tiled 3x3 convolution shared by the original VAE, TAEF2 and x2plus. */
 static bool vae_conv_device(float *out, const float *in, const float *weight,
                             int h, int w, int taps, int channels, float *columns, int tile,
                             int step = 1) {
@@ -791,9 +798,8 @@ static bool vae_conv_device(float *out, const float *in, const float *weight,
     int pixels = (h / step) * out_w;
     for (int start = 0; start < pixels; start += tile) {
         int count = pixels - start < tile ? pixels - start : tile;
-        size_t elements = (size_t)count * taps;
-        vae_im2col<<<(unsigned)((elements + 255) / 256), 256, 0, stream>>>(
-            columns, in, h, w, start, count, elements, out_w, step);
+        dim3 grid((count + 127) / 128, taps / 9);
+        vae_im2col<<<grid, 128, 0, stream>>>(columns, in, h, w, start, count, out_w, step);
         if (cudaGetLastError() != cudaSuccess ||
             cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, count, channels, taps, &one,
                         columns, count, weight, taps, &zero, out + start,

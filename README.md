@@ -291,8 +291,10 @@ to double just the intermediate images with Lanczos. For example,
 You can combine it with either final upscaler.
 
 Quality uses CUDA on `make cuda-offload` when the workspace fits,
-with CPU fallback. Other builds use the CPU for x2plus, which can be
-slow. See [measurements and memory limits](docs/mx330-baseline-and-setup.md#integrated-2x-upscaling).
+with CPU fallback. On the [2 GiB MX330](docs/mx330-baseline-and-setup.md#packing-3x3-neighborhoods-on-cuda),
+enlarging a saved 512×512 image to 1024×1024 took about 8 seconds
+at 267 MiB sampled VRAM. Other builds use the CPU for x2plus, which
+can be slow. See [memory limits](docs/mx330-baseline-and-setup.md#integrated-2x-upscaling).
 
 ### Text-to-Image
 
@@ -662,6 +664,7 @@ make test-predictions  # Test native and progressive FLUX.2 predictions without 
 make test-schedules    # Check three-step and progressive presets without weights
 make test-taef2 MODEL_DIR=flux-klein-4b  # CPU encoder and decoder tests with TAEF2 installed
 make test-upscale  # Fast and metadata checks, plus Quality if x2plus is installed
+make test-cuda-conv  # Check the hybrid CUDA 3×3 convolution without weights
 ```
 
 The reference PNG tests select `--decoder original` and check mean absolute

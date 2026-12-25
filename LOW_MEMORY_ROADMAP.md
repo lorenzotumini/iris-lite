@@ -21,6 +21,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
   - Tiled GPU attention and joint attention with head-major Q/K packing and long-sequence tuning on SM 6.1 [through 9,728 tokens](docs/block-residency-and-chaining.md#larger-images-and-integration), including text and references.
   - [Adaptive workspace](docs/block-residency-and-chaining.md#adaptive-workspace-and-smaller-projection-buffers) up to 1,536 MiB, with smaller INT8 projection buffers and [TAEF2 strips](docs/encoder-and-vae.md#taef2-decoding-in-strips). Fast completed native 1536×1536 with saved text in 83.42 s at 1,459 MiB sampled VRAM.
   - Shared forward pass (`flux_forward_internal`) and unified single-block runner (`iris_cuda_offload_single_block`).
+  - [Shared 3×3 convolution](docs/mx330-baseline-and-setup.md#packing-3x3-neighborhoods-on-cuda) for x2plus, TAEF2 and the original VAE. Packing all nine neighbors per CUDA thread cut x2plus wall time by 42% at both 512 and 768 with identical PNGs and unchanged peak VRAM.
 - **Text conditioning and VAE:**
   - Qwen3 padding skip (saved 2.0–2.8 s), mapped token lookup (encoding RSS 7.93 → 5.79 GiB), INT8 Qwen3 weights with FP32 activations (encoding RSS 5.76 → 3.21 GiB), and exact FP32 embedding export/reuse (`-e` / `--save-embeddings`).
   - **Adaptive Quality conditioning** uses 128, 256 or 512 text rows including the template. The [119-token comparison](docs/encoder-and-vae.md#adaptive-conditioning-checks) took 31.71 s at 128 rows and 43.68 s at 512. Images can change. Use `--text-context 512` for the previous behavior.
@@ -141,6 +142,7 @@ and shares the same block schedules with a 48-row text path.
 | TAEF2 reference encoder | Auto if installed | Quality auto if installed | — | — | Yes | `--encoder original` restores previous behavior · [Encoder checks](docs/encoder-and-vae.md#taef2-encoder-integration) |
 | Exact reference reuse | Interactive | Quality interactive | — | — | Yes | [Reference cache](docs/encoder-and-vae.md#exact-reference-reuse) · FLUX.2 only |
 | Original VAE tiled 3×3 GPU convs | Fallback / explicit | Fallback / explicit | Same | Yes | Yes | `--decoder original`, `IRIS_CUDA_VAE=0` · [Log](docs/encoder-and-vae.md#tiled-fp32-vae-decode) |
+| Shared 3×3 neighborhood packing | Default | Default | Independent | Yes | Yes | [x2plus, TAEF2 and original VAE](docs/mx330-baseline-and-setup.md#packing-3x3-neighborhoods-on-cuda) · `make test-cuda-conv` |
 | Host RAM release during final decode | Default | Default | Untested | Yes | Yes | `MADV_DONTNEED` + 32 MiB RGB tiles · [Log](docs/encoder-and-vae.md#host-ram-during-final-decode) |
 
 ## Topic documentation index

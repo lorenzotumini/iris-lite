@@ -416,6 +416,10 @@ Chaining the 27 Qwen3 MLPs would remove ~1.63 GiB of activation transfers (~0.62
 
 Enabled by default (`IRIS_CUDA_VAE=0` disables). At 512×512, CPU profiling spent 24.7 of 29.0 s in convolutions, with 31 large 3×3 layers taking 23.5 s. The hybrid decoder uploads inputs and weights per eligible 3×3 convolution, builds `im2col` tiles on GPU, runs FP32 cuBLAS, and reuses the bounded denoising workspace.
 
+The [shared CUDA packing update](mx330-baseline-and-setup.md#packing-3x3-neighborhoods-on-cuda)
+also speeds up TAEF2 and x2plus. Isolated TAEF2 decoding at 1024×1024
+fell from 2.59 to 1.60 s with identical FP32 output.
+
 Isolated decode of the saved 512×512 apple latent (4 OpenBLAS threads, CPU/GPU/GPU/CPU order):
 
 | Decode path | Decode time | Peak RSS | Sampled peak VRAM |
