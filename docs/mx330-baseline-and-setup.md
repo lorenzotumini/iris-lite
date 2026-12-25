@@ -18,6 +18,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
   - [RDM prompt and resolution checks](#rdm-prompt-and-resolution-checks)
 - [Native Quality generation at 512, 768 and 1024](#native-quality-generation-at-512-768-and-1024)
 - [Original BF16 and Quality at 1280](#original-bf16-and-quality-at-1280)
+- [Progressive resolution with Quality](#progressive-resolution-with-quality)
 - [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
   - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
   - [Lanczos color with x2plus detail](#lanczos-color-with-x2plus-detail)
@@ -660,6 +661,61 @@ establish how often these errors occur.
 
 Logs, prompts and samples for the new runs are in
 `~/iris-lite-laptop/scale-full.ochriU`.
+
+## Progressive resolution with Quality
+
+On 2026-12-25 a scratch build based on `425790e` changed the latent
+resolution once during four Euler steps. The MX330 ran on AC with four
+OpenBLAS threads, adaptive CUDA workspace and TAEF2. All tests used
+the café portrait, seed 2731 and the same saved 128-row embedding.
+Times include loading the embedding, sampling, decode and PNG output.
+They exclude Qwen3 and warming the transformer in the OS cache.
+
+The sampler used the initial noise grid of the smaller image and the
+four-step schedule of the target size throughout. At the switch, it
+unpacked the latent into 32 spatial channels. From the current state
+`z`, velocity `v` and time `t`, it estimated the clean endpoint
+`z - t*v` and noise endpoint `z + (1-t)*v`. It enlarged the clean
+endpoint with bilinear interpolation. For noise, it used the orthonormal
+columns of the interpolation matrix's polar factor on both axes, then
+added independent Gaussian noise in the remaining directions. It mixed
+the endpoints at the next time and repacked the result. No intermediate
+VAE pass was needed. The switch took 28–184 ms.
+
+| Output | Steps at smaller + final size | Denoising | Wall | Sampled peak VRAM |
+|---|---|---:|---:|---:|
+| 384 | Native, 4 | 15.05 s | 17.85 s | 271 MiB |
+| 512 | Native, 4 | 19.11 s | 21.33 s | 363 MiB |
+| 512 | Native, 3 | 15.08 s | 17.69 s | 363 MiB |
+| 384 → 512 | 1 + 3 | 21.79 s | 24.84 s | 363 MiB |
+| 384 → 512 | 2 + 2 | 16.79 s | 18.15 s | 363 MiB |
+| 384 → 512 | 3 + 1 | 17.72 s | 20.72 s | 363 MiB |
+| 384 → 512 | 2 + 2, plain bilinear | 18.72 s | 21.70 s | 363 MiB |
+| 512 → 1024 | 2 + 2 | 52.73 s | 56.66 s | 983 MiB |
+| 512 → 1024 | 3 + 1 | 38.49 s | 42.34 s | 983 MiB |
+| 1024 | [Earlier tuned native, 4](block-residency-and-chaining.md#attention-above-4096-tokens) | 81.64 s | 85.47 s | 983 MiB |
+
+These are single runs. WSL recorded no swap I/O. The 1 + 3 run had
+a 1.04 s gap in 200 ms GPU sampling. Step times varied even at the
+same size, so small differences at 512 are inconclusive. The 2 + 2
+plain control resized the noisy state directly. Its latent RMS fell
+to 0.613 versus 0.903 with separate noise handling, and highlights
+on the face looked washed out. Native three-step generation remains
+a simpler speed option at 512.
+
+At 1024, both splits kept the 512 framing and added visible hair and
+beard detail. The eyes, glasses and background person changed. The
+3 + 1 split took about half the earlier native time, with the same
+peak VRAM. All four chains stayed on CUDA. For comparison, the native
+512 PNG matched the earlier sample byte for byte. Adding the separate
+[x2plus run](#integrated-2x-upscaling) to 21.33 s gives an estimated
+34.90 s and 363 MiB peak across the two processes. Use x2plus when
+preserving a finished image matters. Test 3 + 1 on lettering, geometry
+and more faces before considering a sampler option. A fixed seed does
+not make the native and progressive noise grids identical.
+
+Scratch sources, commands and logs are in
+`~/iris-lite-laptop/progressive.mKRju4`. No engine changes shipped.
 
 ## Final image upscaling on the MX330
 

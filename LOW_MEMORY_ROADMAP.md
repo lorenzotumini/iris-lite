@@ -59,14 +59,14 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 ### Planned
 
 - **Quality conditioning coverage.** Compare adaptive and original 512-row results on additional portrait seeds and multi-reference edits.
-- **High-resolution generation.** Compare native Quality at larger sizes with progressive resolution and final-image upscaling. Check multi-reference memory use and TAEF2 acceleration outside the hybrid build.
+- **High-resolution generation.** Validate [three Quality steps at 512 and one at 1024](docs/mx330-baseline-and-setup.md#progressive-resolution-with-quality) against native generation and x2plus on lettering, geometry and more faces. The first portrait took 42.34 s at 983 MiB sampled VRAM. Check multi-reference memory use and TAEF2 acceleration outside the hybrid build.
 - **Upscaling coverage.** Check tile joins on larger inputs, especially text and regular patterns under tight memory limits. Keep [GFPGAN](docs/mx330-baseline-and-setup.md#face-restoration-with-gfpgan) experimental given the changes to facial features.
 - **Fast resolution coverage.** Broaden the [384×384 and 768×768 checks](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) before recommending those sizes. Check hands and object geometry.
 - **Compact weights on the device backend.** The current `make cuda` transformer and Qwen3 paths bypass device execution for compact INT8 weights. Implement and measure compact streaming and residency separately from the hybrid backend. Profile uploads, partial retention, prefetch and host memory cost. Compare first and repeated generations, including high-resolution VAE decode and transformer eviction.
 
 ### Research backlog
 
-- **Alternative sampling.** Broaden [three-step preset validation](docs/mx330-baseline-and-setup.md#three-step-schedules-for-previews-and-finished-images) to more faces, text and edits. For previews that may continue, use the built-in predictions. Compare progressive resolution (start at 384×384 and finish at 512×512) with native three-step generation and simple upscaling.
+- **Alternative sampling.** Broaden [three-step preset validation](docs/mx330-baseline-and-setup.md#three-step-schedules-for-previews-and-finished-images) to more faces, text and edits. For previews that may continue, use the built-in predictions. The [384 → 512 trial](docs/mx330-baseline-and-setup.md#progressive-resolution-with-quality) showed no clear speed advantage over native three-step generation.
 - **Smaller networks and images.** Try generating at 384×384 and upscaling to 512×512. If TAEF2 loses important texture or lettering, compare [Black Forest Labs' small decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder) on saved latents. A distilled text encoder would need to reproduce the three Qwen3 hidden states used for 7,680-wide conditioning.
 - **Offload cutoffs.** Profile smaller projections separately. Treat Intel Iris Plus / DirectML as a separate backend investigation.
 
