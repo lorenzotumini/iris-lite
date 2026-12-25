@@ -496,10 +496,12 @@ For a single model, put the same file at `vae/taef2.safetensors` in its
 directory instead. A local file takes precedence over the shared cache.
 Iris never downloads weights during generation.
 
-TAEF2 can change facial details in edits or soften fine textures.
+TAEF2 saves about 5 s per 512×512 reference on the MX330 hybrid build (more
+on CPU), but can soften fine textures, distort small lettering in place, or
+compound facial drift across repeated chained edits.
 
-- Use `--encoder original` to restore the previous edit behavior while
-  keeping automatic decoding.
+- Use `--encoder original` for small in-place text, tight detail
+  preservation, or multi-pass edit chains while keeping automatic decoding.
 - Use `--decoder original` for the original VAE in both directions.
   An explicit `--encoder` overrides that choice for reference images.
 - Use `--encoder taef2` or `--decoder taef2` to require the corresponding

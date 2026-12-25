@@ -18,6 +18,8 @@ This document covers Qwen3 prompt encoding, text conditioning, reference encodin
 - [Predicted previews during four-step Quality sampling](#predicted-previews-during-four-step-quality-sampling)
   - [Prediction integration](#prediction-integration)
 - [Reference caching and the TAEF2 encoder](#reference-caching-and-the-taef2-encoder)
+  - [Edit fidelity and multi-reference validation](#edit-fidelity-and-multi-reference-validation)
+  - [Tiled FP32 original VAE encode](#tiled-fp32-original-vae-encode)
 - [Host RAM during final decode](#host-ram-during-final-decode)
 - [Chained FP32 VAE residual blocks (Dropped)](#chained-fp32-vae-residual-blocks-dropped)
 
@@ -769,6 +771,110 @@ Use `--encoder original` to check a sensitive detail with the same decoder.
   The reference cache checks and 14 offline downloader tests also passed.
 
 Logs and comparisons are in `~/iris-lite-laptop/tae-merge.O7eObT` on WSL.
+
+### Edit fidelity and multi-reference validation
+
+On 2026-12-25 we compared the default TAEF2 reference encoder against
+`--encoder original` across single-reference identity, fine detail and
+lettering, a three-pass repeated edit chain, a pass-2 crossover control,
+and two two-reference compositions on the MX330 (`30475e9`, Iris Lite
+Quality, 512×512, four steps, four OpenBLAS threads). Every run fixed
+`--decoder taef2` and `--text-context auto` (verified at 128 rows for all
+prompts, 31–52 tokens) and alternated encoder order across pairs.
+
+All 16 runs ran on AC power with 100% transformer page residency
+(`994,734 / 994,734` pages) verified before startup, zero WSL swap I/O,
+median active GPU clocks of 1,708–1,721 MHz, peak GPU temperatures of
+69–77 °C and maximum 200 ms GPU sampling gaps of 0.21–0.68 s. Every run
+kept all 20 double blocks and all four single-block sequences GPU-resident.
+
+| Case (seed) | Refs | Orig. / TAEF2 ref encode | Orig. / TAEF2 wall | Pairwise MAE (full / 32×32) | Visual summary |
+|---|---:|---:|---:|---:|---|
+| Portrait pass 1 (`1401`) | 1 | 16.3 / 0.3 s | 57.59 / 41.89 s | 7.33 / 4.83 | Both preserved identity, glasses, open smile, beard and background figure closely. |
+| Portrait pass 2, chained (`1402`) | 1 | 16.0 / 0.3 s | 57.40 / 47.44 s | 11.53 / 8.15 | Original kept direct gaze and open smile; TAEF2 tightened to a closed-lip smile. |
+| Portrait pass 3, chained (`1403`) | 1 | 16.6 / 0.3 s | 59.42 / 42.55 s | 20.32 / 14.24 | Original retained gaze, open smile and background figure; TAEF2 turned the gaze toward the window and replaced the background figure with a lamp. |
+| Herbs in-place (`2403`) | 1 | 16.5 / 0.3 s | 62.33 / 41.60 s | 21.43 / 13.79 | Original kept `MINT` and `HERB FARM` crisp while repainting the pot and cloth; TAEF2 merged `MINT` into `MNT`, garbled `HERB FARM` into `HRB FARM` and left a terracotta rim. |
+| Herbs reframed (`2402`) | 1 | 16.4 / 0.3 s | 57.77 / 41.43 s | 24.66 / 17.79 | Zooming out shrank the tag so both lost `HERB FARM`; original notched one tag corner while TAEF2 kept a clean rectangle. |
+| Multi-ref: fox + courtyard (`3403`) | 2 | ~47.9 / ~1.4 s* | 113.93 / 67.04 s | 31.70 / 20.79 | Both placed the fox on the well cleanly; original kept carved archway detail sharper (leftward profile vs. slight rightward turn). |
+| Multi-ref: portrait + bookshop (`4404`) | 2 | ~41.5 / ~1.4 s* | 108.29 / 66.91 s | 7.77 / 4.36 | Both combined identity and crisp `OPEN` neon sign; original held head width and distant brick detail slightly closer. |
+
+\*`iris_multiref` does not emit a separate reference-encode timer; the
+multi-reference encode column shows residual wall time outside text
+encoding (3.8–4.8 s), denoising (61.27–61.60 s) and decode (0.4 s).
+
+- **Speed and memory.** With the packed 3×3 CUDA convolution, TAEF2
+  encoded each 512×512 reference in **0.3 s** versus **16.0–17.7 s** for
+  the original VAE. Denoising stayed steady at 36.24–36.75 s for single
+  edits (2,176 tokens, 521.0 MiB peak workspace, 569 MiB sampled VRAM)
+  and 61.27–61.60 s for two-reference edits (3,200 tokens, 728.0 MiB peak
+  workspace, 777 MiB sampled VRAM). Peak RSS fell from 4.51 to 4.21 GiB
+  on single edits and from 4.57 to 4.24 GiB on two-reference edits.
+- **In-place lettering and texture.** On the uncropped herb pot edit,
+  comparing preserved crops against the source gave tag MAE **41.51** vs.
+  **54.19** (PSNR 11.17 vs. 9.57 dB) and leaf MAE **27.46** vs. **34.82**
+  (PSNR 15.60 vs. 13.93 dB) for original vs. TAEF2. Because both runs
+  shared `--decoder taef2`, the `MINT` → `MNT` and `HERB FARM` → `HRB FARM`
+  degradation came directly from the TAEF2 reference encoder.
+- **Compounding across repeated edits.** In the three-pass portrait chain,
+  each encoder fed its own previous output into the next edit. Pairwise
+  divergence grew monotonically (`7.33 → 11.53 → 20.32` full MAE;
+  `4.83 → 8.15 → 14.24` at 32×32). A pass-2 crossover check (seed 1402)
+  confirmed that drift comes from both the pass-2 encoder and accumulated
+  pass-1 shifts: feeding pass 1's `original` image into `--encoder taef2`
+  already tightened the smile (MAE 9.23 vs. `portrait2-orig`, 45.11 s),
+  whereas feeding pass 1's `taef2` image into `--encoder original` kept
+  the open smile and direct gaze (MAE 6.93 vs. `portrait2-tae`, 59.46 s).
+
+**Decision:** Keep TAEF2 as the default reference encoder—it saves
+~5 s per single-reference edit and ~9 s per two-reference edit after
+[offloading the original encoder](#tiled-fp32-original-vae-encode)
+(~16 s and ~41–47 s before offload) at ~0.3 GiB lower peak RSS, and
+performs well on one-pass portrait edits and multi-reference compositions.
+Recommend `--encoder original` when preserving small in-place lettering,
+tight fine detail, or identity across multi-pass chained edits.
+
+Scripts, logs, telemetry, metrics and PNGs (including `comparison.png`)
+are in `~/iris-lite-laptop/edit-fidelity.PA4dw5` on WSL.
+
+### Tiled FP32 original VAE encode
+
+The fidelity runs above revealed that `iris_vae_encode` in
+[`iris_vae.c`](../iris_vae.c) still called CPU `vae_conv2d` for every
+3×3 `stride=1, padding=1` convolution, leaving `--encoder original` on
+OpenBLAS even though `iris_vae_decode` already offloaded those shapes
+through `iris_cuda_offload_vae_conv` (with the 9-tap packed CUDA kernel).
+
+Renaming `vae_decode_conv2d` to `vae_offload_conv2d` and routing
+`enc_down_blocks`, `enc_mid_block1`, `enc_mid_block2`, and `enc_conv_out`
+through it offloads all 21 large stride-1 encoder convolutions on
+`make cuda-offload` while respecting `IRIS_CUDA_VAE=0` and keeping the
+three stride-2 downsamples on CPU.
+
+On 2026-12-25 on the MX330 (four OpenBLAS threads), an isolated 512×512
+original VAE encode of `herbs.png` (`CPU / CUDA / CUDA / CPU` order) fell
+from **16.140 / 16.037 s** (avg 16.09 s) to **5.712 / 5.257 s** (avg
+5.48 s, **66% faster**). The CUDA latent matched CPU to `max_abs = 1.04e-5`
+and `rel_l2 = 9.58e-7` (cosine `1.000000`), and repeated CUDA runs were
+byte-identical.
+
+Re-running four `--encoder original` Quality edits (`--decoder taef2`,
+4 steps, 128 text rows, 512×512) with the updated binary:
+
+| Case (seed) | Refs | CPU-enc / CUDA-enc ref | CPU-enc / CUDA-enc wall | TAEF2 wall | Peak RSS / sampled VRAM |
+|---|---:|---:|---:|---:|---|
+| Portrait pass 1 (`1401`) | 1 | 16.3 / 5.6 s | 57.59 / 49.63 s | 41.89 s | 4.51 GiB / 569 MiB |
+| Herbs in-place (`2403`) | 1 | 16.5 / 5.6 s | 62.33 / 46.43 s | 41.60 s | 4.51 GiB / 569 MiB |
+| Multi-ref: fox + courtyard (`3403`) | 2 | — | 113.93 / 75.69 s | 67.04 s | 4.57 GiB / 777 MiB |
+| Multi-ref: portrait + bookshop (`4404`) | 2 | — | 108.29 / 76.33 s | 66.91 s | 4.57 GiB / 777 MiB |
+
+Peak device workspace (`521.0` / `728.0 MiB`), sampled VRAM, peak RSS,
+and full GPU block residency were unchanged. Visual inspection confirmed
+sharp `MINT` / `HERB FARM` lettering and portrait fidelity (end-to-end
+RGB MAE 1.35–2.99/255 vs. the CPU-encoded originals from FP32 rounding
+through four denoising steps). `make test-taef2`, `make test-reference-cache`,
+`make test-cuda-conv`, a non-CUDA `blas` compile check of `iris_vae.c`,
+and all three BF16 `run_test.py` regression checks (`1.14`, `2.12`, `8.29`)
+passed.
 
 ---
 

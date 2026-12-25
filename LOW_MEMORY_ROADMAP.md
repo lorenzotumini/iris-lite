@@ -25,7 +25,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 - **Text conditioning and VAE:**
   - Qwen3 padding skip (saved 2.0–2.8 s), mapped token lookup (encoding RSS 7.93 → 5.79 GiB), INT8 Qwen3 weights with FP32 activations (encoding RSS 5.76 → 3.21 GiB), and exact FP32 embedding export/reuse (`-e` / `--save-embeddings`).
   - **Adaptive Quality conditioning** uses 128, 256 or 512 text rows including the template. The [119-token comparison](docs/encoder-and-vae.md#adaptive-conditioning-checks) took 31.71 s at 128 rows and 43.68 s at 512. Images can change. Use `--text-context 512` for the previous behavior.
-  - **TAEF2** is the default for compatible FLUX.2 models, with the original VAE as fallback. At 512×512 it saved about 10 s of decode time and lowered peak VRAM. A [first edit](docs/encoder-and-vae.md#taef2-encoder-trial) took 1.81 s to encode the reference versus 15.84 s with the original encoder. Z-Image and FLUX.3 keep their original VAEs. The hybrid build tiles 3×3 VAE convolutions on GPU unless `IRIS_CUDA_VAE=0`.
+  - **TAEF2** is the default for compatible FLUX.2 models, with the original VAE as fallback. At 512×512 it saved about 10 s of decode time and lowered peak VRAM. With the packed 3×3 CUDA kernel, [512×512 reference encoding](docs/encoder-and-vae.md#edit-fidelity-and-multi-reference-validation) took 0.3 s for TAEF2 versus [5.6 s for the CUDA-offloaded original encoder](docs/encoder-and-vae.md#tiled-fp32-original-vae-encode) (down from 16.0–17.7 s on CPU), keeping two-reference edits at 66.9–67.0 s (TAEF2) and 75.7–76.3 s (original) at 777 MiB sampled VRAM; use `--encoder original` for small in-place lettering or multi-pass edit chains. Z-Image and FLUX.3 keep their original VAEs. The hybrid build tiles 3×3 VAE encode and decode convolutions on GPU unless `IRIS_CUDA_VAE=0`.
   - **Reference caching.** Interactive FLUX.2 edits reuse exact reference encodings across prompts. Up to four entries share 8 MiB of host memory. Library clients can opt in with `iris_set_reference_cache(ctx, 1)`.
   - **Predicted previews.** Multi-step FLUX.2 runs can [show or save clean predictions](README.md#saving-intermediate-images) independently of the ordinary step images. A per-context callback allows deferred decoding.
   - **Three-step Quality presets.** [Optional experimental schedules](README.md#three-step-quality-presets) adjust a single evaluation for composition or detail. The CLI, interactive mode and library share the same resolution-dependent grids. Default schedules are unchanged.
@@ -57,11 +57,10 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
-- **Edit fidelity.** Compare the default TAEF2 encoder with `--encoder original` on identity, fine detail and repeated or multi-reference edits. Keep the decoder and text length fixed.
+- **Quality conditioning coverage.** Compare adaptive and original 512-row results on additional portrait seeds and multi-reference edits.
 
 ### Planned
 
-- **Quality conditioning coverage.** Compare adaptive and original 512-row results on additional portrait seeds and multi-reference edits.
 - **High-resolution generation.** Compare both progressive presets with native generation and x2plus on more seeds and rectangular images. Check faces, hands, lettering, reference fidelity and multi-reference memory use. Measure TAEF2 acceleration outside the hybrid build.
 - **Upscaling coverage.** Check tile joins on larger inputs, especially text and regular patterns under tight memory limits. Keep [GFPGAN](docs/mx330-baseline-and-setup.md#face-restoration-with-gfpgan) experimental given the changes to facial features.
 - **Fast resolution coverage.** Broaden the [384×384 and 768×768 checks](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) before recommending those sizes. Check hands and object geometry.
@@ -139,9 +138,9 @@ and shares the same block schedules with a 48-row text path.
 | CLI exact embeddings (`-e`) | Supported | Supported | Scratch | Yes | — | [Log](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
 | TAEF2 output decoder | Auto if installed | Auto if installed | Same | Yes | Yes | [Decoder checks](docs/encoder-and-vae.md#taef2-integration) |
 | FLUX.2 clean predictions | Optional | Quality optional | — | Yes | Yes | [Display, saving and latent capture](docs/encoder-and-vae.md#prediction-integration) |
-| TAEF2 reference encoder | Auto if installed | Quality auto if installed | — | — | Yes | `--encoder original` restores previous behavior · [Encoder checks](docs/encoder-and-vae.md#taef2-encoder-integration) |
+| TAEF2 reference encoder | Auto if installed | Quality auto if installed | — | — | Yes | `--encoder original` for small text or chained edits · [Integration](docs/encoder-and-vae.md#taef2-encoder-integration) · [Validation](docs/encoder-and-vae.md#edit-fidelity-and-multi-reference-validation) |
 | Exact reference reuse | Interactive | Quality interactive | — | — | Yes | [Reference cache](docs/encoder-and-vae.md#exact-reference-reuse) · FLUX.2 only |
-| Original VAE tiled 3×3 GPU convs | Fallback / explicit | Fallback / explicit | Same | Yes | Yes | `--decoder original`, `IRIS_CUDA_VAE=0` · [Log](docs/encoder-and-vae.md#tiled-fp32-vae-decode) |
+| Original VAE tiled 3×3 GPU convs | Fallback / explicit | Fallback / explicit | Same | Yes | Yes | Encode & decode; `--encoder original`, `--decoder original`, `IRIS_CUDA_VAE=0` · [Decode](docs/encoder-and-vae.md#tiled-fp32-vae-decode) · [Encode](docs/encoder-and-vae.md#tiled-fp32-original-vae-encode) |
 | Shared 3×3 neighborhood packing | Default | Default | Independent | Yes | Yes | [x2plus, TAEF2 and original VAE](docs/mx330-baseline-and-setup.md#packing-3x3-neighborhoods-on-cuda) · `make test-cuda-conv` |
 | Host RAM release during final decode | Default | Default | Untested | Yes | Yes | `MADV_DONTNEED` + 32 MiB RGB tiles · [Log](docs/encoder-and-vae.md#host-ram-during-final-decode) |
 
