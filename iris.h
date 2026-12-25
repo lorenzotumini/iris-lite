@@ -88,6 +88,7 @@ enum {
     /* Distilled FLUX.2 Klein 4B, four steps. Fractions apply to both dimensions. */
     IRIS_SCHEDULE_PROGRESSIVE_BALANCED = 7, /* 1/2, 1/2, 3/4, full */
     IRIS_SCHEDULE_PROGRESSIVE_QUALITY  = 8, /* 1/2, 1/2, full, full */
+    IRIS_SCHEDULE_PROGRESSIVE_PREVIEW  = 9, /* choose after step 2 */
 };
 
 typedef struct {
@@ -357,6 +358,15 @@ void iris_set_step_image_callback(iris_ctx *ctx, iris_step_image_cb_t callback);
 typedef void (*iris_prediction_cb_t)(int step, int total, const float *latent,
                                      int h, int w, void *user);
 int iris_set_prediction_callback(iris_ctx *ctx, iris_prediction_cb_t callback, void *user);
+
+/* Required for IRIS_SCHEDULE_PROGRESSIVE_PREVIEW. Receives the borrowed
+ * clean prediction instead of the regular step-2 prediction callback.
+ * Return IRIS_SCHEDULE_PROGRESSIVE_BALANCED or IRIS_SCHEDULE_PROGRESSIVE_QUALITY
+ * to finish in the same call. Return 0 to stop (generation returns NULL).
+ * Decode or copy the preview before returning. Do not start another run
+ * inside the callback, since the current run still owns the noise stream. */
+typedef int (*iris_progressive_cb_t)(const float *latent, int h, int w, void *user);
+void iris_set_progressive_callback(iris_ctx *ctx, iris_progressive_cb_t callback, void *user);
 
 /* ========================================================================
  * Advanced / Low-level API

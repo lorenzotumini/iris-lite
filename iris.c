@@ -249,6 +249,12 @@ int iris_set_prediction_callback(iris_ctx *ctx, iris_prediction_cb_t callback, v
     return 0;
 }
 
+void iris_set_progressive_callback(iris_ctx *ctx, iris_progressive_cb_t callback, void *user) {
+    if (!ctx) return;
+    ctx->predictions.choose = callback;
+    ctx->predictions.choose_user = callback ? user : NULL;
+}
+
 void iris_set_step_image_callback(iris_ctx *ctx, iris_step_image_cb_t callback) {
     iris_step_image_callback = callback;
     iris_step_image_vae = callback ? ctx->vae : NULL;
@@ -713,6 +719,10 @@ int iris_validate_schedule(const iris_ctx *ctx, const iris_params *params) {
         }
         if ((params->num_steps ? params->num_steps : ctx->default_steps) != 4) {
             set_error("Progressive sampling requires exactly 4 steps.");
+            return -1;
+        }
+        if (params->schedule == IRIS_SCHEDULE_PROGRESSIVE_PREVIEW && !ctx->predictions.choose) {
+            set_error("Progressive preview requires iris_set_progressive_callback().");
             return -1;
         }
     }

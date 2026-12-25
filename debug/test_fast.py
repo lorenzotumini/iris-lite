@@ -14,6 +14,9 @@ def check_schedules(binary, fast, quality, folder):
     for model, args, expected in (
         (fast, ["--steps", "3", "--detail"], "require Iris Lite Quality"),
         (fast, ["--progressive", "balanced"], "distilled FLUX.2"),
+        (fast, ["--progressive", "preview"], "distilled FLUX.2"),
+        (quality, ["--progressive", "preview", "--steps", "2"], "exactly 4 steps"),
+        (quality, ["--progressive", "preview", "-n", "unused"], "external noise"),
         (quality, ["--progressive", "quality", "--steps", "3"], "exactly 4 steps"),
         (quality, ["--progressive", "unknown"], "balanced or quality"),
         (quality, ["--progressive", "quality", "--linear"], "another schedule"),
@@ -39,14 +42,28 @@ def check_schedules(binary, fast, quality, folder):
                          "Schedule: detail"], result
     assert result.stderr.count("exactly 3 steps") == 1, result
 
-    commands = "!progressive quality\n!progressive off\n!progressive balanced\n!steps 3\n!quit\n"
+    commands = "!progressive quality\n!progressive off\n!progressive preview\n!steps 3\n!quit\n"
     result = subprocess.run([binary, "-d", quality, "--progressive", "balanced"],
                             input=commands, capture_output=True, text=True,
                             env=dict(os.environ, HOME=str(folder)), check=True)
     schedules = [s for s in result.stdout.splitlines() if s.startswith("Schedule: ")]
     assert schedules == ["Schedule: progressive balanced", "Schedule: progressive quality",
-                         "Schedule: sigmoid (default)", "Schedule: progressive balanced",
+                         "Schedule: sigmoid (default)", "Schedule: progressive preview",
                          "Schedule: sigmoid (default)"], result
+
+
+def check_progressive_session(binary, quality, folder):
+    """Keep the first prediction, discard the next seed, then save the selection."""
+    kept = folder / "kept.png"
+    commands = ("!progressive preview\n!explore 2 a small silver fox\n"
+                f"invalid\ns\nd\n!save {kept}\n!quit\n")
+    result = subprocess.run([binary, "-d", quality, "-W", "192", "-H", "160"],
+                            input=commands, capture_output=True, text=True, check=True,
+                            env=dict(os.environ, HOME=str(folder), TERM="dumb"))
+    assert result.stderr.count("[d]iscard >") == 3, result
+    assert "Keeping preview" in result.stderr and "Discarded" in result.stderr, result
+    assert result.stdout.count("Done ->") == 1 and "(ref $1)" in result.stdout, result
+    assert struct.unpack(">II", kept.read_bytes()[16:24]) == (96, 80), result
 
 
 def check(binary, fast, quality, shared):
@@ -118,6 +135,7 @@ def check(binary, fast, quality, shared):
                 assert struct.unpack(">II", data[16:24]) == (64, 64) and b"iris:seed\x0042" in data
         assert (folder / "quality.test-step-1.png").read_bytes() != (
             folder / "quality.test-prediction-1.png").read_bytes()
+        check_progressive_session(binary, quality, folder)
     print("Fast and Quality profile checks passed.")
 
 

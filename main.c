@@ -234,6 +234,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "      --sigmoid         Use Flux shifted sigmoid schedule\n");
     fprintf(stderr, "      --flowmatch       Use Z-Image FlowMatch Euler schedule\n");
     fprintf(stderr, "      --progressive MODE  balanced (2+1+1) or quality (2+2), distilled Klein 4B, 4 steps\n");
+    fprintf(stderr, "                          preview pauses after step 2 to choose a finish, keep or discard\n");
     fprintf(stderr, "      --composition     Match four-step framing (Quality --steps 3, experimental)\n");
     fprintf(stderr, "      --detail          Favor fine texture (Quality --steps 3, experimental)\n\n");
     fprintf(stderr, "Model options:\n");
@@ -569,7 +570,8 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         if ((preset == IRIS_SCHEDULE_PROGRESSIVE_BALANCED ||
-             preset == IRIS_SCHEDULE_PROGRESSIVE_QUALITY) && (noise_path || debug_py || save_embeddings_path)) {
+             preset == IRIS_SCHEDULE_PROGRESSIVE_QUALITY ||
+             preset == IRIS_SCHEDULE_PROGRESSIVE_PREVIEW) && (noise_path || debug_py || save_embeddings_path)) {
             fprintf(stderr, "Error: --progressive requires generation without external noise or --debug-py.\n");
             return 1;
         }
@@ -656,6 +658,7 @@ int main(int argc, char *argv[]) {
     if (params.guidance <= 0)
         params.guidance = iris_default_guidance(ctx);
 
+    iris_set_progressive_callback(ctx, iris_cli_choose_progressive, ctx);
     if (iris_validate_schedule(ctx, &params) != 0) {
         fprintf(stderr, "\nError: %s\n", iris_get_error());
         iris_free(ctx);
@@ -854,7 +857,11 @@ int main(int argc, char *argv[]) {
     /* Finish progress display */
     cli_finish_progress();
 
-    int preview_error = iris_cli_end_previews();
+    int preview_error = iris_cli_end_previews(&output);
+    if (preview_error < 0) {
+        iris_free(ctx);
+        return 0;
+    }
 
     if (!output) {
         fprintf(stderr, "Error: Generation failed: %s\n", iris_get_error());

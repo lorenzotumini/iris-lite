@@ -91,27 +91,45 @@ static void record_progressive(int step, int total, const float *z, int h, int w
     for (int i = 0; i < C * h * w; i++) assert(isfinite(z[i]));
 }
 
+static int choose_finish(const float *z, int h, int w, void *user) {
+    assert(forwards == 2);
+    record_progressive(2, 4, z, h, w, user);
+    /* With zero initial noise and v = 1+t, step 1 ends at -0.1. */
+    for (int i = 0; i < C * h * w; i++)
+        assert(fabsf(z[i] - (-0.1f - .95f * 1.95f)) < 1e-5f);
+    return progressive;
+}
+
 static void check_progressive(int preset, int refs) {
     float text = 1, grid[] = {1, .95f, .8f, .7f, 0};
     float z[C * 5 * 7] = {0};
     iris_ref_t images[] = {{z, H, W, 10}, {z, H, W, 20}};
     int calls = 0;
-    iris_prediction_sink sink = {record_progressive, &calls};
-    float *result[2];
+    iris_prediction_sink sink = {record_progressive, &calls, choose_finish, &calls};
+    float *result[3];
     progressive = preset;
     expected_refs = refs;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         forwards = 0;
+        calls = 0;
         iris_rng_seed(2731);
         result[i] = iris_sample_euler_flux(NULL, i ? &sink : NULL, z, 1, C, 9, 13,
-                                          images, refs, &text, 1, grid, 4, preset, NULL);
+                                          images, refs, &text, 1, grid, 4,
+                                          i == 2 ? IRIS_SCHEDULE_PROGRESSIVE_PREVIEW : preset, NULL);
         assert(result[i] && forwards == 4);
+        assert(calls == (i ? 3 : 0));
     }
-    assert(calls == 3);
     assert(!memcmp(result[0], result[1], C * 9 * 13 * sizeof(float)));
+    assert(!memcmp(result[0], result[2], C * 9 * 13 * sizeof(float)));
     assert(result[0][0] != result[0][1]);
     free(result[0]);
     free(result[1]);
+    free(result[2]);
+    forwards = calls = 0;
+    progressive = -1; /* An invalid choice must also stop before the resize. */
+    assert(!iris_sample_euler_flux(NULL, &sink, z, 1, C, 9, 13, images, refs,
+                                   &text, 1, grid, 4, IRIS_SCHEDULE_PROGRESSIVE_PREVIEW, NULL));
+    assert(calls == 2 && forwards == 2);
     progressive = 0;
 }
 
@@ -119,7 +137,7 @@ int main(void) {
     for (int cfg = 0; cfg <= 1; cfg++) {
         for (int refs = 0; refs <= 2; refs++) {
             capture c = {0};
-            iris_prediction_sink sink = {record, &c};
+            iris_prediction_sink sink = {.callback = record, .user = &c};
             float *baseline = run(refs, cfg, NULL);
             float *final = run(refs, cfg, &sink);
             assert(forwards == (cfg ? 6 : 3) && c.calls == 2);

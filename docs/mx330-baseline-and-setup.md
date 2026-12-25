@@ -22,6 +22,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
   - [Adding a 768 step before 1024](#adding-a-768-step-before-1024)
   - [Native 1024 controls for the mug portrait](#native-1024-controls-for-the-mug-portrait)
   - [Progressive preset integration](#progressive-preset-integration)
+  - [Choosing a progressive finish](#choosing-a-progressive-finish)
 - [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
   - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
   - [Lanczos color with x2plus detail](#lanczos-color-with-x2plus-detail)
@@ -815,6 +816,44 @@ Lanczos enlarged the final image to 640×512. This checked dimensions
 and workflow compatibility. Reference fidelity still needs review.
 
 Logs and images are in `~/iris-lite-laptop/progressive-merge.XiwGT8`.
+
+### Choosing a progressive finish
+
+On 2026-12-25 the MX330 repeated the [preset integration](#progressive-preset-integration)
+portrait with `--progressive preview`, seed 2731 and a 1024×1024 target.
+The hybrid build used Iris Lite Quality, TAEF2, four OpenBLAS threads,
+the saved 128-row embedding and a warm transformer file on AC. The test
+measured from process launch until the temporary PNG was available and
+the decision prompt appeared, polling every 20 ms. It checked the PNG,
+waited one second, then sent the choice on stdin.
+
+| Choice | Preview ready | Wall including pause | Transformer calls | Saved output |
+|---|---:|---:|---:|---|
+| Balanced | 11.22 s | 45.90 s | 4 | 1024×1024 |
+| Quality | 11.00 s | 55.86 s | 4 | 1024×1024 |
+| Save | 11.02 s | 12.24 s | 2 | 512×512 |
+| Discard | 12.58 s | 13.85 s | 2 | None |
+
+Median time to preview was 11.12 s. Fresh text encoding and cold model
+loads add time. WSL recorded no swap I/O. Each choice ran once. Small
+differences between these timings and earlier runs are inconclusive.
+Both final PNGs matched their uninterrupted controls byte for byte.
+All four temporary previews and the kept PNG matched the earlier
+step-2 prediction. Each temporary file disappeared after the choice.
+
+The sampler retains the current latent and velocity while the callback
+runs. Both finishes use the same target schedule through step 2.
+The selected resize consumes fresh noise only after the callback returns.
+Verbose denoising times exclude the decision callback, including preview
+decoding. Wall times include it. There is no on-disk resume state.
+
+An interactive `!explore` check at 192×160 kept the first prediction
+and discarded the second seed. Only one reference was registered and
+`!save` produced a 96×80 PNG. The deterministic sampler tests also
+compared both finishes with zero, one and two references. The 1024
+image comparisons above used text only.
+
+Logs and checks are in `~/iris-lite-laptop/progressive-preview.qMPiQF`.
 
 ## Final image upscaling on the MX330
 

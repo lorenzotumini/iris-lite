@@ -3,6 +3,11 @@
 #include <assert.h>
 #include "../iris.c"
 
+static int stop_preview(const float *z, int h, int w, void *user) {
+    (void)z; (void)h; (void)w; (void)user;
+    return 0;
+}
+
 static void check_grid(int tokens) {
     iris_params p = IRIS_PARAMS_DEFAULT;
     p.num_steps = 3;
@@ -58,8 +63,13 @@ int main(void) {
         ctx.is_quality = 1;
     }
     ctx = (iris_ctx){ .is_distilled = 1, .num_heads = 24, .text_dim = 7680, .default_steps = 4 };
-    const int modes[] = {IRIS_SCHEDULE_PROGRESSIVE_BALANCED, IRIS_SCHEDULE_PROGRESSIVE_QUALITY};
-    for (int i = 0; i < 2; i++) {
+    p.schedule = IRIS_SCHEDULE_PROGRESSIVE_PREVIEW;
+    p.num_steps = 4;
+    assert(iris_validate_schedule(&ctx, &p) != 0);
+    iris_set_progressive_callback(&ctx, stop_preview, NULL);
+    const int modes[] = {IRIS_SCHEDULE_PROGRESSIVE_BALANCED, IRIS_SCHEDULE_PROGRESSIVE_QUALITY,
+                         IRIS_SCHEDULE_PROGRESSIVE_PREVIEW};
+    for (int i = 0; i < 3; i++) {
         p.schedule = modes[i];
         p.num_steps = 0;
         assert(iris_validate_schedule(&ctx, &p) == 0);

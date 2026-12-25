@@ -78,7 +78,8 @@ static cli_state state;
 int iris_cli_progressive(const char *arg) {
     if (!strcmp(arg, "balanced")) return IRIS_SCHEDULE_PROGRESSIVE_BALANCED;
     if (!strcmp(arg, "quality")) return IRIS_SCHEDULE_PROGRESSIVE_QUALITY;
-    fprintf(stderr, "Error: choose balanced or quality for progressive sampling.\n");
+    if (!strcmp(arg, "preview")) return IRIS_SCHEDULE_PROGRESSIVE_PREVIEW;
+    fprintf(stderr, "Error: choose preview, balanced or quality for progressive sampling.\n");
     return -1;
 }
 
@@ -86,6 +87,7 @@ const char *iris_cli_schedule_name(iris_ctx *ctx, int sched) {
     switch (sched) {
     case IRIS_SCHEDULE_PROGRESSIVE_BALANCED: return "progressive balanced";
     case IRIS_SCHEDULE_PROGRESSIVE_QUALITY:  return "progressive quality";
+    case IRIS_SCHEDULE_PROGRESSIVE_PREVIEW:  return "progressive preview";
     case IRIS_SCHEDULE_LINEAR:    return "linear";
     case IRIS_SCHEDULE_POWER:     return "power";
     case IRIS_SCHEDULE_SIGMOID:   return "sigmoid";
@@ -258,6 +260,8 @@ static void get_image_path(char *buf, size_t size) {
 static struct {
     iris_ctx *ctx;
     int flags, quiet, error;
+    int discarded;
+    iris_image *kept;
     int64_t seed;
     char stem[CLI_MAX_PATH];
 } preview;
@@ -325,9 +329,68 @@ static void cli_prediction_cb(int step, int total, const float *latent,
     iris_image_free(img);
 }
 
+/* Keep the decoded prediction alive only until the user decides. A temporary
+ * PNG lets terminals without inline graphics inspect the same pixels. */
+int iris_cli_choose_progressive(const float *latent, int h, int w, void *user) {
+    iris_image *img = iris_decode_latent(user, latent, h, w);
+    if (!img) {
+        fprintf(stderr, "\nError: could not decode the progressive preview.\n");
+        preview.error = 1;
+        return 0;
+    }
+    if (preview.flags & (IRIS_SHOW_PREDICTIONS | IRIS_SAVE_PREDICTIONS))
+        output_preview(img, 2, 1);
+    char dir[] = "/tmp/iris-preview-XXXXXX";
+    char path[sizeof(dir) + 16] = "";
+    if (!(preview.flags & IRIS_SHOW_PREDICTIONS) &&
+        (cli_term_proto == TERM_PROTO_NONE || terminal_display_image(img, cli_term_proto) != 0)) {
+        if (mkdtemp(dir)) snprintf(path, sizeof(path), "%s/preview.png", dir);
+        if (!*path || iris_image_save_with_seed(img, path, preview.seed) != 0) {
+            fprintf(stderr, "\nError: cannot write temporary preview.\n");
+            preview.error = 1;
+        } else {
+            fprintf(stderr, "\nPreview (temporary): %s\n", path);
+        }
+    }
+    int choice = 0;
+    while (!preview.error) {
+        fprintf(stderr, "\nStep 2/4 (%dx%d)  [b]alanced  [q]uality  [s]ave preview and stop  [d]iscard > ",
+                img->width, img->height);
+        fflush(stderr);
+        char line[64];
+        if (!fgets(line, sizeof(line), stdin)) {
+            fprintf(stderr, "\nError: no preview decision on stdin.\n");
+            preview.error = 1;
+            break;
+        }
+        trim_trailing(line);
+        char *answer = skip_spaces(line);
+        if (!strcmp(answer, "b") || !strcmp(answer, "balanced"))
+            choice = IRIS_SCHEDULE_PROGRESSIVE_BALANCED;
+        else if (!strcmp(answer, "q") || !strcmp(answer, "quality"))
+            choice = IRIS_SCHEDULE_PROGRESSIVE_QUALITY;
+        else if (!strcmp(answer, "s") || !strcmp(answer, "save")) {
+            preview.kept = img;
+            img = NULL;
+        } else if (!strcmp(answer, "d") || !strcmp(answer, "discard")) {
+            preview.discarded = 1;
+        } else continue;
+        fprintf(stderr, "%s\n", choice ? iris_cli_schedule_name(user, choice) :
+                preview.kept ? "Keeping preview" : "Discarded");
+        break;
+    }
+    if (*path) {
+        unlink(path);
+        rmdir(dir);
+    }
+    iris_image_free(img);
+    return choice;
+}
+
 void iris_cli_start_previews(iris_ctx *ctx, int flags, const char *output,
                              int64_t seed, int steps, int quiet) {
     memset(&preview, 0, sizeof(preview));
+    preview.seed = seed;
     if (!(flags & ~IRIS_UPSCALE_PREVIEWS)) return;
     if (steps == 1) {
         fprintf(stderr, "Warning: a single step has no intermediate previews\n");
@@ -335,7 +398,6 @@ void iris_cli_start_previews(iris_ctx *ctx, int flags, const char *output,
     }
     preview.ctx = ctx;
     preview.flags = flags;
-    preview.seed = seed;
     preview.quiet = quiet;
     if (flags & (IRIS_SAVE_STEPS | IRIS_SAVE_PREDICTIONS)) {
         if (output) {
@@ -362,13 +424,17 @@ void iris_cli_start_previews(iris_ctx *ctx, int flags, const char *output,
         iris_set_prediction_callback(ctx, cli_prediction_cb, ctx);
 }
 
-int iris_cli_end_previews(void) {
+int iris_cli_end_previews(iris_image **output) {
     if (preview.ctx) {
         iris_set_step_image_callback(preview.ctx, NULL);
         iris_set_prediction_callback(preview.ctx, NULL, NULL);
         preview.ctx = NULL;
     }
-    return preview.error;
+    if (preview.kept) {
+        *output = preview.kept;
+        preview.kept = NULL;
+    }
+    return preview.discarded ? -1 : preview.error;
 }
 
 static void display_image(const char *path) {
@@ -492,6 +558,39 @@ static float *cached_prompt(const char *prompt, int *seq_len) {
     return embedding;
 }
 
+static int finish_generation(iris_image *img, int64_t actual_seed, struct timespec start_time) {
+    if (iris_cli_end_previews(&img) < 0) return 0;
+
+    struct timespec end_time;
+    clock_gettime(CLOCK_MONOTONIC, &end_time);
+    double elapsed = (end_time.tv_sec - start_time.tv_sec) +
+                     (end_time.tv_nsec - start_time.tv_nsec) / 1e9;
+
+    if (!img) {
+        fprintf(stderr, "Error: Generation failed: %s\n", iris_get_error());
+        return -1;
+    }
+
+    /* Save to temp */
+    char path[CLI_MAX_PATH];
+    get_image_path(path, sizeof(path));
+    if (iris_image_save_with_seed(img, path, actual_seed) != 0) {
+        fprintf(stderr, "Error: cannot save %s\n", path);
+        iris_image_free(img);
+        return -1;
+    }
+    iris_image_free(img);
+
+    /* Update last image and register as reference */
+    snprintf(state.last_image, sizeof(state.last_image), "%s", path);
+    int ref_id = ref_add(path);
+
+    printf("Done -> %s (ref $%d) [%.2fs]\n", path, ref_id, elapsed);
+    display_image(path);
+
+    return 0;
+}
+
 static int generate_image(const char *prompt, const char *ref_image,
                           int explicit_width, int explicit_height) {
     iris_params params = IRIS_PARAMS_DEFAULT;
@@ -525,7 +624,7 @@ static int generate_image(const char *prompt, const char *ref_image,
     }
 
     /* Start timing */
-    struct timespec start_time, end_time;
+    struct timespec start_time;
     clock_gettime(CLOCK_MONOTONIC, &start_time);
 
     /* Set up progress callbacks */
@@ -570,33 +669,8 @@ static int generate_image(const char *prompt, const char *ref_image,
     }
 
     cli_progress_end();
-    iris_cli_end_previews();
     if (ref) iris_image_free(ref);
-
-    /* End timing */
-    clock_gettime(CLOCK_MONOTONIC, &end_time);
-    double elapsed = (end_time.tv_sec - start_time.tv_sec) +
-                     (end_time.tv_nsec - start_time.tv_nsec) / 1e9;
-
-    if (!img) {
-        fprintf(stderr, "Error: Generation failed: %s\n", iris_get_error());
-        return -1;
-    }
-
-    /* Save to temp */
-    char path[CLI_MAX_PATH];
-    get_image_path(path, sizeof(path));
-    iris_image_save_with_seed(img, path, actual_seed);
-    iris_image_free(img);
-
-    /* Update last image and register as reference */
-    snprintf(state.last_image, sizeof(state.last_image), "%s", path);
-    int ref_id = ref_add(path);
-
-    printf("Done -> %s (ref $%d) [%.2fs]\n", path, ref_id, elapsed);
-    display_image(path);
-
-    return 0;
+    return finish_generation(img, actual_seed, start_time);
 }
 
 static int generate_multiref(const char *prompt, const char **ref_paths, int num_refs,
@@ -623,7 +697,7 @@ static int generate_multiref(const char *prompt, const char **ref_paths, int num
     printf("Seed: %lld\n", (long long)actual_seed);
 
     /* Start timing */
-    struct timespec start_time, end_time;
+    struct timespec start_time;
     clock_gettime(CLOCK_MONOTONIC, &start_time);
 
     /* Load reference images */
@@ -664,32 +738,7 @@ static int generate_multiref(const char *prompt, const char **ref_paths, int num
     free(refs);
 
     cli_progress_end();
-    iris_cli_end_previews();
-
-    /* End timing */
-    clock_gettime(CLOCK_MONOTONIC, &end_time);
-    double elapsed = (end_time.tv_sec - start_time.tv_sec) +
-                     (end_time.tv_nsec - start_time.tv_nsec) / 1e9;
-
-    if (!img) {
-        fprintf(stderr, "Error: Generation failed: %s\n", iris_get_error());
-        return -1;
-    }
-
-    /* Save to temp */
-    char path[CLI_MAX_PATH];
-    get_image_path(path, sizeof(path));
-    iris_image_save_with_seed(img, path, actual_seed);
-    iris_image_free(img);
-
-    /* Update last image and register as reference */
-    snprintf(state.last_image, sizeof(state.last_image), "%s", path);
-    int ref_id = ref_add(path);
-
-    printf("Done -> %s (ref $%d) [%.2fs]\n", path, ref_id, elapsed);
-    display_image(path);
-
-    return 0;
+    return finish_generation(img, actual_seed, start_time);
 }
 
 /* ======================================================================
@@ -714,7 +763,7 @@ static void cmd_help(void) {
     printf("  !power [alpha]        Toggle power schedule (default alpha: 2.0)\n");
     printf("  !sigmoid              Toggle Flux shifted sigmoid schedule\n");
     printf("  !flowmatch            Toggle Z-Image FlowMatch Euler schedule\n");
-    printf("  !progressive MODE     balanced, quality or off (distilled Klein 4B, !steps 4)\n");
+    printf("  !progressive MODE     preview, balanced, quality or off (distilled Klein 4B, !steps 4)\n");
     printf("  !composition          Toggle four-step framing (Quality, !steps 3)\n");
     printf("  !detail               Toggle fine texture (Quality, !steps 3)\n");
     printf("  !explore <n> <prompt> Generate n thumbnail variations\n");
@@ -968,7 +1017,8 @@ static void cmd_guidance(char *arg) {
 static void cmd_explore(char *arg) {
     arg = skip_spaces(arg);
 
-    if (!state.show_enabled) {
+    int choose = state.schedule == IRIS_SCHEDULE_PROGRESSIVE_PREVIEW;
+    if (!state.show_enabled && !choose) {
         fprintf(stderr, "Error: !explore requires display mode. "
                         "Use !show to enable.\n");
         return;
@@ -1029,7 +1079,7 @@ static void cmd_explore(char *arg) {
             cli_prepare_next_generation();
             iris_cli_start_previews(state.ctx, state.previews, NULL, seed, state.steps, 0);
             iris_image *img = iris_generate(state.ctx, prompt, &params);
-            iris_cli_end_previews();
+            iris_cli_end_previews(&img);
             if (img) {
                 terminal_display_image(img, cli_term_proto);
                 iris_image_free(img);
@@ -1056,9 +1106,15 @@ static void cmd_explore(char *arg) {
 
             cli_prepare_next_generation();
             iris_cli_start_previews(state.ctx, state.previews, NULL, seed, state.steps, 0);
+            struct timespec start;
+            clock_gettime(CLOCK_MONOTONIC, &start);
             iris_image *img = iris_generate_with_embeddings(state.ctx, embeddings,
                                                              seq_len, &params);
-            iris_cli_end_previews();
+            if (choose) {
+                if (finish_generation(img, seed, start) < 0) break;
+                continue;
+            }
+            iris_cli_end_previews(&img);
             if (img) {
                 terminal_display_image(img, cli_term_proto);
                 iris_image_free(img);
@@ -1072,7 +1128,7 @@ static void cmd_explore(char *arg) {
     }
 
     free(prompt_to_free);
-    printf("Done. Use !seed <n> then re-run prompt at full size.\n");
+    if (!choose) printf("Done. Use !seed <n> then re-run prompt at full size.\n");
 }
 
 static void cmd_show(void) {

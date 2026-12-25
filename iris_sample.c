@@ -427,15 +427,40 @@ float *iris_sample_euler_flux(void *transformer, const iris_prediction_sink *pre
             ? iris_transformer_forward_multirefs_flux(tf, z_curr, h, w, refs, num_refs,
                                                        text_emb, text_seq, t_curr)
             : iris_transformer_forward_flux(tf, z_curr, h, w, text_emb, text_seq, t_curr);
+        if (!v) goto failed;
+        /* Both finishes share the first two evaluations. Keep z and v intact
+         * until the caller chooses the next grid, before consuming noise. */
+        const iris_prediction_sink *sink = predictions;
+        if (step == 1 && preset == IRIS_SCHEDULE_PROGRESSIVE_PREVIEW) {
+            int n = channels * h * w;
+            float *clean = malloc((size_t)n * sizeof(float));
+            if (!clean || !sink || !sink->choose) {
+                free(clean);
+                free(v);
+                goto failed;
+            }
+            for (int i = 0; i < n; i++) clean[i] = z_curr[i] - t_curr * v[i];
+            double start = get_time_ms();
+            preset = sink->choose(clean, h, w, sink->choose_user);
+            double elapsed = get_time_ms() - start;
+            step_start += elapsed;
+            total_denoising_start += elapsed;
+            free(clean);
+            if (preset != IRIS_SCHEDULE_PROGRESSIVE_BALANCED &&
+                preset != IRIS_SCHEDULE_PROGRESSIVE_QUALITY) {
+                free(v);
+                goto failed;
+            }
+            sink = NULL; /* The chooser already received this prediction. */
+        }
         int next_h = iris_step_dim_flux(target_h, preset, step + 1);
         int next_w = iris_step_dim_flux(target_w, preset, step + 1);
-        if (!v) goto failed;
         if (h == next_h && w == next_w) {
             euler_step_flux(z_curr, v, NULL, 0, batch * channels * h * w, h, w,
-                            t_curr, dt, step + 1, num_steps, predictions);
+                            t_curr, dt, step + 1, num_steps, sink);
         } else {
             if (!progressive_step_flux(z_curr, v, h, w, next_h, next_w, t_curr, t_next,
-                                       step + 1, num_steps, predictions)) {
+                                       step + 1, num_steps, sink)) {
                 free(v);
                 goto failed;
             }

@@ -209,6 +209,48 @@ step images show the updated latent at the next step's size.
 In C, set `iris_params.schedule` to `IRIS_SCHEDULE_PROGRESSIVE_BALANCED`
 or `IRIS_SCHEDULE_PROGRESSIVE_QUALITY`.
 
+#### Choose a finish after the preview
+
+Use `--progressive preview` to see the clean prediction after step 2
+before spending time on the two larger steps.
+
+```bash
+./iris -d iris-lite-quality --progressive preview -W 1024 -H 1024 \
+  -p "A red fox on a mossy log" --seed 4357 -o fox.png
+```
+
+Iris shows the 512×512 prediction inline or prints a temporary PNG path.
+Open it while Iris waits, then type a letter and press Enter.
+On WSL, you can paste the path into `wslpath -w /tmp/.../preview.png`
+in another WSL terminal and open the resulting path in Windows.
+
+| Key | Action |
+|---|---|
+| `b` | Finish at 768 then 1024 (balanced). |
+| `q` | Finish with two steps at 1024 (quality). |
+| `s` | Use the preview as the output and skip both remaining steps. |
+| `d` | Discard this run and leave the output path untouched. |
+
+Both finishes reuse steps 1 and 2. Keep the process running while you
+decide. The temporary file goes away after your choice. Use
+`--save-predictions` to keep predictions even if you discard the run.
+An explicit `--upscale` also applies to an output kept with `s`.
+On the [MX330](docs/mx330-baseline-and-setup.md#choosing-a-progressive-finish),
+the preview took about 11 seconds with saved text and warm weights.
+Fresh prompts also need text encoding.
+
+In the interactive CLI, use `!progressive preview` and enter a prompt
+or try `!explore 3 a red fox on a mossy log` to review three seeds with
+one text encoding. Kept previews and completed images become numbered
+references. Use `!save fox.png` to copy the latest one. Discarding a
+seed leaves the previous selection intact.
+
+Library clients can register `iris_set_progressive_callback` and use
+`IRIS_SCHEDULE_PROGRESSIVE_PREVIEW`. The callback receives the borrowed
+step-2 prediction in place of the ordinary prediction callback for that
+step. Return either finish preset or decode the preview and return zero
+to stop. A stopped generation returns `NULL`.
+
 ### Upscaling
 
 Use `--upscale fast` for a quick Lanczos enlargement or `--upscale quality`
@@ -363,7 +405,8 @@ three also clears the preset. The session honors startup step and
 schedule flags, including `--steps 3 --composition`.
 
 For [progressive resolution](#progressive-resolution), set `!size 1024x1024`
-and `!steps 4`, then use `!progressive balanced` or `!progressive quality`.
+and `!steps 4`, then use `!progressive balanced`, `!progressive quality`
+or [`!progressive preview`](#choose-a-finish-after-the-preview).
 Use `!progressive off` to restore the default schedule. Changing away
 from four steps also clears the progressive preset.
 
@@ -390,7 +433,7 @@ from four steps also clears the progressive preset.
     --power-alpha N   Set power schedule exponent (default: 2.0)
     --composition     Favor four-step framing (Quality --steps 3, experimental)
     --detail          Favor fine texture (Quality --steps 3, experimental)
-    --progressive MODE  balanced or quality (distilled Klein 4B, 4 steps)
+    --progressive MODE  preview, balanced or quality (distilled Klein 4B, 4 steps)
     --base            Force base model mode (undistilled, CFG enabled)
 ```
 
@@ -1244,8 +1287,10 @@ the checkpoint step count, `iris_is_rdm(ctx)` for Fast, and
 Register `iris_set_prediction_callback(ctx, callback, user)` before
 generation. The callback receives the one-based step, total steps,
 a borrowed FP32 latent, its height and width, and the user pointer.
-It runs synchronously once per non-final FLUX.2 step. Registration
-returns `-1` for unsupported models.
+It runs synchronously once per non-final FLUX.2 step. In
+[progressive preview mode](#choose-a-finish-after-the-preview), the
+finish callback handles step 2 instead. Registration returns `-1`
+for unsupported models.
 
 To retain an estimate, copy `IRIS_LATENT_CHANNELS * h * w` floats before
 the callback returns. Pass the copy to `iris_decode_latent(ctx, copy, h, w)`

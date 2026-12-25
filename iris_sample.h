@@ -7,6 +7,8 @@
 typedef struct {
     iris_prediction_cb_t callback;
     void *user;
+    iris_progressive_cb_t choose;
+    void *choose_user;
 } iris_prediction_sink;
 
 typedef struct {
@@ -17,7 +19,8 @@ typedef struct {
 
 static inline int iris_progressive_flux(int preset) {
     return preset == IRIS_SCHEDULE_PROGRESSIVE_BALANCED ||
-           preset == IRIS_SCHEDULE_PROGRESSIVE_QUALITY;
+           preset == IRIS_SCHEDULE_PROGRESSIVE_QUALITY ||
+           preset == IRIS_SCHEDULE_PROGRESSIVE_PREVIEW;
 }
 
 /* Step is zero-based. Round to the nearest whole transformer token. */
