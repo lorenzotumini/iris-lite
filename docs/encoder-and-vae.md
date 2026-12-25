@@ -6,6 +6,7 @@ This document covers Qwen3 prompt encoding, text conditioning, reference encodin
 - [Shorter Quality text conditioning](#shorter-quality-text-conditioning)
   - [Adaptive conditioning checks](#adaptive-conditioning-checks)
   - [Quality default](#quality-default)
+  - [Portrait and multi-reference coverage](#portrait-and-multi-reference-coverage)
 - [Mapped token lookup and packed FLUX.2 encoder](#mapped-token-lookup-and-packed-flux2-encoder)
 - [INT8 Qwen3 weights](#int8-qwen3-weights)
 - [Q6_K gate and up weights in Qwen3](#q6_k-gate-and-up-weights-in-qwen3)
@@ -215,6 +216,42 @@ stay at 512. Timings varied considerably (up to 6.97 s for a resident
 128-row run). These single steps only check scheduling.
 The integrated 64×64 and 256×256 PNGs matched the resident prototype
 byte for byte. Logs are in `~/iris-lite-laptop/quality-auto.RS5egX` on WSL.
+
+### Portrait and multi-reference coverage
+
+On 2026-12-25 we ran five paired comparisons (`--text-context auto` vs.
+`--text-context 512`, alternating order) on the MX330 (`482f55c`, Iris
+Lite Quality, 512×512, four steps, TAEF2 encode/decode, four OpenBLAS
+threads): two short-prompt portraits (128 vs. 512 rows), one 202-token
+environmental portrait exercising the automatic **256-row** tier, and
+two two-reference edits (128 vs. 512 rows).
+
+All ten runs ran on AC power with zero WSL swap, 200 ms GPU sample gaps
+of 0.21–0.22 s, median active GPU clocks of 1,683–1,733 MHz, peak
+temperatures of 64–78 °C, and full residency (all 20 double blocks and
+all four single-block sequences on CUDA).
+
+| Scene (seed) | Tokens | Auto / 512 rows | Auto / 512 wall | Auto / 512 VRAM | Pairwise MAE (full / 32×32) | Visual summary |
+|---|---:|---|---:|---:|---:|---|
+| Conservatory portrait (`5101`) | 55 | 128 / 512 | 23.22 / 32.97 s | 363 / 439 MiB | 22.95 / 17.66 | Both natural and sharp; minor collar and background plant shifts. |
+| Ramen chef portrait (`5102`) | 56 | 128 / 512 | 23.68 / 32.83 s | 363 / 439 MiB | 16.78 / 12.21 | Both clean hands and face; slight expression difference. |
+| Watchmaker portrait (`5103`) | 202 | 256 / 512 | 29.93 / 35.00 s | 387 / 439 MiB | 33.79 / 25.45 | Both kept late-prompt lapel pin, tools and cat; 512 added a partial second cat on the windowsill. |
+| Multi-ref: fox + courtyard (`3403`) | 38 | 128 / 512 | 67.23 / 82.42 s | 777 / 853 MiB | 36.16 / 24.71 | Both clean compositions; 512 held the original courtyard framing closer, 128 gave brighter fox eyes. |
+| Multi-ref: portrait + bookshop (`4404`) | 41 | 128 / 512 | 69.03 / 82.71 s | 777 / 853 MiB | 10.03 / 6.03 | Both kept identity and crisp `OPEN` sign; 512 kept the turtleneck neckline closer. |
+
+Adaptive conditioning cut wall time by **28–30%** on the 128-row
+portraits (denoising 18.15–18.77 vs. 24.07–24.19 s, text encode
+3.7–3.8 vs. 7.6–7.9 s), **14.5%** on the 256-row portrait (denoising
+21.57 vs. 24.58 s), and **16.5–18.4%** on the two-reference edits
+(denoising 61.51–61.63 vs. 72.08–72.71 s, peak workspace 728.0 vs.
+805.7 MiB). Peak RSS dropped slightly (`4.16–4.17` vs. `4.20 GiB` for
+portraits, `4.24` vs. `4.27 GiB` for two-reference edits). Neither length
+consistently outperformed the other in visual quality. Keep
+`--text-context auto` as the default and treat `--text-context 512` as an
+optional override when a framing or clothing detail drifts.
+
+Logs, telemetry, metrics and PNGs (including `comparison.png`) are in
+`~/iris-lite-laptop/quality-ctx.rN2gKT` on WSL.
 
 ---
 

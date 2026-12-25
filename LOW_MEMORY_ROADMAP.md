@@ -24,7 +24,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
   - [Shared 3×3 convolution](docs/mx330-baseline-and-setup.md#packing-3x3-neighborhoods-on-cuda) for x2plus, TAEF2 and the original VAE. Packing all nine neighbors per CUDA thread cut x2plus wall time by 42% at both 512 and 768 with identical PNGs and unchanged peak VRAM.
 - **Text conditioning and VAE:**
   - Qwen3 padding skip (saved 2.0–2.8 s), mapped token lookup (encoding RSS 7.93 → 5.79 GiB), INT8 Qwen3 weights with FP32 activations (encoding RSS 5.76 → 3.21 GiB), and exact FP32 embedding export/reuse (`-e` / `--save-embeddings`).
-  - **Adaptive Quality conditioning** uses 128, 256 or 512 text rows including the template. The [119-token comparison](docs/encoder-and-vae.md#adaptive-conditioning-checks) took 31.71 s at 128 rows and 43.68 s at 512. Images can change. Use `--text-context 512` for the previous behavior.
+  - **Adaptive Quality conditioning** uses 128, 256 or 512 text rows including the template. Across [portrait and multi-reference checks](docs/encoder-and-vae.md#portrait-and-multi-reference-coverage), adaptive length saved 28–30% wall time at 128 rows (23.2–23.7 vs. 32.8–33.0 s), 14.5% at 256 rows (29.9 vs. 35.0 s on a 202-token portrait), and 16.5–18.4% on two-reference edits (67.2–69.0 vs. 82.4–82.7 s) at 52–76 MiB less VRAM with comparable fidelity. Images can change; use `--text-context 512` for the previous behavior.
   - **TAEF2** is the default for compatible FLUX.2 models, with the original VAE as fallback. At 512×512 it saved about 10 s of decode time and lowered peak VRAM. With the packed 3×3 CUDA kernel, [512×512 reference encoding](docs/encoder-and-vae.md#edit-fidelity-and-multi-reference-validation) took 0.3 s for TAEF2 versus [4.7 s isolated (~5.6 s before stride-2 offload) for the CUDA-offloaded original encoder](docs/encoder-and-vae.md#tiled-fp32-original-vae-encode) (down from 16.1–16.5 s on CPU); use `--encoder original` for small in-place lettering or multi-pass edit chains. Z-Image and FLUX.3 keep their original VAEs. The hybrid build tiles 3×3 VAE encode (stride 1 and 2) and decode convolutions on GPU unless `IRIS_CUDA_VAE=0`.
   - **Reference caching.** Interactive FLUX.2 edits reuse exact reference encodings across prompts. Up to four entries share 8 MiB of host memory. Library clients can opt in with `iris_set_reference_cache(ctx, 1)`.
   - **Predicted previews.** Multi-step FLUX.2 runs can [show or save clean predictions](README.md#saving-intermediate-images) independently of the ordinary step images. A per-context callback allows deferred decoding.
@@ -57,11 +57,10 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
-- **Quality conditioning coverage.** Compare adaptive and original 512-row results on additional portrait seeds and multi-reference edits.
+- **High-resolution generation.** Compare both progressive presets with native generation and x2plus on more seeds and rectangular images. Check faces, hands, lettering, reference fidelity and multi-reference memory use. Measure TAEF2 acceleration outside the hybrid build.
 
 ### Planned
 
-- **High-resolution generation.** Compare both progressive presets with native generation and x2plus on more seeds and rectangular images. Check faces, hands, lettering, reference fidelity and multi-reference memory use. Measure TAEF2 acceleration outside the hybrid build.
 - **Upscaling coverage.** Check tile joins on larger inputs, especially text and regular patterns under tight memory limits. Keep [GFPGAN](docs/mx330-baseline-and-setup.md#face-restoration-with-gfpgan) experimental given the changes to facial features.
 - **Fast resolution coverage.** Broaden the [384×384 and 768×768 checks](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) before recommending those sizes. Check hands and object geometry.
 - **Compact weights on the device backend.** The current `make cuda` transformer and Qwen3 paths bypass device execution for compact INT8 weights. Implement and measure compact streaming and residency separately from the hybrid backend. Profile uploads, partial retention, prefetch and host memory cost. Compare first and repeated generations, including high-resolution VAE decode and transformer eviction.
@@ -134,7 +133,7 @@ and shares the same block schedules with a 48-row text path.
 | Transformer INT8 quantization (100 mats) | Baseline | Compact (Quality/Fast) | Scratch single-in | Yes | Yes | [Quality/Fast](docs/models.md) · [Experiments](docs/quantization.md) |
 | Qwen3 padding skip & mapped lookup | Default | Default | Same | Yes | Yes | [Log](docs/encoder-and-vae.md#mapped-token-lookup-and-packed-flux2-encoder) |
 | Qwen3 INT8 weights (FP32 activations) | Optional | Compact (Quality/Fast) | Independent | Yes | Yes | [Log](docs/encoder-and-vae.md#int8-qwen3-weights) |
-| Adaptive text length | — | Quality default | — | Yes | Yes | [128 / 256 / 512 rows](docs/encoder-and-vae.md#adaptive-conditioning-checks) · Fast stays at 48 |
+| Adaptive text length | — | Quality default | — | Yes | Yes | [128 / 256 / 512 rows](docs/encoder-and-vae.md#portrait-and-multi-reference-coverage) · Fast stays at 48 |
 | CLI exact embeddings (`-e`) | Supported | Supported | Scratch | Yes | — | [Log](docs/encoder-and-vae.md#qwen3-padding-skip-and-exact-embedding-reuse) |
 | TAEF2 output decoder | Auto if installed | Auto if installed | Same | Yes | Yes | [Decoder checks](docs/encoder-and-vae.md#taef2-integration) |
 | FLUX.2 clean predictions | Optional | Quality optional | — | Yes | Yes | [Display, saving and latent capture](docs/encoder-and-vae.md#prediction-integration) |
