@@ -15,6 +15,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Single-block INT8 projection split](#single-block-int8-projection-split)
 - [FP32 projections at 1280](#fp32-projections-at-1280)
 - [FP32 projections at smaller resolutions](#fp32-projections-at-smaller-resolutions)
+- [BF16 layout integration](#bf16-layout-integration)
 - [Transposed INT8 fused input weights](#transposed-int8-fused-input-weights)
 - [Transposed INT8 single-block output weights](#transposed-int8-single-block-output-weights)
 - [Transposed INT8 double-block MLP weights](#transposed-int8-double-block-mlp-weights)
@@ -660,6 +661,37 @@ the output projection alone lost two of four pairs, but the fused input
 won all four and accounted for 87% of the mean saving. The estimates
 assume 20 single blocks per step. No full generation was timed.
 Scratch sources and logs are in `~/iris-lite-laptop/fp32-small.DvUAO7`.
+
+## BF16 layout integration
+
+On SM 6.1, the resident Klein 4B single block now transposes both BF16
+weight matrices while widening them to FP32 at 768 or more combined
+tokens. Text, image and reference tokens all count. The fused input
+streams 3,072 weight rows at a time and the output streams 1,024.
+Both reuse the same 32 MiB staging allowance and FP32 weight buffer.
+Set `IRIS_CUDA_TRANSPOSED_BF16=0` to restore the previous layout.
+
+On 2026-12-25 the MX330 ran the 512×512 regression prompt with seed
+123, four steps, four OpenBLAS threads, 512 text rows and the original
+VAE. The previous binary and the integrated build produced identical
+PNG files. All 160 eligible projections used the new layout.
+The 256×256 reference edit also used all 160 transposed projections.
+The 64×64 test stayed on the original layout. All three passed `make test`.
+
+| Metric | Previous | Transposed |
+|---|---:|---:|
+| Single blocks | 63.33 s | 52.08 s |
+| Total denoising | 82.79 s | 71.11 s |
+| Wall time including text and decode | 107.90 s | 93.77 s |
+| Peak CUDA workspace | 554 MiB | 554 MiB |
+| Sampled peak VRAM | 603 MiB | 603 MiB |
+
+This was one pair of runs. Compilation overlapped part of the baseline
+and text encoding took 14.8 versus 11.6 s. The most useful comparison
+is the 11.24 s reduction in single-block time (17.8%). Neither run
+swapped pages in. Logs are in `~/iris-lite-laptop/bf16-layout.FFX05B`.
+`make test-cuda-layout` checks both projection shapes against the
+original layout at the 768-token threshold without a checkpoint.
 
 ## Transposed INT8 fused input weights
 

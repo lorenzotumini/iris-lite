@@ -24,11 +24,12 @@ static void *workspace;
 static uint16_t *staging;
 static size_t workspace_size, staging_size, peak_workspace;
 static size_t projections, int8_projections;
-struct TransposedInt8Layout {
+struct TransposedLayout {
     bool enabled;
     size_t calls;
 };
-static TransposedInt8Layout transposed_fused, transposed_output, transposed_double_mlp;
+static TransposedLayout transposed_fused, transposed_output, transposed_double_mlp;
+static TransposedLayout transposed_bf16;
 static bool int8_panels_enabled;
 static size_t int8_panel_calls;
 struct Int8Uploads {
@@ -131,6 +132,9 @@ static void cleanup(void) {
         fprintf(stderr, "CUDA offload: %zu tiled FP32 VAE convolutions\n", vae_convolutions);
     if (iris_verbose && int8_projections)
         fprintf(stderr, "CUDA offload: %zu INT8 projections\n", int8_projections);
+    if (iris_verbose && transposed_bf16.calls)
+        fprintf(stderr, "CUDA offload: %zu transposed single-block BF16 projections\n",
+                transposed_bf16.calls);
     if (iris_verbose && transposed_fused.calls)
         fprintf(stderr, "CUDA offload: %zu transposed fused INT8 projections\n",
                 transposed_fused.calls);
@@ -192,12 +196,14 @@ int iris_cuda_offload_available(void) {
         return 0;
     }
     if (properties.major == 6 && properties.minor == 1) {
+        const char *bf16 = getenv("IRIS_CUDA_TRANSPOSED_BF16");
         const char *fused = getenv("IRIS_CUDA_TRANSPOSED_FUSED");
         const char *output = getenv("IRIS_CUDA_TRANSPOSED_OUTPUT");
         const char *double_mlp = getenv("IRIS_CUDA_TRANSPOSED_DOUBLE_MLP");
         const char *panels = getenv("IRIS_CUDA_INT8_PANELS");
         const char *long_attention = getenv("IRIS_CUDA_LONG_ATTENTION");
         const char *pack_qk = getenv("IRIS_CUDA_ATTENTION_PACK_QK");
+        transposed_bf16.enabled = !bf16 || strcmp(bf16, "0") != 0;
         transposed_fused.enabled = !fused || strcmp(fused, "0") != 0;
         transposed_output.enabled = !output || strcmp(output, "0") != 0;
         transposed_double_mlp.enabled = !double_mlp || strcmp(double_mlp, "0") != 0;
@@ -1165,15 +1171,19 @@ static int int8_project_eligible(int rows, int in, int out, bool short_sequence 
 static constexpr int weight_tile = 32;
 static constexpr int weight_tile_rows = 8;
 
-__global__ static void transpose_int8_weight_rows(int8_t *dst, const int8_t *src, int in,
-                                                  int out, int start_row, int rows) {
-    __shared__ int8_t tile[weight_tile][weight_tile + 1];
+__device__ static int8_t unpack_weight(int8_t x) { return x; }
+__device__ static float unpack_weight(uint16_t x) { return __uint_as_float((uint32_t)x << 16); }
+
+template<typename Dest, typename Src>
+__global__ static void transpose_weight_rows(Dest *dst, const Src *src, int in,
+                                            int out, int start_row, int rows) {
+    __shared__ Dest tile[weight_tile][weight_tile + 1];
     const int x = threadIdx.x, y = threadIdx.y;
     const int input_col = blockIdx.x * weight_tile + x;
     const int weight_row = blockIdx.y * weight_tile + y;
     for (int j = 0; j < weight_tile; j += weight_tile_rows) {
         if (input_col < in && weight_row + j < rows)
-            tile[y + j][x] = src[(size_t)(weight_row + j) * in + input_col];
+            tile[y + j][x] = unpack_weight(src[(size_t)(weight_row + j) * in + input_col]);
     }
     __syncthreads();
     const int output_row = blockIdx.x * weight_tile + y;
@@ -1182,6 +1192,45 @@ __global__ static void transpose_int8_weight_rows(int8_t *dst, const int8_t *src
         if (output_row + j < in && output_col < rows)
             dst[(size_t)(output_row + j) * out + start_row + output_col] = tile[x][y + j];
     }
+}
+
+// Stream whole BF16 rows into the existing packed buffer and widen directly
+// into the layout used by SGEMM NN. Only the measured Klein 4B shapes opt in.
+static int project_single_bf16(float *out, const float *input, const uint16_t *src,
+                               int rows, int in, int channels, float *weights, size_t packed_bytes) {
+    const size_t count = (size_t)in * channels;
+    auto *packed = (uint16_t *)((char *)weights + align_bytes(count * sizeof(float)));
+    int chunk = 0;
+    if (transposed_bf16.enabled && rows >= 768) {
+        if (in == 3072 && channels == 27648) chunk = 3072;
+        if (in == 12288 && channels == 3072) chunk = 1024;
+    }
+    const size_t bytes = (size_t)chunk * in * sizeof(uint16_t);
+    if (chunk && bytes <= packed_bytes) {
+        const dim3 grid(in / weight_tile, chunk / weight_tile);
+        const dim3 block(weight_tile, weight_tile_rows);
+        for (int first = 0; first < channels; first += chunk) {
+            memcpy(staging, src + (size_t)first * in, bytes);
+            if (cudaMemcpyAsync(packed, staging, bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess)
+                return 0;
+            transpose_weight_rows<<<grid, block, 0, stream>>>(weights, packed, in, channels, first, chunk);
+            if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream) != cudaSuccess)
+                return 0;
+        }
+        const float one = 1.0f, zero = 0.0f;
+        const cublasStatus_t status = cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, channels, rows,
+            in, &one, weights, channels, input, in, &zero, out, channels);
+        if (status == CUBLAS_STATUS_SUCCESS) {
+            transposed_bf16.calls++;
+            return 1;
+        }
+        if (status != CUBLAS_STATUS_NOT_SUPPORTED && status != CUBLAS_STATUS_ARCH_MISMATCH &&
+            status != CUBLAS_STATUS_INVALID_VALUE) return 0;
+        // Re-upload the original layout before retrying with SGEMM TN.
+        transposed_bf16.enabled = false;
+    }
+    return upload_weights(weights, packed, src, count, packed_bytes) &&
+           project_f32(out, input, weights, rows, in, channels);
 }
 
 // A panel spans the whole reduction dimension. Only the output columns are
@@ -1230,8 +1279,8 @@ static int stream_int8_weights(const Int8ProjectionBuffers &buffers, const int8_
         if (transpose) {
             const dim3 grid((in + weight_tile - 1) / weight_tile, (cols + weight_tile - 1) / weight_tile);
             const dim3 block(weight_tile, weight_tile_rows);
-            transpose_int8_weight_rows<<<grid, block, 0, stream>>>(matrix, upload, in, panels ? cols : out,
-                                                                  panels ? 0 : start, cols);
+            transpose_weight_rows<<<grid, block, 0, stream>>>(matrix, upload, in, panels ? cols : out,
+                                                             panels ? 0 : start, cols);
             if (cudaGetLastError() != cudaSuccess) return 0;
         }
         if (overlap) {
@@ -1285,7 +1334,7 @@ static int project_int8_device(const float *dx, const int8_t *weights, const flo
 
     // Restrict transposition to measured Klein 4B shapes with enough tokens
     // to recover the cost of transposing streamed weights.
-    TransposedInt8Layout *layout = nullptr;
+    TransposedLayout *layout = nullptr;
     int panel_cols = 0;
     if (role == IRIS_CUDA_INT8_SINGLE_INPUT && rows >= 512 && in == 3072 && out == 27648) {
         layout = &transposed_fused;
@@ -1508,9 +1557,8 @@ int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *b
         }
     } else {
         float *weights = (float *)(scratch + matrix_bytes);
-        uint16_t *packed = (uint16_t *)((char *)weights + align_bytes(input_weight_count * sizeof(float)));
-        if (!upload_weights(weights, packed, block->input_bf16, input_weight_count, input_packed_bytes) ||
-            !project_f32(fused, input, weights, seq, hidden, fused_width))
+        if (!project_single_bf16(fused, input, block->input_bf16, seq, hidden, fused_width,
+                                 weights, input_packed_bytes))
             return abort_offload(true);
     }
 
@@ -1532,9 +1580,8 @@ int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *b
         output_device = (const float *)last.accum;
     } else {
         float *weights = (float *)(scratch + matrix_bytes);
-        uint16_t *packed = (uint16_t *)((char *)weights + align_bytes(output_weight_count * sizeof(float)));
-        if (!upload_weights(weights, packed, block->output_bf16, output_weight_count, output_packed_bytes) ||
-            !project_f32((float *)scratch, combined, weights, seq, combined_width, hidden))
+        if (!project_single_bf16((float *)scratch, combined, block->output_bf16, seq, combined_width,
+                                 hidden, weights, output_packed_bytes))
             return abort_offload(true);
     }
 

@@ -515,6 +515,7 @@ On SM 6.1, Klein 4B uses [tuned attention](docs/block-residency-and-chaining.md#
 | `IRIS_CUDA_LONG_ATTENTION=0` | Uses the original query tiles and softmax for long sequences on compute capability 6.1. |
 | `IRIS_CUDA_SINGLE_CHAIN=0` | Uses one resident single block at a time when eligible. |
 | `IRIS_CUDA_SINGLE_BLOCK=0` | Uses separate operations for single blocks. |
+| `IRIS_CUDA_TRANSPOSED_BF16=0` | Keeps the original weight layout for both BF16 single-block projections. On compute capability 6.1, Klein 4B transposes weights while converting them to FP32 by default at 768 or more combined image, text and reference tokens. |
 | `IRIS_CUDA_TRANSPOSED_FUSED=0` | Uses the original INT8 weight layout for the fused QKV/MLP input projection. |
 | `IRIS_CUDA_TRANSPOSED_OUTPUT=0` | Uses the original INT8 weight layout for the single-block output projection. |
 | `IRIS_CUDA_TRANSPOSED_DOUBLE_MLP=0` | Disables weight transposition for double-block INT8 MLPs. The default uses it on compute capability 6.1 for Klein 4B streams with at least 512 rows. |

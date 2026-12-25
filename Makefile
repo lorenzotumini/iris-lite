@@ -48,6 +48,7 @@ endif
 	@echo "  make test     - Run inference test"
 	@echo "  make test-compact - Check installed Quality and Fast models"
 	@echo "  make test-cuda-attention - Check long attention on SM 6.1 (no weights needed)"
+	@echo "  make test-cuda-layout - Compare BF16 projection layouts on SM 6.1 (no weights needed)"
 	@echo "  make test-cuda-workspace - Check INT8 chaining under a tight CUDA limit"
 	@echo "  make test-downloads - Test the downloaders offline (no weights needed)"
 	@echo "  make test-upscale - Check 2x enlargement (Quality when x2plus is installed)"
@@ -197,15 +198,15 @@ test:
 test-quick:
 	@python3 run_test.py --flux-binary ./$(TARGET) --quick
 
-.PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions test-schedules test-upscale test-cuda-attention test-cuda-workspace
+.PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions test-schedules test-upscale test-cuda-attention test-cuda-workspace test-cuda-layout
 test-cuda-workspace:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
 	$(NVCC) -O3 -arch=$(or $(GPU_ARCH),sm_61) debug/test_cuda_workspace.cu -L$(CUDA_HOME)/lib64 -lcublas -o "$$tmp/test"; \
 	IRIS_CUDA_OFFLOAD_MIB=64 "$$tmp/test"
 
-test-cuda-attention:
+test-cuda-attention test-cuda-layout: test-cuda-%: debug/test_cuda_%.cu
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
-	$(NVCC) -O3 -arch=$(or $(GPU_ARCH),sm_61) debug/test_cuda_attention.cu -L$(CUDA_HOME)/lib64 -lcublas -o "$$tmp/test"; \
+	$(NVCC) -O3 -arch=$(or $(GPU_ARCH),sm_61) $< -L$(CUDA_HOME)/lib64 -lcublas -o "$$tmp/test"; \
 	IRIS_CUDA_OFFLOAD_MIB=640 "$$tmp/test"
 
 QUALITY_DIR ?= iris-lite-quality

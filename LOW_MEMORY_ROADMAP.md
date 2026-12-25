@@ -15,6 +15,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
   - **Iris Lite Fast** (6.87 GiB standalone, **+3.79 GiB** hard-linked alongside Quality): 1-step EPFL VITA RDM transformer with the same INT8 recipe, 512×512 default, 48 text positions. Text-to-image only.
 - **Hybrid CUDA execution (`make cuda-offload`, FLUX.2 Klein 4B):**
   - Within-block residency for double blocks and across-block chaining for single blocks (`IRIS_CUDA_SINGLE_CHAIN`) across txt2img, img2img, and multi-ref.
+  - Both BF16 single-block projections transpose weights during FP32 conversion on SM 6.1 at 768 or more combined tokens. They reuse the existing workspace.
   - Fused INT8 SwiGLU epilogue and transposed INT8 weights on Pascal SM 6.1 for both single-block projections and the double-block MLPs. Transposition starts at 512 rows, counted separately for each double-block stream.
   - Overlapped uploads, transposes and matrix multiplication for those INT8 projections. Each group of output channels uses the existing pinned and device buffers.
   - Tiled GPU attention and joint attention with head-major Q/K packing and long-sequence tuning on SM 6.1 [through 9,728 tokens](docs/block-residency-and-chaining.md#larger-images-and-integration), including text and references.
@@ -116,6 +117,7 @@ and shares the same block schedules with a 48-row text path.
 | Single blocks — within-block residency | Default | Default | Scratch | Yes | Yes | [Log](docs/block-residency-and-chaining.md#within-block-activation-residency--single-blocks) |
 | Single blocks — across-block chaining | Default | Default | [Scratch, inputs only](docs/quantization.md#small-trial-with-q4_k-single-block-inputs) | Yes | Yes | `IRIS_CUDA_SINGLE_CHAIN=0` disables · [Log](docs/block-residency-and-chaining.md#across-block-chaining--single-blocks--cuda-event-profiling) |
 | Single blocks — fused INT8 SwiGLU | N/A | Default | N/A | Yes | Yes | `IRIS_CUDA_SINGLE_BLOCK=0` selects CPU SwiGLU · [Log](docs/block-residency-and-chaining.md#chained-int8-single-block-swiglu) |
+| Transposed BF16 fused input & output | Default (SM 6.1, ≥768 tok) | — | — | Yes | Yes | [Integration](docs/block-residency-and-chaining.md#bf16-layout-integration) · `IRIS_CUDA_TRANSPOSED_BF16=0` disables |
 | Transposed INT8 fused input & output | — | Default (SM 6.1, ≥512 tok) | — | Yes | Yes | [Input](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights) · [Output](docs/block-residency-and-chaining.md#transposed-int8-single-block-output-weights) |
 | Transposed INT8 double-block MLPs | — | Default (SM 6.1, ≥512 rows per stream) | — | Yes | Yes | [Measurements](docs/block-residency-and-chaining.md#transposed-int8-double-block-mlp-weights) · `IRIS_CUDA_TRANSPOSED_DOUBLE_MLP=0` disables |
 | Overlapped INT8 uploads and transposes | — | Default for transposed projections | — | Yes | Yes | [Measurements](docs/block-residency-and-chaining.md#int8-weight-streaming-and-double-buffering) · `IRIS_CUDA_OVERLAP_UPLOADS=0` restores serial uploads |
