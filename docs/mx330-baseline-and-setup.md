@@ -17,6 +17,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [One-step Klein on the MX330](#one-step-klein-on-the-mx330)
   - [RDM prompt and resolution checks](#rdm-prompt-and-resolution-checks)
 - [Native Quality generation at 512, 768 and 1024](#native-quality-generation-at-512-768-and-1024)
+- [Original BF16 and Quality at 1280](#original-bf16-and-quality-at-1280)
 - [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
   - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
   - [Lanczos color with x2plus detail](#lanczos-color-with-x2plus-detail)
@@ -616,6 +617,49 @@ The [follow-up attention trial](block-residency-and-chaining.md#attention-above-
 tested those kernels above the cutoff at both memory budgets.
 The [adaptive workspace](block-residency-and-chaining.md#adaptive-workspace-and-smaller-projection-buffers)
 now permits larger allocations automatically when enough VRAM is available.
+
+## Original BF16 and Quality at 1280
+
+On 2026-12-24 the hybrid CUDA build at `7431b63` generated a native
+1280×1280 café portrait on the 2 GiB MX330. Both runs used seed 2731,
+the same 79-token prompt, four default steps, four OpenBLAS threads,
+adaptive workspace sizing and TAEF2. Each model encoded the prompt
+separately with its default text context. The saved Quality embedding
+matched the earlier resolution study byte for byte.
+
+| Model | Text rows | Encode process | Denoising | Decode | Generation wall | Peak RSS | Sampled VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Original BF16 | 512 | 15.79 s | 397.60 s | 4.1 s | 403.01 s | 7.79 GiB | 1,345 MiB |
+| Iris Lite Quality | 128 | 7.25 s | 175.77 s | 4.3 s | 181.16 s | 4.34 GiB | 1,043 MiB |
+
+Generation wall time includes loading the saved embedding and writing
+the PNG. It excludes text encoding and OS cache warm-up. Both runs kept
+four single-block chains and all 20 double blocks resident, with all
+100 attention calls tuned. BF16 used 1,296.0 MiB of workspace. Quality
+used 994.5 MiB with INT8 row splitting and TAEF2 strips.
+
+These are single runs of the two default configurations. The 2.22×
+ratio includes the effects of text length and encoder choice. BF16 and
+Quality had 100% and 83% of transformer pages resident after warm-up.
+WSL recorded 3 and 668 pages of swap-out respectively, with no swap-in.
+Median SM clocks during samples at 80% or higher utilization were
+1,708 and 1,607 MHz. Maximum temperatures were 75 and 77 °C. Both
+portraits kept the window, glasses, smile and sweater. Framing, beard
+texture and eye detail differed.
+
+### Fast outside its training resolution
+
+[EPFL VITA reports training and evaluating the one-step RDM checkpoint at 512×512](https://huggingface.co/epfl-vita/flux2-klein-1step-rdm#caveats).
+On 2026-12-25 we repeated the [larger Fast portrait runs](block-residency-and-chaining.md#adaptive-workspace-and-smaller-projection-buffers)
+at 512×512 using their shorter prompt, the same saved 48-row embedding
+and seed 2731. The 512 run took 8.81 s with 345 MiB sampled VRAM.
+The 1280 and 1536 runs took 47.71 and 83.42 s respectively. The 1536
+portrait has a third eye and an extra lens. Neither appeared at 512 or
+1280. Changing resolution changes the noise grid, so one seed cannot
+establish how often these errors occur.
+
+Logs, prompts and samples for the new runs are in
+`~/iris-lite-laptop/scale-full.ochriU`.
 
 ## Final image upscaling on the MX330
 

@@ -74,9 +74,12 @@ ca70d2202afe6415bdbcb8793ba8cd99fd159cfe6192381504d6c4d3036e0f04  vae/diffusion_
 ## Iris Lite Fast
 
 Fast pairs [EPFL VITA's RDM transformer](https://huggingface.co/epfl-vita/flux2-klein-1step-rdm)
-with the Quality INT8 recipe. See the
-[MX330 evaluation](mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks)
-for prompt and resolution checks.
+with the Quality INT8 recipe. EPFL VITA [trained and evaluated this
+one-step checkpoint at 512×512](https://huggingface.co/epfl-vita/flux2-klein-1step-rdm#caveats).
+Iris accepts larger sizes. Start at 512×512 for drafts and check for
+distorted or duplicated features at [higher resolutions](mx330-baseline-and-setup.md#fast-outside-its-training-resolution).
+See the [MX330 evaluation](mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks)
+for more examples.
 
 Key behavioral differences from Quality:
 - **Defaults:** Both CLI and interactive mode default to 512×512 and 1 step. Keep `transformer/config.json` with the weights—its `iris_lite_variant` value (`flux2-klein-4b-rdm-v1`) selects Fast even if the directory is renamed.
