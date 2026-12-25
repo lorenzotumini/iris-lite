@@ -17,9 +17,9 @@ def check_schedules(binary, fast, quality, folder):
         (fast, ["--progressive", "preview"], "distilled FLUX.2"),
         (quality, ["--progressive", "preview", "--steps", "2"], "exactly 4 steps"),
         (quality, ["--progressive", "preview", "-n", "unused"], "external noise"),
-        (quality, ["--progressive", "quality", "--steps", "3"], "exactly 4 steps"),
-        (quality, ["--progressive", "unknown"], "balanced or quality"),
-        (quality, ["--progressive", "quality", "--linear"], "another schedule"),
+        (quality, ["--progressive", "refined", "--steps", "3"], "exactly 4 steps"),
+        (quality, ["--progressive", "unknown"], "balanced or refined"),
+        (quality, ["--progressive", "refined", "--linear"], "another schedule"),
         (quality, ["--progressive", "balanced", "--detail"], "either"),
         (quality, ["--progressive", "balanced", "-n", "unused"], "external noise"),
         (quality, ["--composition"], "exactly 3 steps"),
@@ -42,12 +42,12 @@ def check_schedules(binary, fast, quality, folder):
                          "Schedule: detail"], result
     assert result.stderr.count("exactly 3 steps") == 1, result
 
-    commands = "!progressive quality\n!progressive off\n!progressive preview\n!steps 3\n!quit\n"
+    commands = "!progressive refined\n!progressive off\n!progressive preview\n!steps 3\n!quit\n"
     result = subprocess.run([binary, "-d", quality, "--progressive", "balanced"],
                             input=commands, capture_output=True, text=True,
                             env=dict(os.environ, HOME=str(folder)), check=True)
     schedules = [s for s in result.stdout.splitlines() if s.startswith("Schedule: ")]
-    assert schedules == ["Schedule: progressive balanced", "Schedule: progressive quality",
+    assert schedules == ["Schedule: progressive balanced", "Schedule: progressive refined",
                          "Schedule: sigmoid (default)", "Schedule: progressive preview",
                          "Schedule: sigmoid (default)"], result
 

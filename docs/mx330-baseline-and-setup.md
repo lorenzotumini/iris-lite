@@ -798,7 +798,7 @@ warm-up. Each row is a single run.
 |---|---|---:|---:|---:|
 | Earlier native control | 1024 → 1024 → 1024 → 1024 | 81.64 s | 85.47 s | 983 MiB |
 | `--progressive balanced` | 512 → 512 → 768 → 1024 | 40.76 s | 44.48 s | 983 MiB |
-| `--progressive quality` | 512 → 512 → 1024 → 1024 | 52.33 s | 55.98 s | 983 MiB |
+| `--progressive refined` | 512 → 512 → 1024 → 1024 | 52.33 s | 55.98 s | 983 MiB |
 
 Both presets reproduced their respective scratch PNGs byte for byte.
 Repeating balanced with `--save-predictions` left the final PNG unchanged.
@@ -830,7 +830,7 @@ waited one second, then sent the choice on stdin.
 | Choice | Preview ready | Wall including pause | Transformer calls | Saved output |
 |---|---:|---:|---:|---|
 | Balanced | 11.22 s | 45.90 s | 4 | 1024×1024 |
-| Quality | 11.00 s | 55.86 s | 4 | 1024×1024 |
+| Refined | 11.00 s | 55.86 s | 4 | 1024×1024 |
 | Save | 11.02 s | 12.24 s | 2 | 512×512 |
 | Discard | 12.58 s | 13.85 s | 2 | None |
 

@@ -87,7 +87,7 @@ enum {
     IRIS_SCHEDULE_DETAIL      = 6, /* Quality, 3 steps: later last evaluation */
     /* Distilled FLUX.2 Klein 4B, four steps. Fractions apply to both dimensions. */
     IRIS_SCHEDULE_PROGRESSIVE_BALANCED = 7, /* 1/2, 1/2, 3/4, full */
-    IRIS_SCHEDULE_PROGRESSIVE_QUALITY  = 8, /* 1/2, 1/2, full, full */
+    IRIS_SCHEDULE_PROGRESSIVE_REFINED  = 8, /* 1/2, 1/2, full, full */
     IRIS_SCHEDULE_PROGRESSIVE_PREVIEW  = 9, /* choose after step 2 */
 };
 
@@ -361,7 +361,7 @@ int iris_set_prediction_callback(iris_ctx *ctx, iris_prediction_cb_t callback, v
 
 /* Required for IRIS_SCHEDULE_PROGRESSIVE_PREVIEW. Receives the borrowed
  * clean prediction instead of the regular step-2 prediction callback.
- * Return IRIS_SCHEDULE_PROGRESSIVE_BALANCED or IRIS_SCHEDULE_PROGRESSIVE_QUALITY
+ * Return IRIS_SCHEDULE_PROGRESSIVE_BALANCED or IRIS_SCHEDULE_PROGRESSIVE_REFINED
  * to finish in the same call. Return 0 to stop (generation returns NULL).
  * Decode or copy the preview before returning. Do not start another run
  * inside the callback, since the current run still owns the noise stream. */

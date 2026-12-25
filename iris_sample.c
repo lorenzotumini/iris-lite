@@ -447,7 +447,7 @@ float *iris_sample_euler_flux(void *transformer, const iris_prediction_sink *pre
             total_denoising_start += elapsed;
             free(clean);
             if (preset != IRIS_SCHEDULE_PROGRESSIVE_BALANCED &&
-                preset != IRIS_SCHEDULE_PROGRESSIVE_QUALITY) {
+                preset != IRIS_SCHEDULE_PROGRESSIVE_REFINED) {
                 free(v);
                 goto failed;
             }

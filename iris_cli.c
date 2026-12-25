@@ -77,16 +77,16 @@ static cli_state state;
 
 int iris_cli_progressive(const char *arg) {
     if (!strcmp(arg, "balanced")) return IRIS_SCHEDULE_PROGRESSIVE_BALANCED;
-    if (!strcmp(arg, "quality")) return IRIS_SCHEDULE_PROGRESSIVE_QUALITY;
+    if (!strcmp(arg, "refined")) return IRIS_SCHEDULE_PROGRESSIVE_REFINED;
     if (!strcmp(arg, "preview")) return IRIS_SCHEDULE_PROGRESSIVE_PREVIEW;
-    fprintf(stderr, "Error: choose preview, balanced or quality for progressive sampling.\n");
+    fprintf(stderr, "Error: choose preview, balanced or refined for progressive sampling.\n");
     return -1;
 }
 
 const char *iris_cli_schedule_name(iris_ctx *ctx, int sched) {
     switch (sched) {
     case IRIS_SCHEDULE_PROGRESSIVE_BALANCED: return "progressive balanced";
-    case IRIS_SCHEDULE_PROGRESSIVE_QUALITY:  return "progressive quality";
+    case IRIS_SCHEDULE_PROGRESSIVE_REFINED:  return "progressive refined";
     case IRIS_SCHEDULE_PROGRESSIVE_PREVIEW:  return "progressive preview";
     case IRIS_SCHEDULE_LINEAR:    return "linear";
     case IRIS_SCHEDULE_POWER:     return "power";
@@ -354,7 +354,7 @@ int iris_cli_choose_progressive(const float *latent, int h, int w, void *user) {
     }
     int choice = 0;
     while (!preview.error) {
-        fprintf(stderr, "\nStep 2/4 (%dx%d)  [b]alanced  [q]uality  [s]ave preview and stop  [d]iscard > ",
+        fprintf(stderr, "\nStep 2/4 (%dx%d)  [b]alanced  [r]efined  [s]ave preview and stop  [d]iscard > ",
                 img->width, img->height);
         fflush(stderr);
         char line[64];
@@ -367,8 +367,8 @@ int iris_cli_choose_progressive(const float *latent, int h, int w, void *user) {
         char *answer = skip_spaces(line);
         if (!strcmp(answer, "b") || !strcmp(answer, "balanced"))
             choice = IRIS_SCHEDULE_PROGRESSIVE_BALANCED;
-        else if (!strcmp(answer, "q") || !strcmp(answer, "quality"))
-            choice = IRIS_SCHEDULE_PROGRESSIVE_QUALITY;
+        else if (!strcmp(answer, "r") || !strcmp(answer, "refined"))
+            choice = IRIS_SCHEDULE_PROGRESSIVE_REFINED;
         else if (!strcmp(answer, "s") || !strcmp(answer, "save")) {
             preview.kept = img;
             img = NULL;
@@ -763,7 +763,7 @@ static void cmd_help(void) {
     printf("  !power [alpha]        Toggle power schedule (default alpha: 2.0)\n");
     printf("  !sigmoid              Toggle Flux shifted sigmoid schedule\n");
     printf("  !flowmatch            Toggle Z-Image FlowMatch Euler schedule\n");
-    printf("  !progressive MODE     preview, balanced, quality or off (distilled Klein 4B, !steps 4)\n");
+    printf("  !progressive MODE     preview, balanced, refined or off (distilled Klein 4B, !steps 4)\n");
     printf("  !composition          Toggle four-step framing (Quality, !steps 3)\n");
     printf("  !detail               Toggle fine texture (Quality, !steps 3)\n");
     printf("  !explore <n> <prompt> Generate n thumbnail variations\n");

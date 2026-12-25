@@ -188,7 +188,7 @@ Native generation at the requested size remains the default.
 | Mode | Width at each step for a 1024×1024 image | When to try it |
 |---|---|---|
 | `--progressive balanced` | 512 → 512 → 768 → 1024 | Faster drafts and general use |
-| `--progressive quality` | 512 → 512 → 1024 → 1024 | Two passes at full size for fine detail |
+| `--progressive refined` | 512 → 512 → 1024 → 1024 | Two passes at full size for fine detail |
 
 Both use **four steps** on Iris Lite Quality or the original distilled
 FLUX.2 Klein 4B. Leave `--steps` unset or choose 4. Select one schedule
@@ -207,7 +207,7 @@ the requested dimensions after generation.
 Clean predictions use the size of the step just evaluated. Ordinary
 step images show the updated latent at the next step's size.
 In C, set `iris_params.schedule` to `IRIS_SCHEDULE_PROGRESSIVE_BALANCED`
-or `IRIS_SCHEDULE_PROGRESSIVE_QUALITY`.
+or `IRIS_SCHEDULE_PROGRESSIVE_REFINED`.
 
 #### Choose a finish after the preview
 
@@ -227,7 +227,7 @@ in another WSL terminal and open the resulting path in Windows.
 | Key | Action |
 |---|---|
 | `b` | Finish at 768 then 1024 (balanced). |
-| `q` | Finish with two steps at 1024 (quality). |
+| `r` | Finish with two steps at 1024 (refined). |
 | `s` | Use the preview as the output and skip both remaining steps. |
 | `d` | Discard this run and leave the output path untouched. |
 
@@ -405,7 +405,7 @@ three also clears the preset. The session honors startup step and
 schedule flags, including `--steps 3 --composition`.
 
 For [progressive resolution](#progressive-resolution), set `!size 1024x1024`
-and `!steps 4`, then use `!progressive balanced`, `!progressive quality`
+and `!steps 4`, then use `!progressive balanced`, `!progressive refined`
 or [`!progressive preview`](#choose-a-finish-after-the-preview).
 Use `!progressive off` to restore the default schedule. Changing away
 from four steps also clears the progressive preset.
@@ -433,7 +433,7 @@ from four steps also clears the progressive preset.
     --power-alpha N   Set power schedule exponent (default: 2.0)
     --composition     Favor four-step framing (Quality --steps 3, experimental)
     --detail          Favor fine texture (Quality --steps 3, experimental)
-    --progressive MODE  preview, balanced or quality (distilled Klein 4B, 4 steps)
+    --progressive MODE  preview, balanced or refined (distilled Klein 4B, 4 steps)
     --base            Force base model mode (undistilled, CFG enabled)
 ```
 

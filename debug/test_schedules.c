@@ -67,7 +67,7 @@ int main(void) {
     p.num_steps = 4;
     assert(iris_validate_schedule(&ctx, &p) != 0);
     iris_set_progressive_callback(&ctx, stop_preview, NULL);
-    const int modes[] = {IRIS_SCHEDULE_PROGRESSIVE_BALANCED, IRIS_SCHEDULE_PROGRESSIVE_QUALITY,
+    const int modes[] = {IRIS_SCHEDULE_PROGRESSIVE_BALANCED, IRIS_SCHEDULE_PROGRESSIVE_REFINED,
                          IRIS_SCHEDULE_PROGRESSIVE_PREVIEW};
     for (int i = 0; i < 3; i++) {
         p.schedule = modes[i];

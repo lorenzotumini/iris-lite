@@ -19,7 +19,7 @@ typedef struct {
 
 static inline int iris_progressive_flux(int preset) {
     return preset == IRIS_SCHEDULE_PROGRESSIVE_BALANCED ||
-           preset == IRIS_SCHEDULE_PROGRESSIVE_QUALITY ||
+           preset == IRIS_SCHEDULE_PROGRESSIVE_REFINED ||
            preset == IRIS_SCHEDULE_PROGRESSIVE_PREVIEW;
 }
 

@@ -233,7 +233,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "      --power-alpha N   Set power schedule exponent (default: 2.0)\n");
     fprintf(stderr, "      --sigmoid         Use Flux shifted sigmoid schedule\n");
     fprintf(stderr, "      --flowmatch       Use Z-Image FlowMatch Euler schedule\n");
-    fprintf(stderr, "      --progressive MODE  balanced (2+1+1) or quality (2+2), distilled Klein 4B, 4 steps\n");
+    fprintf(stderr, "      --progressive MODE  balanced (2+1+1) or refined (2+2), distilled Klein 4B, 4 steps\n");
     fprintf(stderr, "                          preview pauses after step 2 to choose a finish, keep or discard\n");
     fprintf(stderr, "      --composition     Match four-step framing (Quality --steps 3, experimental)\n");
     fprintf(stderr, "      --detail          Favor fine texture (Quality --steps 3, experimental)\n\n");
@@ -570,7 +570,7 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         if ((preset == IRIS_SCHEDULE_PROGRESSIVE_BALANCED ||
-             preset == IRIS_SCHEDULE_PROGRESSIVE_QUALITY ||
+             preset == IRIS_SCHEDULE_PROGRESSIVE_REFINED ||
              preset == IRIS_SCHEDULE_PROGRESSIVE_PREVIEW) && (noise_path || debug_py || save_embeddings_path)) {
             fprintf(stderr, "Error: --progressive requires generation without external noise or --debug-py.\n");
             return 1;

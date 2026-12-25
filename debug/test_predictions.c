@@ -154,7 +154,7 @@ int main(void) {
     }
     for (int refs = 0; refs <= 2; refs++) {
         check_progressive(IRIS_SCHEDULE_PROGRESSIVE_BALANCED, refs);
-        check_progressive(IRIS_SCHEDULE_PROGRESSIVE_QUALITY, refs);
+        check_progressive(IRIS_SCHEDULE_PROGRESSIVE_REFINED, refs);
     }
     puts("FLUX.2 native and progressive predictions passed with zero, one and two references");
     return 0;
