@@ -19,6 +19,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Native Quality generation at 512, 768 and 1024](#native-quality-generation-at-512-768-and-1024)
 - [Original BF16 and Quality at 1280](#original-bf16-and-quality-at-1280)
 - [Progressive resolution with Quality](#progressive-resolution-with-quality)
+  - [Adding a 768 step before 1024](#adding-a-768-step-before-1024)
 - [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
   - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
   - [Lanczos color with x2plus detail](#lanczos-color-with-x2plus-detail)
@@ -716,6 +717,42 @@ not make the native and progressive noise grids identical.
 
 Scratch sources, commands and logs are in
 `~/iris-lite-laptop/progressive.mKRju4`. No engine changes shipped.
+
+### Adding a 768 step before 1024
+
+On 2026-12-25 we added a second resolution change to the scratch sampler.
+All three splits used the same four-step 1024 schedule, initial 512 noise
+and saved 128-row Quality embedding per subject. In 2 + 1 + 1, the first
+two evaluations ran at 512, the third at 768 and the last at 1024.
+The sampler restored noise at both switches, at times 0.908144 and
+0.767200. This changes the added noise as well as the third evaluation's
+resolution, so the comparison measures the combined effect.
+
+| Subject and seed | 3 + 1 | 2 + 1 + 1 | 2 + 2 |
+|---|---:|---:|---:|
+| Café portrait, 2731 | 42.34 s | 44.72 s | 56.66 s |
+| Smiling woman holding a blue mug, 1842 | 38.66 s | 49.47 s | 56.21 s |
+| Station with a VERONA sign, 6083 | 42.42 s | 46.55 s | 56.85 s |
+| Median wall time | 42.34 s | 46.55 s | 56.66 s |
+
+We reused the two earlier café runs and measured seven new images.
+All nine runs kept four single-block chains on CUDA, used TAEF2 and
+peaked at 983 MiB sampled VRAM and 4.26–4.27 GiB RSS. WSL recorded no
+swap I/O. Median active GPU clocks were 1,695–1,708 MHz. These are single
+runs with saved text under the same timing convention as above.
+
+- **Café.** The 2 + 2 smile had the most natural tooth shapes. The
+  intermediate step left the front teeth quite square.
+- **Mug.** One finger looked truncated in 3 + 1. In 2 + 2 a ring appeared
+  to hang between two fingers. The 2 + 1 + 1 grip looked more plausible.
+- **Station.** All three preserved the arched entrance and shutters.
+  The 3 + 1 sign had doubled strokes. Both other splits rendered VERONA
+  clearly. The clock numerals were unreliable throughout.
+
+The intermediate step is a promising speed and quality compromise.
+One seed per subject is too little to establish a quality ranking.
+The same scratch directory contains `more.txt`, `gen211.sh`,
+`iris_sample.c`, `switch.h` and `splits-stats.txt`.
 
 ## Final image upscaling on the MX330
 
