@@ -754,6 +754,7 @@ static void cmd_help(void) {
     printf("  !seed <n>             Set seed (-1 for random)\n");
     printf("  !size <W>x<H>         Set default size\n");
     printf("  !steps <n>            Set sampling steps (0 = auto)\n");
+    printf("  !encoder [MODE]       FLUX.2 reference encoder: auto, taef2, original\n");
     if (iris_is_zimage(state.ctx)) {
         printf("  !guidance <n>         Set guidance (ignored for Z-Image, fixed at 0.0)\n");
     } else {
@@ -987,6 +988,27 @@ static void cmd_steps(char *arg) {
     }
 }
 
+static void cmd_encoder(char *arg) {
+    arg = skip_spaces(arg);
+    if (!*arg) {
+        printf("Image encoder: %s\n", iris_encoder_name(state.ctx));
+        return;
+    }
+    iris_encoder enc;
+    if (!strcmp(arg, "auto")) enc = IRIS_ENCODER_AUTO;
+    else if (!strcmp(arg, "taef2")) enc = IRIS_ENCODER_TAEF2;
+    else if (!strcmp(arg, "original")) enc = IRIS_ENCODER_ORIGINAL;
+    else {
+        fprintf(stderr, "Error: Invalid encoder '%s' (choose auto, taef2 or original).\n", arg);
+        return;
+    }
+    if (iris_set_encoder(state.ctx, enc) != 0) {
+        fprintf(stderr, "Error: %s\n", iris_get_error());
+        return;
+    }
+    printf("Image encoder: %s\n", iris_encoder_name(state.ctx));
+}
+
 static void cmd_guidance(char *arg) {
     arg = skip_spaces(arg);
 
@@ -1192,6 +1214,8 @@ static int process_command(char *line) {
         cmd_size(cmd + 4);
     } else if (starts_with_ci(cmd, "steps")) {
         cmd_steps(cmd + 5);
+    } else if (starts_with_ci(cmd, "encoder")) {
+        cmd_encoder(cmd + 7);
     } else if (starts_with_ci(cmd, "guidance")) {
         cmd_guidance(cmd + 8);
     } else if (starts_with_ci(cmd, "progressive")) {

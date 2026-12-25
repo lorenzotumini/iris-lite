@@ -156,10 +156,24 @@ iris_vae_t *iris_vae_load_taef2(const char *path, const char *original) {
 }
 
 int iris_vae_use_taef2_encoder(iris_vae_t *vae, const char *path) {
+    if (!vae) return 0;
+    if (!path) {
+        iris_taef2_free(vae->tiny_encoder);
+        vae->tiny_encoder = NULL;
+        free(vae->tiny_encoder_path);
+        vae->tiny_encoder_path = NULL;
+        return 1;
+    }
+    if (vae->tiny_encoder_path && strcmp(vae->tiny_encoder_path, path) == 0)
+        return 1;
     if (!iris_taef2_has_encoder(path)) return 0;
-    vae->tiny_encoder_path = malloc(strlen(path) + 1);
-    if (!vae->tiny_encoder_path) return 0;
-    strcpy(vae->tiny_encoder_path, path);
+    char *copy = malloc(strlen(path) + 1);
+    if (!copy) return 0;
+    strcpy(copy, path);
+    iris_taef2_free(vae->tiny_encoder);
+    vae->tiny_encoder = NULL;
+    free(vae->tiny_encoder_path);
+    vae->tiny_encoder_path = copy;
     return 1;
 }
 

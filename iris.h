@@ -132,6 +132,9 @@ typedef enum {
 } iris_decoder;
 iris_ctx *iris_load_dir_with_decoder(const char *model_dir, iris_decoder decoder);
 iris_ctx *iris_load_dir_with_vae(const char *model_dir, iris_encoder encoder, iris_decoder decoder);
+/* Switch the FLUX.2 reference encoder on an open context (clears cached
+ * reference latents when the active encoder changes). Returns 0 or -1. */
+int iris_set_encoder(iris_ctx *ctx, iris_encoder encoder);
 const char *iris_encoder_name(const iris_ctx *ctx);
 const char *iris_decoder_name(const iris_ctx *ctx);
 

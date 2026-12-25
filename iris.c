@@ -666,14 +666,66 @@ iris_ctx *iris_load_dir_with_vae(const char *model_dir, iris_encoder encoder, ir
     return ctx;
 }
 
+static void clear_reference_cache(iris_ctx *ctx) {
+    while (ctx->cached_count)
+        free(ctx->cached_refs[--ctx->cached_count].latent);
+}
+
+int iris_set_encoder(iris_ctx *ctx, iris_encoder encoder) {
+    if (!ctx || !ctx->vae ||
+        (encoder != IRIS_ENCODER_AUTO && encoder != IRIS_ENCODER_ORIGINAL &&
+         encoder != IRIS_ENCODER_TAEF2)) {
+        set_error("Invalid context or image encoder");
+        return -1;
+    }
+    if (ctx->is_rdm) {
+        set_error("Fast is a text-to-image checkpoint. Use Quality for edits.");
+        return -1;
+    }
+
+    int compatible = !ctx->is_zimage && !ctx->is_flux3 &&
+                     ctx->vae_z_channels == 32 && ctx->vae_scaling == 0.f;
+    char tiny[1024];
+    int found = compatible && encoder != IRIS_ENCODER_ORIGINAL &&
+                find_taef2(tiny, sizeof(tiny), ctx->model_dir);
+
+    if (encoder != IRIS_ENCODER_ORIGINAL) {
+        if (found && iris_vae_use_taef2_encoder(ctx->vae, tiny)) {
+            if (ctx->encoder != IRIS_ENCODER_TAEF2) {
+                ctx->encoder = IRIS_ENCODER_TAEF2;
+                clear_reference_cache(ctx);
+            }
+            return 0;
+        }
+        if (encoder == IRIS_ENCODER_TAEF2) {
+            set_error(!compatible ? "TAEF2 requires FLUX.2 with 32 latent channels" :
+                      found ? "Invalid TAEF2 encoder weights" :
+                      "Missing TAEF2 weights. Install vae/taef2.safetensors or use --encoder original");
+            return -1;
+        }
+    }
+
+    if (ctx->decoder == IRIS_DECODER_TAEF2) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/vae/diffusion_pytorch_model.safetensors", ctx->model_dir);
+        if (!file_exists(path)) {
+            set_error("Missing original VAE weights");
+            return -1;
+        }
+    }
+    iris_vae_use_taef2_encoder(ctx->vae, NULL);
+    if (ctx->encoder != IRIS_ENCODER_ORIGINAL) {
+        ctx->encoder = IRIS_ENCODER_ORIGINAL;
+        clear_reference_cache(ctx);
+    }
+    return 0;
+}
+
 void iris_set_reference_cache(iris_ctx *ctx, int enable) {
     if (!ctx) return;
     ctx->cache_refs = enable && !ctx->is_zimage && !ctx->is_flux3 && !ctx->is_rdm &&
                       ctx->vae_z_channels == IRIS_VAE_Z_CHANNELS;
-    if (!ctx->cache_refs) {
-        while (ctx->cached_count)
-            free(ctx->cached_refs[--ctx->cached_count].latent);
-    }
+    if (!ctx->cache_refs) clear_reference_cache(ctx);
 }
 
 void iris_free(iris_ctx *ctx) {
@@ -2143,6 +2195,7 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
     float **ref_data = (float **)malloc(num_refs * sizeof(float *));
     iris_image **resized_imgs = (iris_image **)calloc(num_refs, sizeof(iris_image *));
 
+    if (iris_phase_callback) iris_phase_callback("encoding reference images", 0);
     for (int i = 0; i < num_refs; i++) {
         const iris_image *ref = refs[i];
         const iris_image *img_to_use = ref;
@@ -2154,6 +2207,7 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
         if (ref->width != ref_w || ref->height != ref_h) {
             resized_imgs[i] = iris_image_resize(ref, ref_w, ref_h);
             if (!resized_imgs[i]) {
+                if (iris_phase_callback) iris_phase_callback("encoding reference images", 1);
                 for (int j = 0; j < i; j++) {
                     free(ref_data[j]);
                     if (resized_imgs[j]) iris_image_free(resized_imgs[j]);
@@ -2175,6 +2229,7 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
         ref_data[i] = iris_encode_image(ctx, img_to_use, &lat_h, &lat_w);
 
         if (!ref_data[i]) {
+            if (iris_phase_callback) iris_phase_callback("encoding reference images", 1);
             for (int j = 0; j < i; j++) {
                 free(ref_data[j]);
                 if (resized_imgs[j]) iris_image_free(resized_imgs[j]);
@@ -2195,6 +2250,7 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
         ref_latents[i].w = lat_w;
         ref_latents[i].t_offset = 10 * (i + 1);  /* 10, 20, 30, ... */
     }
+    if (iris_phase_callback) iris_phase_callback("encoding reference images", 1);
 
     /* Free resized images (latents are now encoded) */
     for (int i = 0; i < num_refs; i++) {

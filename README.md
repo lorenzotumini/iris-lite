@@ -412,7 +412,12 @@ or [`!progressive preview`](#choose-a-finish-after-the-preview).
 Use `!progressive off` to restore the default schedule. Changing away
 from four steps also clears the progressive preset.
 
-**Commands:** `!help`, `!save`, `!load`, `!seed`, `!size`, `!steps`, `!guidance`, `!linear`, `!power`, `!composition`, `!detail`, `!progressive`, `!explore`, `!show`, `!quit`
+Use `!encoder original` to switch to the original FLUX.2 reference encoder
+mid-session (for example, before small in-place lettering or a multi-pass edit
+chain), or `!encoder taef2` / `!encoder auto` to switch back. Changing the
+active encoder clears cached reference latents.
+
+**Commands:** `!help`, `!save`, `!load`, `!seed`, `!size`, `!steps`, `!encoder`, `!guidance`, `!linear`, `!power`, `!composition`, `!detail`, `!progressive`, `!explore`, `!show`, `!quit`
 
 ### Command Line Options
 
@@ -516,7 +521,8 @@ and [decoder](docs/encoder-and-vae.md#taef2-integration) checks.
 Library callers can use `iris_load_dir()` for automatic selection or
 `iris_load_dir_with_vae(dir, encoder, decoder)` for independent choices.
 `iris_load_dir_with_decoder(dir, IRIS_DECODER_ORIGINAL)` selects both original
-paths. Query them with `iris_encoder_name(ctx)` and `iris_decoder_name(ctx)`.
+paths. Switch encoders on an open FLUX.2 context with `iris_set_encoder(ctx, encoder)`.
+Query them with `iris_encoder_name(ctx)` and `iris_decoder_name(ctx)`.
 
 ### Reusing exact prompt embeddings
 

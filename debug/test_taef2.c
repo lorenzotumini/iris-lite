@@ -75,6 +75,34 @@ int main(int argc, char **argv) {
     ok = ctx && !strcmp(iris_decoder_name(ctx), "original") && !strcmp(iris_encoder_name(ctx), "original");
     iris_free(ctx);
     if (!ok) return 1;
+
+    /* Runtime encoder switching must update the active encoder and invalidate
+     * cached reference latents across encoder changes. */
+    ctx = iris_load_dir(argv[1]);
+    if (!ctx) return 1;
+    iris_set_reference_cache(ctx, 1);
+    iris_image *im = iris_image_create(48, 32, 3);
+    if (!im) { iris_free(ctx); return 1; }
+    for (int i = 0; i < 48 * 32 * 3; i++) im->data[i] = (37 * i + 17) % 251;
+    int h1 = 0, w1 = 0, h2 = 0, w2 = 0;
+    float *z_tae = iris_encode_image(ctx, im, &h1, &w1);
+    ok = z_tae && h1 == 2 && w1 == 3 &&
+         iris_set_encoder(ctx, IRIS_ENCODER_ORIGINAL) == 0 &&
+         !strcmp(iris_encoder_name(ctx), "original");
+    float *z_orig = ok ? iris_encode_image(ctx, im, &h2, &w2) : NULL;
+    ok = ok && z_orig && h2 == 2 && w2 == 3 &&
+         memcmp(z_tae, z_orig, (size_t)h1 * w1 * IRIS_LATENT_CHANNELS * sizeof(float)) != 0 &&
+         iris_set_encoder(ctx, IRIS_ENCODER_AUTO) == 0 &&
+         !strcmp(iris_encoder_name(ctx), "taef2") &&
+         check_encoder(ctx) && check_decoder(ctx);
+    free(z_tae);
+    free(z_orig);
+    iris_image_free(im);
+    iris_free(ctx);
+    if (!ok) {
+        fprintf(stderr, "Runtime encoder switching check failed\n");
+        return 1;
+    }
     puts("TAEF2 encoder and decoder selection and rectangular references passed");
     return 0;
 }
