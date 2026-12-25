@@ -15,6 +15,8 @@ enum {
     IRIS_UPSCALE_PREVIEWS = 16
 };
 
+int iris_cli_progressive(const char *arg);
+const char *iris_cli_schedule_name(iris_ctx *ctx, int sched);
 iris_upscale_mode iris_cli_upscale_mode(const char *arg);
 int iris_cli_upscale_file(const char *src, const char *dst, iris_upscale_mode mode);
 int iris_cli_check_previews(iris_ctx *ctx, int *flags);

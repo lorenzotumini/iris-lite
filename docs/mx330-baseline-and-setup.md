@@ -21,6 +21,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Progressive resolution with Quality](#progressive-resolution-with-quality)
   - [Adding a 768 step before 1024](#adding-a-768-step-before-1024)
   - [Native 1024 controls for the mug portrait](#native-1024-controls-for-the-mug-portrait)
+  - [Progressive preset integration](#progressive-preset-integration)
 - [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
   - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
   - [Lanczos color with x2plus detail](#lanczos-color-with-x2plus-detail)
@@ -783,6 +784,37 @@ noise grids at the same seed. The background and grip changed, so this
 single example cannot isolate the cause of the anatomical differences.
 The logs and PNGs are named `hands-native3` and `hands-native4` in the
 same scratch directory.
+
+### Progressive preset integration
+
+On 2026-12-25 the hybrid build repeated the [café portrait](#progressive-resolution-with-quality)
+at 1024×1024 with Iris Lite Quality, seed 2731, TAEF2 and four OpenBLAS
+threads on AC. Each preset used the same saved 128-row embedding.
+Wall time includes PNG output and excludes text encoding and OS cache
+warm-up. Each row is a single run.
+
+| Sampling | Width at each step | Denoising | Wall time | Sampled peak VRAM |
+|---|---|---:|---:|---:|
+| Earlier native control | 1024 → 1024 → 1024 → 1024 | 81.64 s | 85.47 s | 983 MiB |
+| `--progressive balanced` | 512 → 512 → 768 → 1024 | 40.76 s | 44.48 s | 983 MiB |
+| `--progressive quality` | 512 → 512 → 1024 → 1024 | 52.33 s | 55.98 s | 983 MiB |
+
+Both presets reproduced their respective scratch PNGs byte for byte.
+Repeating balanced with `--save-predictions` left the final PNG unchanged.
+Both used 935 MiB of CUDA workspace and peaked at 4.26 GiB RSS.
+All four single-block chains and 20 double blocks kept their intermediate
+states on CUDA. Each run used panel matrix multiplication for 220 INT8
+projections. WSL recorded no swap I/O. The full-size
+step still sets peak VRAM. Native sampling remains the default.
+
+The [presets](../README.md#progressive-resolution) also support distilled
+BF16 Klein 4B and edits. Only the target grid changes size. A separate
+two-reference Quality check at 320×256 saved predictions at widths
+160, 160 and 240, and updated step images at 160, 240 and 320.
+Lanczos enlarged the final image to 640×512. This checked dimensions
+and workflow compatibility. Reference fidelity still needs review.
+
+Logs and images are in `~/iris-lite-laptop/progressive-merge.XiwGT8`.
 
 ## Final image upscaling on the MX330
 

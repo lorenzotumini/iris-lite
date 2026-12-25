@@ -13,6 +13,12 @@ def check_schedules(binary, fast, quality, folder):
     """Exercise startup and REPL state without generating more images."""
     for model, args, expected in (
         (fast, ["--steps", "3", "--detail"], "require Iris Lite Quality"),
+        (fast, ["--progressive", "balanced"], "distilled FLUX.2"),
+        (quality, ["--progressive", "quality", "--steps", "3"], "exactly 4 steps"),
+        (quality, ["--progressive", "unknown"], "balanced or quality"),
+        (quality, ["--progressive", "quality", "--linear"], "another schedule"),
+        (quality, ["--progressive", "balanced", "--detail"], "either"),
+        (quality, ["--progressive", "balanced", "-n", "unused"], "external noise"),
         (quality, ["--composition"], "exactly 3 steps"),
         (quality, ["--detail", "--steps", "2"], "exactly 3 steps"),
         (quality, ["--steps", "3", "--composition", "--detail"], "either"),
@@ -32,6 +38,15 @@ def check_schedules(binary, fast, quality, folder):
                          "Schedule: detail", "Schedule: sigmoid (default)",
                          "Schedule: detail"], result
     assert result.stderr.count("exactly 3 steps") == 1, result
+
+    commands = "!progressive quality\n!progressive off\n!progressive balanced\n!steps 3\n!quit\n"
+    result = subprocess.run([binary, "-d", quality, "--progressive", "balanced"],
+                            input=commands, capture_output=True, text=True,
+                            env=dict(os.environ, HOME=str(folder)), check=True)
+    schedules = [s for s in result.stdout.splitlines() if s.startswith("Schedule: ")]
+    assert schedules == ["Schedule: progressive balanced", "Schedule: progressive quality",
+                         "Schedule: sigmoid (default)", "Schedule: progressive balanced",
+                         "Schedule: sigmoid (default)"], result
 
 
 def check(binary, fast, quality, shared):

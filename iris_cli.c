@@ -75,8 +75,17 @@ typedef struct {
 
 static cli_state state;
 
-static const char *schedule_name(int sched) {
+int iris_cli_progressive(const char *arg) {
+    if (!strcmp(arg, "balanced")) return IRIS_SCHEDULE_PROGRESSIVE_BALANCED;
+    if (!strcmp(arg, "quality")) return IRIS_SCHEDULE_PROGRESSIVE_QUALITY;
+    fprintf(stderr, "Error: choose balanced or quality for progressive sampling.\n");
+    return -1;
+}
+
+const char *iris_cli_schedule_name(iris_ctx *ctx, int sched) {
     switch (sched) {
+    case IRIS_SCHEDULE_PROGRESSIVE_BALANCED: return "progressive balanced";
+    case IRIS_SCHEDULE_PROGRESSIVE_QUALITY:  return "progressive quality";
     case IRIS_SCHEDULE_LINEAR:    return "linear";
     case IRIS_SCHEDULE_POWER:     return "power";
     case IRIS_SCHEDULE_SIGMOID:   return "sigmoid";
@@ -84,8 +93,8 @@ static const char *schedule_name(int sched) {
     case IRIS_SCHEDULE_COMPOSITION: return "composition";
     case IRIS_SCHEDULE_DETAIL:      return "detail";
     default:
-        if (iris_is_zimage(state.ctx)) return "flowmatch (default)";
-        if (iris_is_flux3(state.ctx)) return "shifted flowmatch (default)";
+        if (iris_is_zimage(ctx)) return "flowmatch (default)";
+        if (iris_is_flux3(ctx)) return "shifted flowmatch (default)";
         return "sigmoid (default)";
     }
 }
@@ -705,6 +714,7 @@ static void cmd_help(void) {
     printf("  !power [alpha]        Toggle power schedule (default alpha: 2.0)\n");
     printf("  !sigmoid              Toggle Flux shifted sigmoid schedule\n");
     printf("  !flowmatch            Toggle Z-Image FlowMatch Euler schedule\n");
+    printf("  !progressive MODE     balanced, quality or off (distilled Klein 4B, !steps 4)\n");
     printf("  !composition          Toggle four-step framing (Quality, !steps 3)\n");
     printf("  !detail               Toggle fine texture (Quality, !steps 3)\n");
     printf("  !explore <n> <prompt> Generate n thumbnail variations\n");
@@ -896,14 +906,14 @@ static void cmd_size(char *arg) {
     printf("Size: %dx%d\n", state.width, state.height);
 }
 
-static void toggle_preset(int schedule) {
+static void set_preset(int schedule) {
     iris_params p = { .num_steps = state.steps, .schedule = schedule };
     if (iris_validate_schedule(state.ctx, &p) != 0) {
         fprintf(stderr, "Error: %s\n", iris_get_error());
         return;
     }
-    state.schedule = state.schedule == schedule ? IRIS_SCHEDULE_DEFAULT : schedule;
-    printf("Schedule: %s\n", schedule_name(state.schedule));
+    state.schedule = schedule;
+    printf("Schedule: %s\n", iris_cli_schedule_name(state.ctx, state.schedule));
 }
 
 static void cmd_steps(char *arg) {
@@ -921,10 +931,10 @@ static void cmd_steps(char *arg) {
     }
     state.steps = val ? val : iris_default_steps(state.ctx);
     printf("Steps: %d%s\n", state.steps, val ? "" : " (auto)");
-    if (state.steps != 3 && (state.schedule == IRIS_SCHEDULE_COMPOSITION ||
-                             state.schedule == IRIS_SCHEDULE_DETAIL)) {
+    iris_params p = { .num_steps = state.steps, .schedule = state.schedule };
+    if (iris_validate_schedule(state.ctx, &p) != 0) {
         state.schedule = IRIS_SCHEDULE_DEFAULT;
-        printf("Schedule: %s\n", schedule_name(state.schedule));
+        printf("Schedule: %s\n", iris_cli_schedule_name(state.ctx, state.schedule));
     }
 }
 
@@ -1128,14 +1138,17 @@ static int process_command(char *line) {
         cmd_steps(cmd + 5);
     } else if (starts_with_ci(cmd, "guidance")) {
         cmd_guidance(cmd + 8);
-    } else if (starts_with_ci(cmd, "composition")) {
-        toggle_preset(IRIS_SCHEDULE_COMPOSITION);
-    } else if (starts_with_ci(cmd, "detail")) {
-        toggle_preset(IRIS_SCHEDULE_DETAIL);
+    } else if (starts_with_ci(cmd, "progressive")) {
+        const char *arg = skip_spaces(cmd + 11);
+        int preset = !strcmp(arg, "off") ? IRIS_SCHEDULE_DEFAULT : iris_cli_progressive(arg);
+        if (preset >= 0) set_preset(preset);
+    } else if (starts_with_ci(cmd, "composition") || starts_with_ci(cmd, "detail")) {
+        int preset = starts_with_ci(cmd, "composition") ? IRIS_SCHEDULE_COMPOSITION : IRIS_SCHEDULE_DETAIL;
+        set_preset(state.schedule == preset ? IRIS_SCHEDULE_DEFAULT : preset);
     } else if (starts_with_ci(cmd, "linear")) {
         state.schedule = (state.schedule == IRIS_SCHEDULE_LINEAR)
                          ? IRIS_SCHEDULE_DEFAULT : IRIS_SCHEDULE_LINEAR;
-        printf("Schedule: %s\n", schedule_name(state.schedule));
+        printf("Schedule: %s\n", iris_cli_schedule_name(state.ctx, state.schedule));
     } else if (starts_with_ci(cmd, "power")) {
         char *arg = skip_spaces(cmd + 5);
         if (*arg) {
@@ -1144,17 +1157,17 @@ static int process_command(char *line) {
         }
         state.schedule = (state.schedule == IRIS_SCHEDULE_POWER)
                          ? IRIS_SCHEDULE_DEFAULT : IRIS_SCHEDULE_POWER;
-        printf("Schedule: %s\n", schedule_name(state.schedule));
+        printf("Schedule: %s\n", iris_cli_schedule_name(state.ctx, state.schedule));
         if (state.schedule == IRIS_SCHEDULE_POWER)
             printf("Power alpha: %.1f\n", state.power_alpha);
     } else if (starts_with_ci(cmd, "sigmoid")) {
         state.schedule = (state.schedule == IRIS_SCHEDULE_SIGMOID)
                          ? IRIS_SCHEDULE_DEFAULT : IRIS_SCHEDULE_SIGMOID;
-        printf("Schedule: %s\n", schedule_name(state.schedule));
+        printf("Schedule: %s\n", iris_cli_schedule_name(state.ctx, state.schedule));
     } else if (starts_with_ci(cmd, "flowmatch")) {
         state.schedule = (state.schedule == IRIS_SCHEDULE_FLOWMATCH)
                          ? IRIS_SCHEDULE_DEFAULT : IRIS_SCHEDULE_FLOWMATCH;
-        printf("Schedule: %s\n", schedule_name(state.schedule));
+        printf("Schedule: %s\n", iris_cli_schedule_name(state.ctx, state.schedule));
     } else if (starts_with_ci(cmd, "explore")) {
         cmd_explore(cmd + 7);
     } else if (starts_with_ci(cmd, "show-steps") ||
@@ -1284,7 +1297,7 @@ static void print_banner(void) {
     }
     printf("\nType a prompt to generate an image. Use !help for commands.\n");
     if (state.schedule != IRIS_SCHEDULE_DEFAULT)
-        printf("Schedule: %s\n", schedule_name(state.schedule));
+        printf("Schedule: %s\n", iris_cli_schedule_name(state.ctx, state.schedule));
     printf("Default size: %dx%d | Steps: %d | Seed: %s\n\n",
            state.width, state.height, state.steps,
            state.seed < 0 ? "random" : "fixed");
@@ -1296,8 +1309,8 @@ int iris_cli_run(iris_ctx *ctx, const char *model_dir, int previews, const iris_
     state.ctx = ctx;
     state.previews = previews;
     strncpy(state.model_dir, model_dir, sizeof(state.model_dir) - 1);
-    state.width = iris_is_rdm(ctx) ? IRIS_RDM_SIZE : CLI_DEFAULT_WIDTH;
-    state.height = iris_is_rdm(ctx) ? IRIS_RDM_SIZE : CLI_DEFAULT_HEIGHT;
+    state.width = params->width > 0 ? params->width : CLI_DEFAULT_WIDTH;
+    state.height = params->height > 0 ? params->height : CLI_DEFAULT_HEIGHT;
     state.steps = params->num_steps;
     state.schedule = params->schedule;
     state.guidance = 0.0f;  /* 0 = auto from model type */

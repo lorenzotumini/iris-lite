@@ -85,6 +85,9 @@ enum {
     IRIS_SCHEDULE_FLOWMATCH = 4,  /* Z-Image FlowMatch Euler */
     IRIS_SCHEDULE_COMPOSITION = 5, /* Quality, 3 steps: earlier second evaluation */
     IRIS_SCHEDULE_DETAIL      = 6, /* Quality, 3 steps: later last evaluation */
+    /* Distilled FLUX.2 Klein 4B, four steps. Fractions apply to both dimensions. */
+    IRIS_SCHEDULE_PROGRESSIVE_BALANCED = 7, /* 1/2, 1/2, 3/4, full */
+    IRIS_SCHEDULE_PROGRESSIVE_QUALITY  = 8, /* 1/2, 1/2, full, full */
 };
 
 typedef struct {
@@ -165,8 +168,9 @@ int iris_is_distilled(iris_ctx *ctx);
 /* One-step FLUX.2 Klein RDM (Iris Lite Fast). */
 int iris_is_rdm(iris_ctx *ctx);
 
-/* Check schedule compatibility before generation. The experimental Quality
- * presets require num_steps = 3. Returns 0 on success, -1 with iris_get_error()
+/* Check schedule compatibility before generation. Composition and detail
+ * require three Quality steps. Progressive sampling requires four distilled
+ * Klein 4B steps (0 selects auto). Returns 0 on success, -1 with iris_get_error()
  * on failure. Generation also performs this check. */
 int iris_validate_schedule(const iris_ctx *ctx, const iris_params *params);
 
@@ -234,7 +238,8 @@ iris_image *iris_generate_with_embeddings(iris_ctx *ctx,
 
 /*
  * Generate image with external embeddings and external noise.
- * For testing and debugging to match Python exactly.
+ * For testing and debugging to match Python exactly. Progressive
+ * schedules require seeded noise and cannot use this entry point.
  * noise: [latent_channels, height/16, width/16] in NCHW format
  * noise_size: total number of floats in noise array
  */
@@ -345,7 +350,8 @@ void iris_set_step_image_callback(iris_ctx *ctx, iris_step_image_cb_t callback);
 
 /* FLUX.2 clean predictions before the final step. Steps are one-based.
  * The borrowed FP32 latent [1, IRIS_LATENT_CHANNELS, h, w] is valid only
- * during the callback. Copy it to retain it, or use iris_decode_latent().
+ * during the callback. Progressive predictions use the current step size.
+ * Copy it to retain it, or use iris_decode_latent().
  * No image is decoded automatically. Pass NULL to disable. Returns -1 for
  * unsupported models. One-step runs produce no intermediate predictions. */
 typedef void (*iris_prediction_cb_t)(int step, int total, const float *latent,

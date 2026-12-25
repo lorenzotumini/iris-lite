@@ -286,7 +286,7 @@ extern iris_image *iris_vae_decode(iris_vae_t *vae, const float *latent,
                                    int batch, int latent_h, int latent_w);
 extern void iris_image_free(iris_image *img);
 
-/* All six FLUX.2 samplers use the same velocity for the Euler update
+/* At fixed resolution, FLUX.2 uses the same velocity for the Euler update
  * and the optional clean prediction. Reuse the spent velocity buffer
  * for the callback, keeping the sampler's latent private. */
 static void euler_step_flux(float *z, float *cond, const float *uncond, float guidance,
@@ -301,24 +301,111 @@ static void euler_step_flux(float *z, float *cond, const float *uncond, float gu
     if (predict) sink->callback(step, total, cond, h, w, sink->user);
 }
 
-/* Euler ODE sampler for Flux distilled models (txt2img). Iterates
- * z_{n+1} = z_n + dt * v(z_n, t) where v is the velocity predicted by
- * the transformer. The schedule provides sigma values from 1 to 0;
- * the timestep passed to the transformer equals sigma, which it scales
- * internally by 1000 for the sinusoidal embedding. */
+/* A change of resolution needs different maps for the clean prediction
+ * and for noise. Bilinear interpolation alone would attenuate the noise.
+ * U is the polar factor of the interpolation matrix, so U^T U = I. */
+static void transpose_axis(float *dst, const float *src, int rows, int cols) {
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < cols; j++)
+            dst[j * rows + i] = src[i * cols + j];
+}
+
+static void progressive_axis(int in, int out, float *linear, float *u, float *ut,
+                             float *gram, float *tmp) {
+    for (int i = 0; i < out; i++) {
+        float x = fminf(in - 1, fmaxf(0, (i + 0.5f) * in / out - 0.5f));
+        int j = (int)x;
+        linear[i * in + j] = 1 - (x - j);
+        if (j + 1 < in) linear[i * in + j + 1] = x - j;
+    }
+
+    /* Newton-Schulz iteration for the small, well-conditioned axis maps.
+     * Each update is U <- U (3I - U^T U) / 2. */
+    const float scale = sqrtf((float)in / out);
+    for (int i = 0; i < in * out; i++) u[i] = linear[i] * scale;
+    for (int k = 0; k < 8; k++) {
+        transpose_axis(ut, u, out, in);
+        iris_matmul(gram, ut, u, in, out, in);
+        iris_matmul(tmp, u, gram, out, in, in);
+        for (int i = 0; i < in * out; i++) u[i] = 1.5f * u[i] - 0.5f * tmp[i];
+    }
+    transpose_axis(ut, u, out, in);
+}
+
+/* Apply Y * plane * X^T separately to each unpatchified latent channel. */
+static void map_latent_flux(float *dst, const float *src, int h, int w, int oh, int ow,
+                            const float *y, const float *x, float *tmp) {
+    for (int c = 0; c < IRIS_LATENT_CHANNELS / 4; c++) {
+        iris_matmul(tmp, y, src + c * h * w, oh, h, w);
+        iris_matmul_t(dst + c * oh * ow, tmp, x, oh, w, ow);
+    }
+}
+
+/* At a switch the velocity defines both endpoints of the Euler segment.
+ * Interpolate the clean endpoint, lift the coarse noise and add fresh noise
+ * only in the orthogonal complement. No VAE round trip is needed. */
+static int progressive_step_flux(float *z, const float *v, int h, int w, int oh, int ow,
+                                 float t, float next, int step, int total,
+                                 const iris_prediction_sink *sink) {
+    const int n = IRIS_LATENT_CHANNELS * h * w, m = IRIS_LATENT_CHANNELS * oh * ow;
+    const int ch = IRIS_LATENT_CHANNELS / 4;
+    const int rows = 2 * h, cols = 2 * w, out_rows = 2 * oh, out_cols = 2 * ow;
+    const int ny = rows * out_rows, nx = cols * out_cols;
+    const int max_axis = out_rows > out_cols ? out_rows : out_cols;
+    const int plane = max_axis * max_axis;
+    float *work = calloc(3 * n + 3 * m + 3 * (ny + nx) + 2 * plane, sizeof(float));
+    if (!work) return 0;
+    float *clean = work, *eps = clean + n, *coarse = eps + n;
+    float *extra = coarse + n, *noise = extra + m, *result = noise + m;
+    float *ay = result + m, *uy = ay + ny, *uyt = uy + ny;
+    float *ax = uyt + ny, *ux = ax + nx, *uxt = ux + nx;
+    float *gram = uxt + nx, *tmp = gram + plane;
+    progressive_axis(rows, out_rows, ay, uy, uyt, gram, tmp);
+    progressive_axis(cols, out_cols, ax, ux, uxt, gram, tmp);
+
+    iris_unpatchify(clean, z, 1, ch, h, w, 2);
+    iris_unpatchify(eps, v, 1, ch, h, w, 2);
+    for (int i = 0; i < n; i++) {
+        float e = clean[i] + (1 - t) * eps[i];
+        clean[i] -= t * eps[i];
+        eps[i] = e;
+    }
+    if (sink && sink->callback) {
+        iris_patchify(coarse, clean, 1, ch, rows, cols, 2);
+        sink->callback(step, total, coarse, h, w, sink->user);
+    }
+
+    /* With U the separable noise map and g independent Gaussian noise,
+     * U eps + (I - U U^T) g = g + U (eps - U^T g). */
+    iris_randn(extra, m);
+    map_latent_flux(coarse, extra, out_rows, out_cols, rows, cols, uyt, uxt, tmp);
+    for (int i = 0; i < n; i++) coarse[i] = eps[i] - coarse[i];
+    map_latent_flux(noise, coarse, rows, cols, out_rows, out_cols, uy, ux, tmp);
+    map_latent_flux(result, clean, rows, cols, out_rows, out_cols, ay, ax, tmp);
+    for (int i = 0; i < m; i++)
+        result[i] = (1 - next) * result[i] + next * (noise[i] + extra[i]);
+    iris_patchify(z, result, 1, ch, out_rows, out_cols, 2);
+    free(work);
+    return 1;
+}
+
+/* Distilled FLUX.2 uses one target loop for prompts and edits. The
+ * reference tokens keep their encoded dimensions at every step. */
 float *iris_sample_euler_flux(void *transformer, const iris_prediction_sink *predictions,
-                         float *z, int batch, int channels, int h, int w,
-                         const float *text_emb, int text_seq,
-                         const float *schedule, int num_steps,
-                         void (*progress_callback)(int step, int total)) {
+                              const float *z, int batch, int channels, int target_h, int target_w,
+                              const iris_ref_t *refs, int num_refs,
+                              const float *text_emb, int text_seq,
+                              const float *schedule, int num_steps, int preset,
+                              void (*progress_callback)(int step, int total)) {
     iris_transformer_flux_t *tf = (iris_transformer_flux_t *)transformer;
-    int latent_size = batch * channels * h * w;
-
-    /* Working buffers */
-    float *z_curr = (float *)malloc(latent_size * sizeof(float));
-    float *v_cond = NULL;
-
-    iris_copy(z_curr, z, latent_size);
+    if (!z || !schedule || num_steps < 1 || num_steps > IRIS_MAX_STEPS) return NULL;
+    if (iris_progressive_flux(preset) &&
+        (num_steps != 4 || batch != 1 || channels != IRIS_LATENT_CHANNELS)) return NULL;
+    int h = iris_step_dim_flux(target_h, preset, 0);
+    int w = iris_step_dim_flux(target_w, preset, 0);
+    float *z_curr = malloc((size_t)batch * channels * target_h * target_w * sizeof(float));
+    if (!z_curr) return NULL;
+    iris_copy(z_curr, z, batch * channels * h * w);
 
     /* Reset timing counters */
     iris_reset_timing();
@@ -336,14 +423,28 @@ float *iris_sample_euler_flux(void *transformer, const iris_prediction_sink *pre
         if (iris_step_callback)
             iris_step_callback(step + 1, num_steps);
 
-        /* Predict velocity with conditioning */
-        v_cond = iris_transformer_forward_flux(tf, z_curr, h, w,
-                                          text_emb, text_seq, t_curr);
-
-        euler_step_flux(z_curr, v_cond, NULL, 0, latent_size, h, w,
-                        t_curr, dt, step + 1, num_steps, predictions);
-
-        free(v_cond);
+        float *v = num_refs
+            ? iris_transformer_forward_multirefs_flux(tf, z_curr, h, w, refs, num_refs,
+                                                       text_emb, text_seq, t_curr)
+            : iris_transformer_forward_flux(tf, z_curr, h, w, text_emb, text_seq, t_curr);
+        int next_h = iris_step_dim_flux(target_h, preset, step + 1);
+        int next_w = iris_step_dim_flux(target_w, preset, step + 1);
+        if (!v) goto failed;
+        if (h == next_h && w == next_w) {
+            euler_step_flux(z_curr, v, NULL, 0, batch * channels * h * w, h, w,
+                            t_curr, dt, step + 1, num_steps, predictions);
+        } else {
+            if (!progressive_step_flux(z_curr, v, h, w, next_h, next_w, t_curr, t_next,
+                                       step + 1, num_steps, predictions)) {
+                free(v);
+                goto failed;
+            }
+            if (iris_verbose)
+                fprintf(stderr, " [%dx%d -> %dx%d]", w * 16, h * 16, next_w * 16, next_h * 16);
+            h = next_h;
+            w = next_w;
+        }
+        free(v);
 
         step_times[step] = get_time_ms() - step_start;
 
@@ -387,6 +488,11 @@ float *iris_sample_euler_flux(void *transformer, const iris_prediction_sink *pre
 
     iris_transformer_free_mmap_cache_flux(tf);
     return z_curr;
+
+failed:
+    free(z_curr);
+    iris_transformer_free_mmap_cache_flux(tf);
+    return NULL;
 }
 
 /* Euler sampler for Z-Image models. Key differences from Flux: the
@@ -510,154 +616,6 @@ float *iris_sample_euler_zimage(void *transformer,
     }
 
     free(step_latent);
-    return z_curr;
-}
-
-/* Euler sampler for single-reference img2img. The reference image is
- * VAE-encoded and concatenated with the noised target as extra tokens.
- * A RoPE T offset (default 10) distinguishes reference from target in
- * the positional encoding. The transformer attends to both via joint
- * attention, implementing in-context conditioning. */
-float *iris_sample_euler_refs_flux(void *transformer, const iris_prediction_sink *predictions,
-                                   float *z, int batch, int channels, int h, int w,
-                                   const float *ref_latent, int ref_h, int ref_w,
-                                   int t_offset,
-                                   const float *text_emb, int text_seq,
-                                   const float *schedule, int num_steps,
-                                   void (*progress_callback)(int step, int total)) {
-    iris_transformer_flux_t *tf = (iris_transformer_flux_t *)transformer;
-    int latent_size = batch * channels * h * w;
-
-    /* Working buffer */
-    float *z_curr = (float *)malloc(latent_size * sizeof(float));
-    iris_copy(z_curr, z, latent_size);
-
-    /* Reset timing counters */
-    iris_reset_timing();
-    double total_denoising_start = get_time_ms();
-    double step_times[IRIS_MAX_STEPS];
-
-    for (int step = 0; step < num_steps; step++) {
-        float t_curr = schedule[step];
-        float t_next = schedule[step + 1];
-        float dt = t_next - t_curr;
-
-        double step_start = get_time_ms();
-
-        /* Notify step start */
-        if (iris_step_callback)
-            iris_step_callback(step + 1, num_steps);
-
-        /* Predict velocity with reference image conditioning */
-        float *v = iris_transformer_forward_refs_flux(tf,
-                                                      z_curr, h, w,
-                                                      ref_latent, ref_h, ref_w,
-                                                      t_offset,
-                                                      text_emb, text_seq,
-                                                      t_curr);
-
-        euler_step_flux(z_curr, v, NULL, 0, latent_size, h, w,
-                        t_curr, dt, step + 1, num_steps, predictions);
-
-        free(v);
-
-        step_times[step] = get_time_ms() - step_start;
-
-        if (progress_callback) {
-            progress_callback(step + 1, num_steps);
-        }
-
-        /* Step image callback - decode and display intermediate result */
-        if (iris_step_image_callback && iris_step_image_vae && step + 1 < num_steps) {
-            iris_image *img = iris_vae_decode((iris_vae_t *)iris_step_image_vae,
-                                              z_curr, 1, h, w);
-            if (img) {
-                iris_step_image_callback(step + 1, num_steps, img);
-                iris_image_free(img);
-            }
-        }
-    }
-
-    /* Print timing summary */
-    if (iris_verbose) {
-        double total_denoising = get_time_ms() - total_denoising_start;
-        fprintf(stderr, "\nDenoising timing breakdown (img2img with refs):\n");
-        for (int step = 0; step < num_steps; step++) {
-            fprintf(stderr, "  Step %d: %.1f ms\n", step + 1, step_times[step]);
-        }
-        fprintf(stderr, "  Total denoising: %.1f ms (%.2f s)\n", total_denoising, total_denoising / 1000.0);
-    }
-
-    iris_transformer_free_mmap_cache_flux(tf);
-    return z_curr;
-}
-
-/*
- * Sample using Euler method with multiple reference images.
- * Each reference gets a different T offset in RoPE (10, 20, 30, ...).
- */
-float *iris_sample_euler_multirefs_flux(void *transformer, const iris_prediction_sink *predictions,
-                                         float *z, int batch, int channels, int h, int w,
-                                         const iris_ref_t *refs, int num_refs,
-                                         const float *text_emb, int text_seq,
-                                         const float *schedule, int num_steps,
-                                         void (*progress_callback)(int step, int total)) {
-    iris_transformer_flux_t *tf = (iris_transformer_flux_t *)transformer;
-    int latent_size = batch * channels * h * w;
-
-    float *z_curr = (float *)malloc(latent_size * sizeof(float));
-    iris_copy(z_curr, z, latent_size);
-
-    iris_reset_timing();
-    double total_denoising_start = get_time_ms();
-    double step_times[IRIS_MAX_STEPS];
-
-    for (int step = 0; step < num_steps; step++) {
-        float t_curr = schedule[step];
-        float t_next = schedule[step + 1];
-        float dt = t_next - t_curr;
-
-        double step_start = get_time_ms();
-
-        if (iris_step_callback)
-            iris_step_callback(step + 1, num_steps);
-
-        /* Predict velocity with multiple reference images */
-        float *v = iris_transformer_forward_multirefs_flux(tf,
-                                                            z_curr, h, w,
-                                                            refs, num_refs,
-                                                            text_emb, text_seq,
-                                                            t_curr);
-
-        euler_step_flux(z_curr, v, NULL, 0, latent_size, h, w,
-                        t_curr, dt, step + 1, num_steps, predictions);
-        free(v);
-
-        step_times[step] = get_time_ms() - step_start;
-
-        if (progress_callback)
-            progress_callback(step + 1, num_steps);
-
-        if (iris_step_image_callback && iris_step_image_vae && step + 1 < num_steps) {
-            iris_image *img = iris_vae_decode((iris_vae_t *)iris_step_image_vae,
-                                              z_curr, 1, h, w);
-            if (img) {
-                iris_step_image_callback(step + 1, num_steps, img);
-                iris_image_free(img);
-            }
-        }
-    }
-
-    if (iris_verbose) {
-        double total_denoising = get_time_ms() - total_denoising_start;
-        fprintf(stderr, "\nDenoising timing breakdown (multi-ref, %d refs):\n", num_refs);
-        for (int step = 0; step < num_steps; step++) {
-            fprintf(stderr, "  Step %d: %.1f ms\n", step + 1, step_times[step]);
-        }
-        fprintf(stderr, "  Total denoising: %.1f ms (%.2f s)\n", total_denoising, total_denoising / 1000.0);
-    }
-
-    iris_transformer_free_mmap_cache_flux(tf);
     return z_curr;
 }
 
@@ -1143,6 +1101,7 @@ float *iris_init_noise(int batch, int channels, int h, int w, int64_t seed) {
     int target_size = batch * channels * h * w;
     float *noise = (float *)malloc(target_size * sizeof(float));
 
+    if (!noise) return NULL;
     if (seed >= 0) {
         iris_rng_seed((uint64_t)seed);
     }
@@ -1158,6 +1117,7 @@ float *iris_init_noise(int batch, int channels, int h, int w, int64_t seed) {
     int max_w = NOISE_MAX_LATENT_DIM;
     int max_size = batch * channels * max_h * max_w;
     float *max_noise = (float *)malloc(max_size * sizeof(float));
+    if (!max_noise) { free(noise); return NULL; }
     iris_randn(max_noise, max_size);
 
     /* Subsample to target size using nearest-neighbor */
@@ -1214,8 +1174,8 @@ float *iris_generate_latent(void *ctx_ptr,
     /* Sample (FLUX.2-klein is guidance-distilled, no CFG needed) */
     float *latent = iris_sample_euler_flux(ctx_ptr, NULL,
                                       z, 1, channels, latent_h, latent_w,
-                                      text_emb, text_seq,
-                                      schedule, num_steps,
+                                      NULL, 0, text_emb, text_seq,
+                                      schedule, num_steps, IRIS_SCHEDULE_DEFAULT,
                                       progress_callback);
 
     free(z);

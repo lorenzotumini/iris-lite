@@ -57,6 +57,28 @@ int main(void) {
         assert(iris_validate_schedule(&ctx, &p) != 0);
         ctx.is_quality = 1;
     }
-    puts("Quality three-step schedule checks passed");
+    ctx = (iris_ctx){ .is_distilled = 1, .num_heads = 24, .text_dim = 7680, .default_steps = 4 };
+    const int modes[] = {IRIS_SCHEDULE_PROGRESSIVE_BALANCED, IRIS_SCHEDULE_PROGRESSIVE_QUALITY};
+    for (int i = 0; i < 2; i++) {
+        p.schedule = modes[i];
+        p.num_steps = 0;
+        assert(iris_validate_schedule(&ctx, &p) == 0);
+        p.num_steps = 3;
+        assert(iris_validate_schedule(&ctx, &p) != 0);
+        p.num_steps = 4;
+        assert(iris_validate_schedule(&ctx, &p) == 0);
+        ctx.is_rdm = 1;
+        assert(iris_validate_schedule(&ctx, &p) != 0);
+        ctx.is_rdm = 0;
+        ctx.is_distilled = 0;
+        assert(iris_validate_schedule(&ctx, &p) != 0);
+        ctx.is_distilled = 1;
+        float *grid = iris_selected_schedule(&p, 4096);
+        float *expected = iris_schedule_flux(4, 4096);
+        assert(!memcmp(grid, expected, 5 * sizeof(float)));
+        free(grid);
+        free(expected);
+    }
+    puts("Three-step and progressive schedule checks passed");
     return 0;
 }

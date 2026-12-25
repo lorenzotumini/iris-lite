@@ -28,6 +28,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
   - **Reference caching.** Interactive FLUX.2 edits reuse exact reference encodings across prompts. Up to four entries share 8 MiB of host memory. Library clients can opt in with `iris_set_reference_cache(ctx, 1)`.
   - **Predicted previews.** Multi-step FLUX.2 runs can [show or save clean predictions](README.md#saving-intermediate-images) independently of the ordinary step images. A per-context callback allows deferred decoding.
   - **Three-step Quality presets.** [Optional experimental schedules](README.md#three-step-quality-presets) adjust a single evaluation for composition or detail. The CLI, interactive mode and library share the same resolution-dependent grids. Default schedules are unchanged.
+  - **[Progressive resolution](README.md#progressive-resolution).** Four-step distilled Klein 4B can start at half size for prompts and edits. At 1024×1024, [balanced and quality](docs/mx330-baseline-and-setup.md#progressive-preset-integration) took 44.48 and 55.98 s with saved text on Iris Lite Quality. Both reached the same 983 MiB peak as native sampling.
 - **[2× upscaling](README.md#upscaling).** Fast uses Lanczos for final images or intermediate previews. Quality combines Real-ESRGAN x2plus detail with Lanczos color and protects highlights and shadows. Both work on saved files and generated images. The hybrid CUDA path reuses the bounded workspace and [processes the last layers in strips](docs/mx330-baseline-and-setup.md#integrated-2x-upscaling).
 - **Host RAM reductions:**
   - Transformer page release after sampling (`madvise(MADV_DONTNEED)` on Linux), one-pass VAE scratch, and 32 MiB RGB convolution tiles (peak RSS 7.36 → 5.46 GiB).
@@ -59,7 +60,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 ### Planned
 
 - **Quality conditioning coverage.** Compare adaptive and original 512-row results on additional portrait seeds and multi-reference edits.
-- **High-resolution generation.** The [512 → 768 → 1024 Quality trial](docs/mx330-baseline-and-setup.md#adding-a-768-step-before-1024) took a median 46.55 s across three subjects at 983 MiB sampled VRAM. Compare 2 + 1 + 1 with native generation and x2plus on more seeds before choosing a preset. Check multi-reference memory use and TAEF2 acceleration outside the hybrid build.
+- **High-resolution generation.** Compare both progressive presets with native generation and x2plus on more seeds and rectangular images. Check faces, hands, lettering, reference fidelity and multi-reference memory use. Measure TAEF2 acceleration outside the hybrid build.
 - **Upscaling coverage.** Check tile joins on larger inputs, especially text and regular patterns under tight memory limits. Keep [GFPGAN](docs/mx330-baseline-and-setup.md#face-restoration-with-gfpgan) experimental given the changes to facial features.
 - **Fast resolution coverage.** Broaden the [384×384 and 768×768 checks](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) before recommending those sizes. Check hands and object geometry.
 - **Compact weights on the device backend.** The current `make cuda` transformer and Qwen3 paths bypass device execution for compact INT8 weights. Implement and measure compact streaming and residency separately from the hybrid backend. Profile uploads, partial retention, prefetch and host memory cost. Compare first and repeated generations, including high-resolution VAE decode and transformer eviction.
@@ -114,6 +115,7 @@ and shares the same block schedules with a 48-row text path.
 
 | Optimization / Stage | FP32 (BF16) | Compact / INT8 | Q4_K | txt2img | img2img / multi-ref | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
+| Progressive resolution | Optional | Optional (Quality) | — | Yes | Yes | [Four-step distilled Klein 4B](docs/mx330-baseline-and-setup.md#progressive-preset-integration) |
 | Single blocks — within-block residency | Default | Default | Scratch | Yes | Yes | [Log](docs/block-residency-and-chaining.md#within-block-activation-residency--single-blocks) |
 | Single blocks — across-block chaining | Default | Default | [Scratch, inputs only](docs/quantization.md#small-trial-with-q4_k-single-block-inputs) | Yes | Yes | `IRIS_CUDA_SINGLE_CHAIN=0` disables · [Log](docs/block-residency-and-chaining.md#across-block-chaining--single-blocks--cuda-event-profiling) |
 | Single blocks — fused INT8 SwiGLU | N/A | Default | N/A | Yes | Yes | `IRIS_CUDA_SINGLE_BLOCK=0` selects CPU SwiGLU · [Log](docs/block-residency-and-chaining.md#chained-int8-single-block-swiglu) |

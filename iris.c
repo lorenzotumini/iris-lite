@@ -705,6 +705,17 @@ int iris_validate_schedule(const iris_ctx *ctx, const iris_params *params) {
         set_error("Invalid context");
         return -1;
     }
+    if (params && iris_progressive_flux(params->schedule)) {
+        if (!ctx->is_distilled || ctx->is_rdm || ctx->is_zimage || ctx->is_flux3 ||
+            ctx->num_heads != 24 || ctx->text_dim != 7680) {
+            set_error("Progressive sampling requires distilled FLUX.2 Klein 4B or Iris Lite Quality.");
+            return -1;
+        }
+        if ((params->num_steps ? params->num_steps : ctx->default_steps) != 4) {
+            set_error("Progressive sampling requires exactly 4 steps.");
+            return -1;
+        }
+    }
     if (params && (params->schedule == IRIS_SCHEDULE_COMPOSITION ||
                    params->schedule == IRIS_SCHEDULE_DETAIL) &&
         (!ctx->is_quality || params->num_steps != 3)) {
@@ -1392,6 +1403,11 @@ static iris_image *iris_generate_flux3(iris_ctx *ctx, const char *prompt,
  * Image Generation
  * ======================================================================== */
 
+static float *target_noise_flux(int h, int w, int preset, int64_t seed) {
+    return iris_init_noise(1, IRIS_LATENT_CHANNELS, iris_step_dim_flux(h, preset, 0),
+                           iris_step_dim_flux(w, preset, 0), seed);
+}
+
 /* Main text-to-image entry point. Routes to Z-Image or Flux pipeline based
  * on model type. For Flux: encodes text via Qwen3, frees the encoder, loads
  * the transformer, initializes Gaussian noise in latent space, then runs
@@ -1475,7 +1491,7 @@ iris_image *iris_generate(iris_ctx *ctx, const char *prompt,
 
     /* Initialize noise */
     int64_t seed = (p.seed < 0) ? (int64_t)time(NULL) : p.seed;
-    float *z = iris_init_noise(1, IRIS_LATENT_CHANNELS, latent_h, latent_w, seed);
+    float *z = target_noise_flux(latent_h, latent_w, p.schedule, seed);
 
     /* Get schedule */
     float *schedule = iris_selected_schedule(&p, image_seq_len);
@@ -1486,8 +1502,8 @@ iris_image *iris_generate(iris_ctx *ctx, const char *prompt,
         latent = iris_sample_euler_flux(
             ctx->transformer, &ctx->predictions,
             z, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
-            text_emb, text_seq,
-            schedule, p.num_steps,
+            NULL, 0, text_emb, text_seq,
+            schedule, p.num_steps, p.schedule,
             NULL
         );
     } else {
@@ -1593,7 +1609,7 @@ iris_image *iris_generate_with_embeddings(iris_ctx *ctx,
 
     /* Initialize noise */
     int64_t seed = (p.seed < 0) ? (int64_t)time(NULL) : p.seed;
-    float *z = iris_init_noise(1, IRIS_LATENT_CHANNELS, latent_h, latent_w, seed);
+    float *z = target_noise_flux(latent_h, latent_w, p.schedule, seed);
 
     /* Get schedule */
     float *schedule = iris_selected_schedule(&p, image_seq_len);
@@ -1603,8 +1619,8 @@ iris_image *iris_generate_with_embeddings(iris_ctx *ctx,
     float *latent = iris_sample_euler_flux(
         ctx->transformer, &ctx->predictions,
         z, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
-        text_emb, text_seq,
-        schedule, p.num_steps,
+        NULL, 0, text_emb, text_seq,
+        schedule, p.num_steps, p.schedule,
         NULL  /* progress_callback */
     );
 
@@ -1642,6 +1658,10 @@ iris_image *iris_generate_with_embeddings_and_noise(iris_ctx *ctx,
         return NULL;
     }
     if (iris_validate_schedule(ctx, params) != 0 || !valid_rdm_context(ctx, text_seq)) return NULL;
+    if (params && iris_progressive_flux(params->schedule)) {
+        set_error("Progressive sampling needs seeded noise. Remove the external noise input.");
+        return NULL;
+    }
 
     if (ctx->is_zimage || ctx->is_flux3) {
         set_error("This model does not support the external embedding/noise "
@@ -1700,8 +1720,8 @@ iris_image *iris_generate_with_embeddings_and_noise(iris_ctx *ctx,
     float *latent = iris_sample_euler_flux(
         ctx->transformer, &ctx->predictions,
         z, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
-        text_emb, text_seq,
-        schedule, p.num_steps,
+        NULL, 0, text_emb, text_seq,
+        schedule, p.num_steps, p.schedule,
         NULL  /* progress_callback */
     );
 
@@ -1943,7 +1963,7 @@ iris_image *iris_img2img(iris_ctx *ctx, const char *prompt,
 
     /* Initialize target latent with pure noise */
     int64_t seed = (p.seed < 0) ? (int64_t)time(NULL) : p.seed;
-    float *z = iris_init_noise(1, IRIS_LATENT_CHANNELS, out_lat_h, out_lat_w, seed);
+    float *z = target_noise_flux(out_lat_h, out_lat_w, p.schedule, seed);
 
     /* Reference image latent is img_latent, with T offset = 10 */
     int t_offset = 10;
@@ -1951,13 +1971,12 @@ iris_image *iris_img2img(iris_ctx *ctx, const char *prompt,
     /* Sample using in-context conditioning */
     float *latent;
     if (ctx->is_distilled) {
-        latent = iris_sample_euler_refs_flux(
+        latent = iris_sample_euler_flux(
             ctx->transformer, &ctx->predictions,
             z, 1, IRIS_LATENT_CHANNELS, out_lat_h, out_lat_w,
-            img_latent, latent_h, latent_w,
-            t_offset,
+            &(iris_ref_t){img_latent, latent_h, latent_w, t_offset}, 1,
             text_emb, text_seq,
-            schedule, num_steps,
+            schedule, num_steps, p.schedule,
             NULL
         );
     } else {
@@ -2180,17 +2199,17 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
 
     float *schedule = iris_selected_schedule(&p, image_seq_len);
     int64_t seed = (p.seed < 0) ? (int64_t)time(NULL) : p.seed;
-    float *z = iris_init_noise(1, IRIS_LATENT_CHANNELS, latent_h, latent_w, seed);
+    float *z = target_noise_flux(latent_h, latent_w, p.schedule, seed);
 
     /* Sample with multi-reference conditioning */
     float *latent;
     if (ctx->is_distilled) {
-        latent = iris_sample_euler_multirefs_flux(
+        latent = iris_sample_euler_flux(
             ctx->transformer, &ctx->predictions,
             z, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
             ref_latents, num_refs,
             text_emb, text_seq,
-            schedule, p.num_steps,
+            schedule, p.num_steps, p.schedule,
             NULL
         );
     } else {
@@ -2390,6 +2409,10 @@ float *iris_denoise_step(iris_ctx *ctx, const float *z, float t,
 /* Debug function: img2img with external inputs from Python */
 iris_image *iris_img2img_debug_py(iris_ctx *ctx, const iris_params *params) {
     if (iris_validate_schedule(ctx, params) != 0) return NULL;
+    if (params && iris_progressive_flux(params->schedule)) {
+        set_error("Progressive sampling needs seeded noise. Remove the external noise input.");
+        return NULL;
+    }
 
     iris_params p;
     if (params) {
@@ -2462,13 +2485,12 @@ iris_image *iris_img2img_debug_py(iris_ctx *ctx, const iris_params *params) {
     float *schedule = iris_selected_schedule(&p, image_seq_len);
 
     /* Sample with refs */
-    float *latent = iris_sample_euler_refs_flux(
+    float *latent = iris_sample_euler_flux(
         ctx->transformer, &ctx->predictions,
         noise, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
-        ref_latent, latent_h, latent_w,
-        10,  /* t_offset */
+        &(iris_ref_t){ref_latent, latent_h, latent_w, 10}, 1,
         text_emb, text_seq,
-        schedule, p.num_steps,
+        schedule, p.num_steps, p.schedule,
         NULL  /* progress_callback */
     );
 

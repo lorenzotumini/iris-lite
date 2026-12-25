@@ -233,6 +233,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "      --power-alpha N   Set power schedule exponent (default: 2.0)\n");
     fprintf(stderr, "      --sigmoid         Use Flux shifted sigmoid schedule\n");
     fprintf(stderr, "      --flowmatch       Use Z-Image FlowMatch Euler schedule\n");
+    fprintf(stderr, "      --progressive MODE  balanced (2+1+1) or quality (2+2), distilled Klein 4B, 4 steps\n");
     fprintf(stderr, "      --composition     Match four-step framing (Quality --steps 3, experimental)\n");
     fprintf(stderr, "      --detail          Favor fine texture (Quality --steps 3, experimental)\n\n");
     fprintf(stderr, "Model options:\n");
@@ -315,6 +316,7 @@ int main(int argc, char *argv[]) {
         {"power-alpha",required_argument, 0, 257},
         {"sigmoid",    no_argument,       0, 260},
         {"flowmatch",  no_argument,       0, 261},
+        {"progressive", required_argument, 0, 273},
         {"composition",no_argument,       0, 269},
         {"detail",     no_argument,       0, 270},
         {"debug-py",   no_argument,       0, 'D'},
@@ -411,11 +413,14 @@ int main(int argc, char *argv[]) {
             case 257: params.power_alpha = atof(optarg); params.schedule = IRIS_SCHEDULE_POWER; break;
             case 260: params.schedule = IRIS_SCHEDULE_SIGMOID; break;
             case 261: params.schedule = IRIS_SCHEDULE_FLOWMATCH; break;
+            case 273:
             case 269:
             case 270: {
-                int choice = opt == 269 ? IRIS_SCHEDULE_COMPOSITION : IRIS_SCHEDULE_DETAIL;
+                int choice = opt == 273 ? iris_cli_progressive(optarg) :
+                             opt == 269 ? IRIS_SCHEDULE_COMPOSITION : IRIS_SCHEDULE_DETAIL;
+                if (choice < 0) return 1;
                 if (preset && preset != choice) {
-                    fprintf(stderr, "Error: Choose either --composition or --detail.\n");
+                    fprintf(stderr, "Error: Choose either one progressive mode, --composition or --detail.\n");
                     return 1;
                 }
                 preset = choice;
@@ -560,7 +565,12 @@ int main(int argc, char *argv[]) {
     /* Validate parameters */
     if (preset) {
         if (params.schedule != IRIS_SCHEDULE_DEFAULT) {
-            fprintf(stderr, "Error: --composition and --detail cannot be combined with another schedule.\n");
+            fprintf(stderr, "Error: A preset cannot be combined with another schedule.\n");
+            return 1;
+        }
+        if ((preset == IRIS_SCHEDULE_PROGRESSIVE_BALANCED ||
+             preset == IRIS_SCHEDULE_PROGRESSIVE_QUALITY) && (noise_path || debug_py || save_embeddings_path)) {
+            fprintf(stderr, "Error: --progressive requires generation without external noise or --debug-py.\n");
             return 1;
         }
         params.schedule = preset;
@@ -659,7 +669,7 @@ int main(int argc, char *argv[]) {
     LOG_NORMAL("Decoder: %s\n", iris_decoder_name(ctx));
     LOG_VERBOSE("Size: %dx%d\n", params.width, params.height);
     LOG_VERBOSE("Steps: %d\n", params.num_steps);
-    if (preset) LOG_VERBOSE("Schedule: %s\n", preset == IRIS_SCHEDULE_COMPOSITION ? "composition" : "detail");
+    if (preset) LOG_VERBOSE("Schedule: %s\n", iris_cli_schedule_name(ctx, preset));
     if (iris_is_rdm(ctx) && params.num_steps != 1)
         fprintf(stderr, "Warning: Fast was trained for one step. Omit --steps for the recommended schedule.\n");
 
