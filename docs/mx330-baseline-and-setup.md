@@ -20,6 +20,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Original BF16 and Quality at 1280](#original-bf16-and-quality-at-1280)
 - [Progressive resolution with Quality](#progressive-resolution-with-quality)
   - [Adding a 768 step before 1024](#adding-a-768-step-before-1024)
+  - [Native 1024 controls for the mug portrait](#native-1024-controls-for-the-mug-portrait)
 - [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
   - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
   - [Lanczos color with x2plus detail](#lanczos-color-with-x2plus-detail)
@@ -753,6 +754,35 @@ The intermediate step is a promising speed and quality compromise.
 One seed per subject is too little to establish a quality ranking.
 The same scratch directory contains `more.txt`, `gen211.sh`,
 `iris_sample.c`, `switch.h` and `splits-stats.txt`.
+
+### Native 1024 controls for the mug portrait
+
+On 2026-12-25 the stock hybrid build ran the mug prompt at 1024×1024
+with Quality, seed 1842, the same saved 128-row embedding, TAEF2,
+four OpenBLAS threads and the default schedule for each step count.
+The progressive rows below reuse the earlier runs. Wall times exclude
+text encoding and OS cache warm-up.
+
+| Sampling | Denoising | Wall time | Sampled peak VRAM |
+|---|---:|---:|---:|
+| 3 + 1 | 34.94 s | 38.66 s | 983 MiB |
+| 2 + 1 + 1 | 45.65 s | 49.47 s | 983 MiB |
+| 2 + 2 | 52.31 s | 56.21 s | 983 MiB |
+| Native, 3 steps | 61.29 s | 64.89 s | 983 MiB |
+| Native, 4 steps | 81.63 s | 85.51 s | 983 MiB |
+
+Both native runs used 935 MiB of CUDA workspace, peaked at 4.26 GiB RSS
+and kept every single-block chain on the GPU. Median active GPU clocks
+were 1,695 MHz. WSL recorded no swap I/O.
+
+The native smiles looked similar, with more distinct front teeth than
+in the progressive 2 + 1 + 1 image. Both native images still showed
+unusually rounded fingers around the handle. Neither showed the dangling
+ring seen in 2 + 2. Native and progressive runs sample different initial
+noise grids at the same seed. The background and grip changed, so this
+single example cannot isolate the cause of the anatomical differences.
+The logs and PNGs are named `hands-native3` and `hands-native4` in the
+same scratch directory.
 
 ## Final image upscaling on the MX330
 
