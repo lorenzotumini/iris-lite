@@ -14,6 +14,7 @@ This document tracks GPU execution improvements for FLUX.2 single and double tra
 - [Across-block chaining — Double blocks](#across-block-chaining--double-blocks)
 - [Single-block INT8 projection split](#single-block-int8-projection-split)
 - [FP32 projections at 1280](#fp32-projections-at-1280)
+- [FP32 projections at smaller resolutions](#fp32-projections-at-smaller-resolutions)
 - [Transposed INT8 fused input weights](#transposed-int8-fused-input-weights)
 - [Transposed INT8 single-block output weights](#transposed-int8-single-block-output-weights)
 - [Transposed INT8 double-block MLP weights](#transposed-int8-double-block-mlp-weights)
@@ -640,6 +641,25 @@ shape, the two timing passes suggest 61.5–63.5 s of potential savings
 against the [403.01 s BF16 run](mx330-baseline-and-setup.md#original-bf16-and-quality-at-1280).
 This is an isolated estimate. No engine change or image run was made.
 Scratch sources and logs are in `~/iris-lite-laptop/fp32-1280.RPHwmX`.
+
+## FP32 projections at smaller resolutions
+
+On 2026-12-25 the MX330 follow-up at `dfceac3` repeated the stock TN
+and transposed NN tests above with 512 text rows. Each projection ran
+one warm-up per layout and four timed pairs in alternating order. Times
+are means in milliseconds including staging, upload, widening and SGEMM.
+
+| Square size | Total rows | Fused input TN → NN (ms) | Output TN → NN (ms) | Combined time reduction | Estimated saving over 4 steps |
+|---|---:|---:|---:|---:|---:|
+| 256 | 768 | 282.7 → 242.6 | 126.5 → 108.5 | 14.2% | 4.6 s |
+| 512 | 1,536 | 488.6 → 380.9 | 213.8 → 198.0 | 17.6% | 9.9 s |
+| 768 | 2,816 | 826.3 → 615.8 | 357.5 → 291.3 | 23.4% | 22.1 s |
+
+All six synthetic output matrices matched stock byte for byte. At 512,
+the output projection alone lost two of four pairs, but the fused input
+won all four and accounted for 87% of the mean saving. The estimates
+assume 20 single blocks per step. No full generation was timed.
+Scratch sources and logs are in `~/iris-lite-laptop/fp32-small.DvUAO7`.
 
 ## Transposed INT8 fused input weights
 
