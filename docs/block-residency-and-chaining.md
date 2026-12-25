@@ -693,6 +693,17 @@ swapped pages in. Logs are in `~/iris-lite-laptop/bf16-layout.FFX05B`.
 `make test-cuda-layout` checks both projection shapes against the
 original layout at the 768-token threshold without a checkpoint.
 
+The same `project_bf16_device` path was subsequently extended to resident
+Klein 4B double-block BF16 MLPs (`3072×9216` in 3,072-row chunks and
+`9216×3072` in 1,024-row chunks, `rows >= 768`). In a paired 512×512
+four-step saved-embedding check (`IRIS_CUDA_TRANSPOSED_BF16=0` vs. `1`,
+TAEF2 decode, four OpenBLAS threads), double-block time fell from
+**18.31 to 16.40 s** (-10.5%) and total denoising fell from **82.07 to
+66.48 s** across all **220** transposed BF16 projections (160 single + 60
+double), producing a **byte-identical PNG** at unchanged 554.0 MiB peak
+workspace. `make test-cuda-layout` verifies all four BF16 shapes and all
+three BF16 `run_test.py` checks passed.
+
 ## Transposed INT8 fused input weights
 
 The MX330 scratch build at `3afaf2c` tested three representations for

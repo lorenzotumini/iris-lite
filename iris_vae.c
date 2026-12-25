@@ -241,8 +241,9 @@ static void vae_offload_conv2d(float *out, const float *in,
                                const float *weight, const float *bias,
                                int batch, int in_ch, int out_ch, int h, int w,
                                int kh, int kw, int stride, int padding) {
-    if (batch == 1 && kh == 3 && kw == 3 && stride == 1 && padding == 1 &&
-        iris_cuda_offload_vae_conv(out, in, weight, bias, in_ch, out_ch, h, w))
+    if (batch == 1 && kh == 3 && kw == 3 &&
+        ((stride == 1 && padding == 1) || (stride == 2 && (padding == 0 || padding == 1))) &&
+        iris_cuda_offload_vae_conv(out, in, weight, bias, in_ch, out_ch, h, w, stride, padding))
         return;
     vae_conv2d(out, in, weight, bias, batch, in_ch, out_ch, h, w, kh, kw, stride, padding);
 }
@@ -555,8 +556,8 @@ float *iris_vae_encode(iris_vae_t *vae, const float *img,
             int new_h = (padded_h - 3) / 2 + 1;
             int new_w = (padded_w - 3) / 2 + 1;
             vae_pad_right_bottom(padded, x, batch, ch_out, cur_h, cur_w);
-            vae_conv2d(work, padded, ds->conv_weight, ds->conv_bias,
-                       batch, ch_out, ch_out, padded_h, padded_w, 3, 3, 2, 0);
+            vae_offload_conv2d(work, padded, ds->conv_weight, ds->conv_bias,
+                               batch, ch_out, ch_out, padded_h, padded_w, 3, 3, 2, 0);
             cur_h = new_h;
             cur_w = new_w;
             iris_copy(x, work, batch * ch_out * cur_h * cur_w);

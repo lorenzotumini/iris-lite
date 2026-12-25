@@ -571,7 +571,10 @@ center rows reach the output. Group normalization runs before the split.
 Automatic sizing uses strips if a full frame would grow the workspace
 beyond 640 MiB. An explicit cap selects strips when a full frame exceeds
 that cap. Existing buffers large enough for a full decode are reused.
-The encoder still uses full frames.
+Both halves now use 128-row strips with a six-row halo: the decoder runs
+the final five full-resolution convolutions in strips, and the encoder
+runs the initial four convolutions plus the first stride-2 downsample in
+strips before continuing at half resolution.
 
 On 2026-12-24 the MX330 decoded seeded FP32 input tensors in separate
 processes. Times include CUDA initialization. Each cell reports one run.
@@ -587,6 +590,16 @@ maximum FP32 error was `1.49e-7` with identical rounded RGB values.
 At 1536, two different strip heights (128 and 192) produced identical
 FP32 outputs. A full-frame check at that size would require over
 1,728 MiB. See the [complete Fast runs](block-residency-and-chaining.md#adaptive-workspace-and-smaller-projection-buffers).
+
+On 2026-12-25 the MX330 encoded synthetic RGB inputs through the matching
+TAEF2 strip encoder (`IRIS_CUDA_OFFLOAD_MIB=1400` full-frame vs. default
+adaptive strips):
+
+| Input | Full workspace | Strip workspace | Full encode | Strip encode | Max FP32 diff |
+|---|---:|---:|---:|---:|---:|
+| 1072×1040 | 830.7 MiB | 328.2 MiB | 2.05 s | 1.72 s | `1.31e-6` |
+| 1280×1280 | 1,214.1 MiB | 445.4 MiB | 2.37 s | 2.53 s | `0` (exact) |
+| 1536×1536 | — | 603.6 MiB | — | 3.77 s | — |
 
 ---
 
@@ -846,15 +859,20 @@ through `iris_cuda_offload_vae_conv` (with the 9-tap packed CUDA kernel).
 
 Renaming `vae_decode_conv2d` to `vae_offload_conv2d` and routing
 `enc_down_blocks`, `enc_mid_block1`, `enc_mid_block2`, and `enc_conv_out`
-through it offloads all 21 large stride-1 encoder convolutions on
-`make cuda-offload` while respecting `IRIS_CUDA_VAE=0` and keeping the
-three stride-2 downsamples on CPU.
+through it offloaded all 21 large stride-1 encoder convolutions on
+`make cuda-offload` while respecting `IRIS_CUDA_VAE=0`. A follow-up added
+a `pad` parameter to `vae_im2col` and `iris_cuda_offload_vae_conv` so the
+three asymmetric `stride=2, pad=0` `enc_downsample` layers also run on
+CUDA (all **24** heavy 3×3 encoder convolutions).
 
 On 2026-12-25 on the MX330 (four OpenBLAS threads), an isolated 512×512
 original VAE encode of `herbs.png` (`CPU / CUDA / CUDA / CPU` order) fell
 from **16.140 / 16.037 s** (avg 16.09 s) to **5.712 / 5.257 s** (avg
-5.48 s, **66% faster**). The CUDA latent matched CPU to `max_abs = 1.04e-5`
-and `rel_l2 = 9.58e-7` (cosine `1.000000`), and repeated CUDA runs were
+5.48 s, **66% faster**) with stride-1 offload, and further to
+**4.816 / 4.565 s** (avg **4.69 s**, **72% faster** vs. 16.802 / 16.227 s
+CPU control) at **274.6 MiB** peak device workspace with all 24 convs
+offloaded. The CUDA latent matched CPU to `max_abs = 1.24e-5` and
+`rel_l2 = 1.14e-6` (cosine `1.000000`), and repeated CUDA runs were
 byte-identical.
 
 Re-running four `--encoder original` Quality edits (`--decoder taef2`,

@@ -71,10 +71,11 @@ int iris_cuda_offload_joint_attention(float *first_out, float *second_out,
                                       int first_seq, int second_seq, int heads,
                                       int head_dim, float scale);
 
-/* Batch-one NCHW 3x3 convolution with stride and padding of one.
+/* Batch-one NCHW 3x3 convolution (stride 1/2, padding 0/1).
  * Return 1 after writing the result, or 0 to use CPU convolution. */
 int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,
-                               const float *bias, int in_ch, int out_ch, int h, int w);
+                               const float *bias, int in_ch, int out_ch, int h, int w,
+                               int stride, int pad);
 
 typedef struct {
     const int8_t *weights;

@@ -34,7 +34,7 @@ static void check_projection(int in, int out) {
         transposed_bf16.enabled = enabled;
         // Poison the output so a skipped write cannot reuse the previous result.
         assert(cudaMemsetAsync(y, 0xff, original.size() * sizeof(float), stream) == cudaSuccess);
-        assert(project_single_bf16(y, x, weights.data(), rows, in, out, w, staging_limit));
+        assert(project_bf16_device(y, x, weights.data(), rows, in, out, w, staging_limit));
         assert(transposed_bf16.calls == calls + enabled);
         auto &result = enabled ? transposed : original;
         assert(cudaMemcpyAsync(result.data(), y, result.size() * sizeof(float),
@@ -48,5 +48,7 @@ int main() {
     assert(iris_cuda_offload_available() && transposed_bf16.enabled);
     check_projection(3072, 27648);
     check_projection(12288, 3072);
-    puts("Both transposed BF16 single-block projections matched the original layout");
+    check_projection(3072, 9216);
+    check_projection(9216, 3072);
+    puts("All four transposed BF16 projections matched the original layout");
 }

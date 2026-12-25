@@ -133,7 +133,7 @@ static void cleanup(void) {
     if (iris_verbose && int8_projections)
         fprintf(stderr, "CUDA offload: %zu INT8 projections\n", int8_projections);
     if (iris_verbose && transposed_bf16.calls)
-        fprintf(stderr, "CUDA offload: %zu transposed single-block BF16 projections\n",
+        fprintf(stderr, "CUDA offload: %zu transposed BF16 projections\n",
                 transposed_bf16.calls);
     if (iris_verbose && transposed_fused.calls)
         fprintf(stderr, "CUDA offload: %zu transposed fused INT8 projections\n",
@@ -767,18 +767,21 @@ int iris_cuda_offload_joint_attention(float *first_out, float *second_out,
 /* One thread packs all nine taps for an output pixel in one input channel.
  * Adjacent threads write adjacent pixels in each row of the SGEMM input. */
 __global__ static void vae_im2col(float *columns, const float *in,
-                                  int h, int w, int start, int count, int out_w, int step) {
+                                  int h, int w, int start, int count, int out_w,
+                                  int step, int pad) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     int channel = blockIdx.y;
-    int y = (start + i) / out_w * step;
-    int x = (start + i) % out_w * step;
+    int y = (start + i) / out_w * step - pad;
+    int x = (start + i) % out_w * step - pad;
     const float *plane = in + (size_t)channel * h * w;
     float *dst = columns + (size_t)channel * 9 * count + i;
-    for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
-            bool valid = (unsigned)(y + dy) < (unsigned)h && (unsigned)(x + dx) < (unsigned)w;
-            dst[((dy + 1) * 3 + dx + 1) * count] = valid ? plane[(y + dy) * w + x + dx] : 0.0f;
+    for (int ky = 0; ky < 3; ky++) {
+        int sy = y + ky;
+        for (int kx = 0; kx < 3; kx++) {
+            int sx = x + kx;
+            bool valid = (unsigned)sy < (unsigned)h && (unsigned)sx < (unsigned)w;
+            dst[(ky * 3 + kx) * count] = valid ? plane[sy * w + sx] : 0.0f;
         }
     }
 }
@@ -792,14 +795,15 @@ __global__ static void vae_add_bias(float *out, const float *bias, int pixels,
 /* Tiled 3x3 convolution shared by the original VAE, TAEF2 and x2plus. */
 static bool vae_conv_device(float *out, const float *in, const float *weight,
                             int h, int w, int taps, int channels, float *columns, int tile,
-                            int step = 1) {
+                            int step = 1, int pad = 1) {
     const float one = 1.0f, zero = 0.0f;
-    const int out_w = w / step;
-    int pixels = (h / step) * out_w;
+    const int out_h = (h + 2 * pad - 3) / step + 1;
+    const int out_w = (w + 2 * pad - 3) / step + 1;
+    int pixels = out_h * out_w;
     for (int start = 0; start < pixels; start += tile) {
         int count = pixels - start < tile ? pixels - start : tile;
         dim3 grid((count + 127) / 128, taps / 9);
-        vae_im2col<<<grid, 128, 0, stream>>>(columns, in, h, w, start, count, out_w, step);
+        vae_im2col<<<grid, 128, 0, stream>>>(columns, in, h, w, start, count, out_w, step, pad);
         if (cudaGetLastError() != cudaSuccess ||
             cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, count, channels, taps, &one,
                         columns, count, weight, taps, &zero, out + start,
@@ -889,18 +893,24 @@ int iris_cuda_x2_tile(float *io, const float *weights, int h, int w) {
 }
 
 int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,
-                               const float *bias, int in_ch, int out_ch, int h, int w) {
-    if (in_ch < 64 || out_ch < 64 || h <= 0 || w <= 0) return 0;
-    size_t pixels = (size_t)h * w;
-    if ((double)pixels * in_ch * out_ch * 9 < 1073741824.0 ||
+                               const float *bias, int in_ch, int out_ch, int h, int w,
+                               int stride, int pad) {
+    if (in_ch < 64 || out_ch < 64 || h <= 0 || w <= 0 ||
+        (stride != 1 && stride != 2) || (pad != 0 && pad != 1) ||
+        h + 2 * pad < 3 || w + 2 * pad < 3) return 0;
+    const int out_h = (h + 2 * pad - 3) / stride + 1;
+    const int out_w = (w + 2 * pad - 3) / stride + 1;
+    const size_t in_pixels = (size_t)h * w;
+    const size_t out_pixels = (size_t)out_h * out_w;
+    if ((double)out_pixels * in_ch * out_ch * 9 < 1073741824.0 ||
         !iris_cuda_offload_available() || !vae_enabled) return 0;
     size_t capacity = workspace_limit / sizeof(float);
-    if (pixels > capacity / in_ch || pixels > capacity / out_ch ||
+    if (in_pixels > capacity / in_ch || out_pixels > capacity / out_ch ||
         (size_t)in_ch * out_ch > capacity / 9) return 0;
 
     int taps = in_ch * 9;
-    size_t input_elements = pixels * in_ch;
-    size_t output_elements = pixels * out_ch;
+    size_t input_elements = in_pixels * in_ch;
+    size_t output_elements = out_pixels * out_ch;
     size_t weight_elements = (size_t)taps * out_ch;
     size_t fixed_elements = input_elements + output_elements + weight_elements +
                             (bias ? out_ch : 0);
@@ -910,7 +920,7 @@ int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,
         column_capacity = 64 * mib / sizeof(float);
     int tile = (int)(column_capacity / taps);
     if (tile > 4096) tile = 4096;
-    if ((size_t)tile > pixels) tile = (int)pixels;
+    if ((size_t)tile > out_pixels) tile = (int)out_pixels;
     if (!tile || !prepare((fixed_elements + (size_t)tile * taps) * sizeof(float), 0))
         return 0;
 
@@ -924,11 +934,11 @@ int iris_cuda_offload_vae_conv(float *out, const float *in, const float *weight,
         (bias && cudaMemcpyAsync(db, bias, out_ch * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess))
         goto failed;
 
-    if (!vae_conv_device(dout, di, dw, h, w, taps, out_ch, columns, tile)) goto failed;
+    if (!vae_conv_device(dout, di, dw, h, w, taps, out_ch, columns, tile, stride, pad)) goto failed;
 
     if (bias)
         vae_add_bias<<<(unsigned)((output_elements + 255) / 256), 256, 0, stream>>>(
-            dout, db, (int)pixels, output_elements);
+            dout, db, (int)out_pixels, output_elements);
     if (cudaGetLastError() == cudaSuccess &&
         cudaMemcpyAsync(out, dout, output_elements * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
         cudaStreamSynchronize(stream) == cudaSuccess) {
@@ -1023,14 +1033,16 @@ int iris_cuda_offload_taef2(const iris_taef2 *net, const float *input, float *ou
     if (!iris_cuda_offload_available() || !vae_enabled) return 0;
     const int tile = 4096;
     const size_t stride = (size_t)h * w * (net->encoder ? 1 : 64) * 64;
-    // Five 3x3 convolutions follow the last 2x expansion. Round the halo
-    // up to an even number of rows so the source starts on a whole row.
+    // Five 3x3 convolutions touch full resolution on both halves (four convs
+    // plus the first stride-2 downsample on encode; five convs after the last
+    // 2x expansion on decode). Round the halo up to six rows for even alignment.
     const int strip = 128, halo = 6;
+    const int full_w = net->encoder ? w : w * 8;
     const size_t extra = tile * 64 * 9 + net->nweights;
-    const size_t band = (size_t)(strip + 2 * halo) * w * 8 * 64;
+    const size_t band = (size_t)(strip + 2 * halo) * full_w * 64;
     const size_t full = (3 * stride + extra) * sizeof(float);
     const size_t limit = adaptive_workspace ? base_workspace : workspace_limit;
-    const bool split = !net->encoder && full > limit && full > workspace_size &&
+    const bool split = full > limit && full > workspace_size &&
                        stride/4 + band < stride;
     const size_t plane = split ? stride/4 : stride;
     const size_t size = 3 * (plane + (split ? band : 0));
@@ -1040,21 +1052,59 @@ int iris_cuda_offload_taef2(const iris_taef2 *net, const float *input, float *ou
     float *buf[] = {base, base + plane, base + 2 * plane};
     float *columns = base + size;
     float *weights = columns + tile * 64 * 9;
-    if (!upload_f32(weights, net->weights, net->nweights * sizeof(float)) ||
-        !upload_f32(base, input, (size_t)h * w * net->ops[0].in * sizeof(float))) return abort_offload(false);
-    // Keep group normalization and all lower resolutions full-frame.
-    int stop = net->count;
-    if (split) {
-        while (stop && net->ops[stop-1].kind != TAE_UP) --stop;
-        if (!stop) return abort_offload(false);
-        --stop;
-    }
-    if (!tae_layers(net, 0, stop, h, w, buf, columns, weights, tile)) return 0;
+    if (!upload_f32(weights, net->weights, net->nweights * sizeof(float))) return abort_offload(false);
     const iris_tae_op *last = &net->ops[net->count-1];
     if (!split) {
+        if (!upload_f32(base, input, (size_t)h * w * net->ops[0].in * sizeof(float)))
+            return abort_offload(false);
+        if (!tae_layers(net, 0, net->count, h, w, buf, columns, weights, tile)) return 0;
+        if (cudaMemcpyAsync(output, buf[last->b], (size_t)last->out * h * w * sizeof(float),
+                            cudaMemcpyDeviceToHost, stream) != cudaSuccess) return abort_offload(false);
+    } else if (net->encoder) {
+        // Run the full-resolution prefix through the first stride-2 downsample
+        // in strips, assemble the half-resolution feature map, then run the rest.
+        int stop = 0;
+        while (stop < net->count && net->ops[stop].kind != TAE_DOWN) ++stop;
+        if (stop >= net->count) return abort_offload(false);
+        const int next = stop + 1;
+        const int dest = net->ops[stop].b;
+        float *bands[] = {base + 3*plane, base + 3*plane + band, base + 3*plane + 2*band};
+        const int half_h = h / 2, half_w = w / 2;
+        for (int start = 0; start < h; start += strip) {
+            const int end = start + strip < h ? start + strip : h;
+            const int top = start > halo ? start - halo : 0;
+            const int bottom = end + halo < h ? end + halo : h;
+            int bh = bottom - top, bw = w;
+            if (cudaMemcpy2DAsync(bands[0], (size_t)bh * w * sizeof(float),
+                                  input + (size_t)top * w, (size_t)h * w * sizeof(float),
+                                  (size_t)bh * w * sizeof(float), net->ops[0].in,
+                                  cudaMemcpyHostToDevice, stream) != cudaSuccess)
+                return abort_offload(false);
+            if (!tae_layers(net, 0, next, bh, bw, bands, columns, weights, tile)) return 0;
+            const int keep = (end - start) / 2;
+            const int skip_top = (start - top) / 2;
+            if (cudaMemcpy2DAsync(buf[dest] + (size_t)(start / 2) * half_w,
+                                  (size_t)half_h * half_w * sizeof(float),
+                                  bands[dest] + (size_t)skip_top * bw,
+                                  (size_t)bh * bw * sizeof(float),
+                                  (size_t)keep * half_w * sizeof(float), 64,
+                                  cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+                return abort_offload(false);
+        }
+        h = half_h;
+        w = half_w;
+        if (!tae_layers(net, next, net->count, h, w, buf, columns, weights, tile)) return 0;
         if (cudaMemcpyAsync(output, buf[last->b], (size_t)last->out * h * w * sizeof(float),
                             cudaMemcpyDeviceToHost, stream) != cudaSuccess) return abort_offload(false);
     } else {
+        if (!upload_f32(base, input, (size_t)h * w * net->ops[0].in * sizeof(float)))
+            return abort_offload(false);
+        // Keep group normalization and all lower resolutions full-frame.
+        int stop = net->count;
+        while (stop && net->ops[stop-1].kind != TAE_UP) --stop;
+        if (!stop) return abort_offload(false);
+        --stop;
+        if (!tae_layers(net, 0, stop, h, w, buf, columns, weights, tile)) return 0;
         const int source = net->ops[stop].a;
         float *bands[] = {base + 3*plane, base + 3*plane + band, base + 3*plane + 2*band};
         const int height = 2*h, width = 2*w;
@@ -1078,9 +1128,9 @@ int iris_cuda_offload_taef2(const iris_taef2 *net, const float *input, float *ou
         w = width;
     }
     if (cudaStreamSynchronize(stream) != cudaSuccess) return abort_offload(false);
-    if (iris_verbose) fprintf(stderr, "CUDA offload: TAEF2 %dx%d %s\n",
+    if (iris_verbose) fprintf(stderr, "CUDA offload: TAEF2 %dx%d %s%s\n",
                               net->encoder ? w*8 : w, net->encoder ? h*8 : h,
-                              net->encoder ? "encode" : split ? "decode in strips" : "decode");
+                              net->encoder ? "encode" : "decode", split ? " in strips" : "");
     return 1;
 }
 
@@ -1202,14 +1252,14 @@ __global__ static void transpose_weight_rows(Dest *dst, const Src *src, int in,
 
 // Stream whole BF16 rows into the existing packed buffer and widen directly
 // into the layout used by SGEMM NN. Only the measured Klein 4B shapes opt in.
-static int project_single_bf16(float *out, const float *input, const uint16_t *src,
+static int project_bf16_device(float *out, const float *input, const uint16_t *src,
                                int rows, int in, int channels, float *weights, size_t packed_bytes) {
     const size_t count = (size_t)in * channels;
     auto *packed = (uint16_t *)((char *)weights + align_bytes(count * sizeof(float)));
     int chunk = 0;
     if (transposed_bf16.enabled && rows >= 768) {
-        if (in == 3072 && channels == 27648) chunk = 3072;
-        if (in == 12288 && channels == 3072) chunk = 1024;
+        if (in == 3072 && (channels == 27648 || channels == 9216)) chunk = 3072;
+        if ((in == 12288 || in == 9216) && channels == 3072) chunk = 1024;
     }
     const size_t bytes = (size_t)chunk * in * sizeof(uint16_t);
     if (chunk && bytes <= packed_bytes) {
@@ -1563,7 +1613,7 @@ int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *b
         }
     } else {
         float *weights = (float *)(scratch + matrix_bytes);
-        if (!project_single_bf16(fused, input, block->input_bf16, seq, hidden, fused_width,
+        if (!project_bf16_device(fused, input, block->input_bf16, seq, hidden, fused_width,
                                  weights, input_packed_bytes))
             return abort_offload(true);
     }
@@ -1586,7 +1636,7 @@ int iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *b
         output_device = (const float *)last.accum;
     } else {
         float *weights = (float *)(scratch + matrix_bytes);
-        if (!project_single_bf16((float *)scratch, combined, block->output_bf16, seq, combined_width,
+        if (!project_bf16_device((float *)scratch, combined, block->output_bf16, seq, combined_width,
                                  hidden, weights, output_packed_bytes))
             return abort_offload(true);
     }
@@ -1654,16 +1704,15 @@ static int double_project_f32(float *out, const float *input, const uint16_t *bf
                               const iris_int8_matrix_t *matrix = nullptr) {
     const size_t count = (size_t)in * channels;
     float *weights = (float *)scratch;
-    float *scales = weights + count;
     if (matrix && matrix->weights) {
+        float *scales = weights + count;
         if (!upload_f32(scales, matrix->scales, channels * sizeof(float)) ||
             !upload_weights(weights, scales + channels, matrix->weights, count,
                             capped_staging_bytes(count), scales, in)) return 0;
-    } else if (!upload_weights(weights, scales, bf16, count,
-                               capped_staging_bytes(count * sizeof(uint16_t)))) {
-        return 0;
+        return project_f32(out, input, weights, rows, in, channels);
     }
-    return project_f32(out, input, weights, rows, in, channels);
+    return project_bf16_device(out, input, bf16, rows, in, channels, weights,
+                               capped_staging_bytes(count * sizeof(uint16_t)));
 }
 
 __global__ static void double_swiglu_f32(float *gate, const float *up, size_t count) {
@@ -1769,7 +1818,7 @@ int iris_cuda_offload_double_block(float *host_result, const iris_cuda_double_st
     const size_t max_bf16_count = !int8_mlp && mlp_weights > attention_weights ? mlp_weights : attention_weights;
     const size_t bf16_bytes = max_bf16_count * sizeof(uint16_t);
     const size_t packed_bytes = capped_staging_bytes(bf16_bytes);
-    size_t projection_bytes = max_bf16_count * sizeof(float) + packed_bytes;
+    size_t projection_bytes = align_bytes(max_bf16_count * sizeof(float)) + packed_bytes;
     // The INT8 upload shares the BF16 scratch and also needs one scale per row.
     const size_t int8_attention_bytes = (attention_weights + hidden) * sizeof(float) +
                                         capped_staging_bytes(attention_weights);
