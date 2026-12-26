@@ -24,6 +24,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
   - [Progressive preset integration](#progressive-preset-integration)
   - [Choosing a progressive finish](#choosing-a-progressive-finish)
   - [Rectangular generation and high-resolution edits](#rectangular-generation-and-high-resolution-edits)
+  - [Full-size CUDA reference trial](#full-size-cuda-reference-trial)
 - [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
   - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
   - [Lanczos color with x2plus detail](#lanczos-color-with-x2plus-detail)
@@ -900,6 +901,58 @@ full-resolution references or crossed the 9,728-token tuning threshold.
 
 Logs, commands, telemetry and outputs are in
 `~/iris-lite-laptop/hires-check.CWPsxI` on WSL.
+
+### Full-size CUDA reference trial
+
+On 2026-12-26 a scratch hybrid build repeated the [sweater edit](#rectangular-generation-and-high-resolution-edits)
+on the MX330. The saved control and new run used the same 1024 café PNG,
+prompt, seed 2731, Quality checkpoint, four Refined steps, TAEF2 for both
+directions and four OpenBLAS threads. Both included fresh text encoding
+with a warm transformer file. Only the reference resolution changed.
+
+The trial allowed the unscaled input for compact Quality when the
+adaptive CUDA workspace, tiled long attention, joint attention and
+single-block chain were available. It capped the estimate at 9,728
+tokens and checked available workspace at 160 KiB per token, a rounded
+estimate for the chunked INT8 path. Reserving 512 text rows gave
+8,704 tokens and a 1,360 MiB budget check. Actual conditioning used
+128 rows. The target still grew from 512 to 1024 while the reference
+kept its encoded size throughout.
+
+| Metric | Standard, 720 reference | Trial, 1024 reference |
+|---|---:|---:|
+| Combined tokens, first two / last two steps | 3,177 / 6,249 | 5,248 / 8,320 |
+| TAEF2 reference encoding | 0.7 s | 1.4 s |
+| Denoising | 115.10 s | 194.44 s |
+| Wall time | 125.92 s | 206.16 s |
+| Peak RSS | 4.36 GiB | 4.45 GiB |
+| CUDA workspace | 952.0 MiB | 1,267.5 MiB |
+| Sampled peak VRAM | 1,001 MiB | 1,315 MiB |
+
+Both runs used CUDA for all 100 attention calls, 20 double blocks
+and four single-block chains. Both encoded text in 7.2 s, stayed on
+AC with no WSL swap I/O and had a median active GPU clock of 1,708 MHz.
+The extra reference tokens were present at every denoising step.
+The first two steps alone grew from 30.08 to 64.22 s.
+
+Both edits turned the sweater burgundy. Relative to the source, the
+full reference held the glasses and smile more closely but increased
+warmth and contrast. Mean absolute RGB error on a 0–255 scale fell
+from 18.77 to 14.14 around the glasses and 20.42 to 15.47 around
+the smile. It rose from 6.25 to 6.43 on the window and 9.19 to
+10.72 on the background patron. Cosine similarity of the source and
+edited luma gradients rose from 0.38 to 0.95 around the glasses and
+0.56 to 0.90 around the smile. These fixed-crop checks measure local
+alignment and color changes. They cannot establish general identity
+preservation from one seed.
+
+The scratch sizing check retained the existing resize when the tuned
+path was disabled, the workspace cap was fixed at 640 MiB, or two
+1024 references exceeded the trial budget. No two-reference image
+was generated in this trial. Keep the existing default given the 64%
+increase in wall time. Check small lettering before considering an
+optional full-reference mode. Scripts, metrics, logs and PNG are in
+`~/iris-lite-laptop/ref-budget.4eRo6d`.
 
 ## Final image upscaling on the MX330
 

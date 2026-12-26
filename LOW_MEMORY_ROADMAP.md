@@ -57,7 +57,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
-- **High-resolution reference fidelity.** The [1024 edit checks](docs/mx330-baseline-and-setup.md#rectangular-generation-and-high-resolution-edits) exposed a dense attention limit on hybrid CUDA. Test a reference budget based on tiled workspace. Compare identity, lettering, runtime and memory against today's resizing with one reference first. Keep safe limits for other backends and fallback paths.
+- **High-resolution reference fidelity.** The [full-size CUDA trial](docs/mx330-baseline-and-setup.md#full-size-cuda-reference-trial) preserved facial geometry more closely in one 1024 edit but raised wall time from 126 to 206 s and peak VRAM from 1,001 to 1,315 MiB. Keep the existing default. Test small lettering before deciding whether to offer full references as an option. Retain safe limits for other backends and fallback paths.
 
 ### Planned
 
