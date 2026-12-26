@@ -82,21 +82,33 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 ## Current MX330 baseline snapshot
 
 End-to-end 512×512, 4 OpenBLAS threads, GeForce MX330 (2 GiB VRAM, WSL2).
-Compact runs use TAEF2; pre-compact runs use the original VAE.
+Fresh wall time includes prompt encoding. The [paired Quality runs](docs/encoder-and-vae.md#portrait-and-multi-reference-coverage)
+used TAEF2 on `482f55c`. Ranges cover different scenes. The portrait
+RSS ranges cover all three portraits at each context setting.
+
+| Model / configuration | Steps | Fresh wall time | Peak RSS | Sampled peak VRAM |
+| --- | ---: | ---: | ---: | ---: |
+| Quality, two short portraits (auto, 128 rows) | 4 | 23.22–23.68 s | 4.16–4.17 GiB | 363 MiB |
+| Same portraits (512 rows) | 4 | 32.83–32.97 s | 4.20 GiB | 439 MiB |
+| Quality, 202-token portrait (auto, 256 rows) | 4 | 29.93 s | 4.16–4.17 GiB | 387 MiB |
+| Same portrait (512 rows) | 4 | 35.00 s | 4.20 GiB | 439 MiB |
+| Quality, two edits with two references each (auto, 128 rows) | 4 | 67.23–69.03 s | 4.24 GiB | 777 MiB |
+| Same edits (512 rows) | 4 | 82.42–82.71 s | 4.27 GiB | 853 MiB |
+
+Earlier 512×512 measurements used different prompts and builds. Fast
+and two-step Quality used TAEF2. The BF16 row predates layout tuning.
 
 | Model / configuration | Steps | Fresh wall time | Peak RSS | Sampled peak VRAM |
 | --- | ---: | ---: | ---: | ---: |
 | Fast (compact INT8 RDM) | 1 | 11.24 s (median, 4 prompts) | ~4.15–4.16 GiB | 345 MiB |
-| Quality (adaptive, 128 rows) | 4 | 31.71 s (railway poster) | 4.16 GiB | 363 MiB |
 | Quality (512 rows) | 2 | 25.49 s (median, 4 prompts) | ~4.19 GiB | 439 MiB |
-| Quality (512 rows) | 4 | 42.74 s (portrait repeat) | ~4.19 GiB (4.50 GiB orig. VAE) | 439 MiB (599 MiB orig. VAE) |
 | Expanded INT8 (pre-compact, orig. VAE) | 4 | 67.66 s (2-run avg) | 7.93 GiB | 599 MiB |
 | BF16 / FP32 (pre-compact, orig. VAE) | 4 | 119.23 s (2-run avg) | 10.63 GiB | 603 MiB |
 
 Remaining limits on the MX330:
 - **GPU compute** is the main speed limit (earlier profiles measured ~24 s of GEMMs before layout tuning and 7.82 s of tiled attention before Q/K packing).
 - **Host RAM / disk I/O** is the main usability limit on low-RAM laptops; denoising now sets peak RSS (~4.2–4.5 GiB with compact INT8, excluding OS and GPU memory).
-- **VRAM (2 GiB)** is comfortably bounded at 512×512 (345–439 MiB with TAEF2, 599 MiB with original VAE). Larger images and multi-ref edits raise workspace requirements.
+- **VRAM (2 GiB)** peaked at 345–439 MiB for 512×512 text-to-image with TAEF2 and 777–853 MiB for the two-reference edits. Larger images raise workspace requirements.
 
 ## System map and terminology
 
