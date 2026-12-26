@@ -16,6 +16,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [End-to-end baseline before compact checkpoints](#end-to-end-baseline-before-compact-checkpoints)
 - [One-step Klein on the MX330](#one-step-klein-on-the-mx330)
   - [RDM prompt and resolution checks](#rdm-prompt-and-resolution-checks)
+  - [Fast geometry at three resolutions](#fast-geometry-at-three-resolutions)
 - [Native Quality generation at 512, 768 and 1024](#native-quality-generation-at-512-768-and-1024)
 - [Original BF16 and Quality at 1280](#original-bf16-and-quality-at-1280)
 - [Progressive resolution with Quality](#progressive-resolution-with-quality)
@@ -25,11 +26,13 @@ This document records the laptop test environment, standalone microbenchmarks, n
   - [Choosing a progressive finish](#choosing-a-progressive-finish)
   - [Rectangular generation and high-resolution edits](#rectangular-generation-and-high-resolution-edits)
   - [Full-size CUDA reference trial](#full-size-cuda-reference-trial)
+  - [Station lettering at step two](#station-lettering-at-step-two)
 - [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
   - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
   - [Lanczos color with x2plus detail](#lanczos-color-with-x2plus-detail)
   - [Integrated 2x upscaling](#integrated-2x-upscaling)
   - [Packing 3x3 neighborhoods on CUDA](#packing-3x3-neighborhoods-on-cuda)
+  - [Checking x2plus tile joins](#checking-x2plus-tile-joins)
 
 ---
 
@@ -579,6 +582,27 @@ Use 512×512 as the starting point for further quality checks.
 
 The same WSL experiment directory holds `eval.sh`, `mains.sh`,
 `alternate.sh`, `checktokens.sh`, the PNGs and per-run resource logs.
+
+### Fast geometry at three resolutions
+
+On 2026-12-26 the shipped Fast checkpoint repeated the tea (731) and
+violin (416) prompts above with one step, TAEF2, four OpenBLAS threads
+and saved 48-row embeddings. Tea ran in ascending size order and violin
+in descending order. Changing size changes the noise even at a fixed seed.
+
+| Square side | Tea wall | Violin wall | Sampled peak VRAM | What changed |
+|---|---:|---:|---:|---|
+| 384 | 6.62 s | 8.46 s | 255 MiB | Cups overlap almost completely. Hands and bow cross the violin incorrectly. |
+| 512 | 9.85 s | 9.84 s | 345 MiB | Two clear cups but no spout. The violinist has three hands. |
+| 768 | 15.93 s | 14.57 s | 605 MiB | Two cups and a spout but a malformed handle. The violinist has extra bow-like lines and misplaced hands. |
+
+Keep 512 as the default. Consider 384 for rough previews and 768
+for detail when geometry is easy to check. All six runs kept the five
+double blocks and single-block chain on CUDA. Median active GPU clocks
+were 1708–1721 MHz on AC with no WSL swap I/O. These are single-run
+visual checks. Windows CPU load reached 67% in a spot check and the
+384 violin GPU samples had a 1.21 s gap. Avoid inferring precise speed
+ratios. Logs, images and `fast.sh` are in `~/iris-lite-laptop/quick-check.V3Fd5r`.
 
 ## Native Quality generation at 512, 768 and 1024
 
@@ -1239,3 +1263,24 @@ times. The transformer does not use this kernel. The weight-free
 `make test-cuda-conv` checks all nine taps across channels, padding,
 partial tiles and both strides. Logs, profiles and comparisons are in
 `~/iris-lite-laptop/x2plus-profile.mx5Rph`.
+
+### Checking x2plus tile joins
+
+On 2026-12-26 the hybrid CUDA build upscaled a 768×768 crop of
+`station-22.png` (origin 128, 88) to 1536×1536 with `--upscale quality`.
+The default used one tile. Setting `IRIS_CUDA_OFFLOAD_MIB=320` selected
+a 640 px limit and four 384 px cores with 128 px of context at each
+internal edge. Both joins crossed the VERONA sign.
+
+| Tiles | CUDA workspace | Sampled peak VRAM | Wall time |
+|---|---:|---:|---:|
+| One | 378.7 MiB | 427 MiB | 16.81 s |
+| Four | 290.7 MiB | 339 MiB | 29.29 s |
+
+Only 14,568 of 2,359,296 output pixels differed (0.62%). The largest
+channel difference was 1 on a 0–255 scale. Mean absolute RGB error was
+0.0062 overall, 0.0497 in the 32-row band centered on the horizontal
+join and 0.0318 in the corresponding vertical band. No seam was visible.
+Keep the current overlap. This checks one image and one workspace cap.
+Timing is indicative only, with a 1.08 s gap in the tiled GPU samples.
+See `~/iris-lite-laptop/quick-check.V3Fd5r/seams.py` and adjacent logs.
