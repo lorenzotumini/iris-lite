@@ -950,9 +950,36 @@ The scratch sizing check retained the existing resize when the tuned
 path was disabled, the workspace cap was fixed at 640 MiB, or two
 1024 references exceeded the trial budget. No two-reference image
 was generated in this trial. Keep the existing default given the 64%
-increase in wall time. Check small lettering before considering an
-optional full-reference mode. Scripts, metrics, logs and PNG are in
+increase in wall time. Scripts, metrics, logs and PNG are in
 `~/iris-lite-laptop/ref-budget.4eRo6d`.
+
+### Station lettering at step two
+
+On 2026-12-26 the same scratch build edited a 1024 station image with
+Quality, TAEF2, seed 6083 and 128 text rows. Both runs requested 1024
+with `--progressive preview` and saved the 512 prediction after step two.
+The prompt was “Change only the green wooden shutters to deep red. Keep
+the station facade, lettering, clock, textures, lighting and framing
+unchanged.” The sign text was absent from the prompt.
+
+| Reference | Text encoding | Denoising start to preview decode start | Wall time | Sampled peak VRAM |
+|---|---:|---:|---:|---:|
+| Standard 720 | 7.0 s | 30.52 s | 39.38 s | 771 MiB |
+| Trial 1024 | 3.6 s | 64.78 s | 71.66 s | 847 MiB |
+
+Both runs kept all 50 attention calls, 10 double blocks and two
+single-block chains on CUDA with no WSL swap activity. The trial
+initialized CUDA during the budget check, before the text timer.
+Compare the denoising intervals separately from startup.
+
+Both previews turned the shutters red and kept VERONA readable. Neither
+clearly preserved the clock numerals better. Against the source reduced
+to 512 with Lanczos, mean absolute RGB error rose from 31.28 to 37.22
+on the sign and 36.43 to 46.15 on the clock (0–255 scale). Small shifts
+affect these fixed crops. The preview gives no clear reason to spend
+twice as long denoising for lettering. The last two steps were skipped,
+so final 1024 detail remains untested on this example. See `lettering.sh`
+and `lettering_metrics.py` in the same trial directory.
 
 ## Final image upscaling on the MX330
 

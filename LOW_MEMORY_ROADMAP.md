@@ -57,7 +57,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
-- **High-resolution reference fidelity.** The [full-size CUDA trial](docs/mx330-baseline-and-setup.md#full-size-cuda-reference-trial) preserved facial geometry more closely in one 1024 edit but raised wall time from 126 to 206 s and peak VRAM from 1,001 to 1,315 MiB. Keep the existing default. Test small lettering before deciding whether to offer full references as an option. Retain safe limits for other backends and fallback paths.
+- **High-resolution reference fidelity.** Keep the existing reference limit. The [full-size CUDA trial](docs/mx330-baseline-and-setup.md#full-size-cuda-reference-trial) preserved facial geometry more closely in one 1024 edit but raised wall time from 126 to 206 s. The [station previews](docs/mx330-baseline-and-setup.md#station-lettering-at-step-two) showed no clear lettering gain. Before offering an opt-in mode, check whether a finished edit preserves small text better on an example where standard sizing loses it.
 
 ### Planned
 
