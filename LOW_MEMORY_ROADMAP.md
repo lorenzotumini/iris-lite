@@ -57,16 +57,13 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 - **Upscaling.** [Four x2plus tiles versus one](docs/mx330-baseline-and-setup.md#checking-x2plus-tile-joins) on a station sign differed by at most 1/255 per channel, with no visible seam. Keep the current overlap. [GFPGAN](docs/mx330-baseline-and-setup.md#face-restoration-with-gfpgan) remains experimental given the changes to facial features.
 - **Fast resolution.** Keep 512×512 as the default. In the [tea and violin checks](docs/mx330-baseline-and-setup.md#fast-geometry-at-three-resolutions), 384 lost object separation and 768 still had geometry errors.
+- **High-resolution reference fidelity.** Keep the existing reference limit. Both the [1024 sweater edit](docs/mx330-baseline-and-setup.md#full-size-cuda-reference-trial) (`125.92 → 206.16 s`) and the [finished 1024 station edit](docs/mx330-baseline-and-setup.md#station-lettering-at-step-two) (`117.56 → 202.73 s`, `1,001 → 1,315 MiB` VRAM) showed tighter local alignment with a full 1024 reference, while standard 720 sizing already kept `VERONA` and the clock Roman numerals readable.
+- **High-resolution presets & CPU TAEF2.** On a [rectangular 1024×768 café scene](docs/mx330-baseline-and-setup.md#rectangular-1024x768-preset-comparison) with saved text, `512×384 + x2plus` (`32.49 s`, `311 MiB`) and `Balanced` (`38.23 s`) inherited half-res framing and lettering errors, `Refined` (`54.99 s`) repaired the lettering cleanly while saving 20 s over `Native` (`74.93 s`), and only `Native` kept full-res global composition. Outside hybrid CUDA (`IRIS_CUDA_VAE=0`, 4 OpenBLAS threads), [CPU TAEF2](docs/encoder-and-vae.md#taef2-on-cpu-openblas) cut 512×512 encode 3.5× (`29.19 → 8.23 s`) and decode 4.7× (`40.82 → 8.68 s`) while halving RSS (`2.00–2.39 → 0.95 GiB`).
 
 ## Performance roadmap
 
 ### Next
 
-- **High-resolution reference fidelity.** Keep the existing reference limit. The [full-size CUDA trial](docs/mx330-baseline-and-setup.md#full-size-cuda-reference-trial) preserved facial geometry more closely in one 1024 edit but raised wall time from 126 to 206 s. The [station previews](docs/mx330-baseline-and-setup.md#station-lettering-at-step-two) showed no clear lettering gain. Before offering an opt-in mode, check whether a finished edit preserves small text better on an example where standard sizing loses it.
-
-### Planned
-
-- **High-resolution coverage.** Broaden the rectangular and progressive comparisons only where the choice of preset affects the result. Measure TAEF2 acceleration outside the hybrid build.
 - **Compact weights on the device backend.** The current `make cuda` transformer and Qwen3 paths bypass device execution for compact INT8 weights. Implement and measure compact streaming and residency separately from the hybrid backend. Profile uploads, partial retention, prefetch and host memory cost. Compare first and repeated generations, including high-resolution VAE decode and transformer eviction.
 
 ### Research backlog

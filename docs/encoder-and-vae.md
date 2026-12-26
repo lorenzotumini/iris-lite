@@ -16,6 +16,7 @@ This document covers Qwen3 prompt encoding, text conditioning, reference encodin
   - [Detail and two-step preview checks](#detail-and-two-step-preview-checks)
   - [TAEF2 integration](#taef2-integration)
   - [TAEF2 decoding in strips](#taef2-decoding-in-strips)
+  - [TAEF2 on CPU (OpenBLAS)](#taef2-on-cpu-openblas)
 - [Predicted previews during four-step Quality sampling](#predicted-previews-during-four-step-quality-sampling)
   - [Prediction integration](#prediction-integration)
 - [Reference caching and the TAEF2 encoder](#reference-caching-and-the-taef2-encoder)
@@ -637,6 +638,19 @@ adaptive strips):
 | 1072×1040 | 830.7 MiB | 328.2 MiB | 2.05 s | 1.72 s | `1.31e-6` |
 | 1280×1280 | 1,214.1 MiB | 445.4 MiB | 2.37 s | 2.53 s | `0` (exact) |
 | 1536×1536 | — | 603.6 MiB | — | 3.77 s | — |
+
+### TAEF2 on CPU (OpenBLAS)
+
+On 2026-12-26 we measured TAEF2 versus the original VAE outside the hybrid
+CUDA path (`IRIS_CUDA_VAE=0`, four OpenBLAS threads on the laptop CPU) on
+synthetic 512×512 and 1024×1024 inputs (`~/iris-lite-laptop/hires-finish.lDqB9Z`):
+
+| Operation (CPU OpenBLAS, 4 threads) | Original VAE | TAEF2 | Speedup | Original / TAEF2 RSS |
+|---|---:|---:|---:|---:|
+| 512×512 encode | 29.19 s | 8.23 s | 3.5× | 2.00 / 0.95 GiB |
+| 512×512 decode | 40.82 s | 8.68 s | 4.7× | 2.39 / 0.95 GiB |
+| 1024×1024 encode | — | 16.22 s | — | — / 1.97 GiB |
+| 1024×1024 decode | — | 19.37 s | — | — / 1.96 GiB |
 
 ---
 

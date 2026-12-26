@@ -1005,6 +1005,39 @@ twice as long denoising for lettering. The last two steps were skipped,
 so final 1024 detail remains untested on this example. See `lettering.sh`
 and `lettering_metrics.py` in the same trial directory.
 
+**Finished 1024 edit.** On 2026-12-26 we completed all four Refined steps
+(`512 → 512 → 1024 → 1024`) on the same `station-22.png`, prompt and seed
+(`6083`) using the same trial binary (`TRIAL_ORIGINAL=1` for 720 vs.
+full 1024, where TAEF2 encoded the 1024 reference in strips):
+
+| Reference | Denoising | Wall time | Peak RSS | CUDA workspace | Sampled VRAM | VERONA / clock MAE vs. source |
+|---|---:|---:|---:|---:|---:|---:|
+| Standard 720 | 110.42 s | 117.56 s | 4.36 GiB | 952.0 MiB | 1,001 MiB | 12.42 / 23.99 |
+| Trial 1024 | 193.89 s | 202.73 s | 4.45 GiB | 1,267.5 MiB | 1,315 MiB | 5.81 / 14.89 |
+
+Both finished outputs kept `VERONA` crisp and all clock Roman numerals
+readable; the 1024 reference held fine clock tick marks and sign alignment
+closer, at +85.17 s (+72%) wall time and +314 MiB sampled VRAM. Keep the
+existing reference resizing limit rather than adding an opt-in full-reference
+mode.
+
+### Rectangular 1024×768 preset comparison
+
+On 2026-12-26 we compared all four high-resolution paths on a rectangular
+1024×768 café scene with face, hands and chalkboard lettering (`FRESH ROAST
+DAILY`, seed `7201`, shared saved 128-row Quality embedding, TAEF2, four
+OpenBLAS threads, AC power, zero swap):
+
+| Path | Steps / schedule | Denoising | Wall | Peak RSS | CUDA workspace | Sampled VRAM | Visual summary |
+|---|---|---:|---:|---:|---:|---:|---|
+| 512×384 + `--upscale quality` | 4 + x2plus | 24.69 s | 32.49 s | 4.13 GiB | 262.3 MiB | 311 MiB | Lowest VRAM; inherited half-res headless framing and misspelled `DALY`. |
+| `--progressive balanced` | 4 (`512→512→768→1024`) | 35.67 s | 38.23 s | 4.25 GiB | 728.0 MiB | 777 MiB | Sharper hands and pitcher; lettering still garbled (`ROASᵀ` / `DIALY`). |
+| `--progressive refined` | 4 (`512→512→1024→1024`) | 51.22 s | 54.99 s | 4.22 GiB | 728.0 MiB | 777 MiB | Two full-res passes fixed spelling cleanly (`FRESH ROAST DAILY`), saving 20 s vs. native; kept half-res framing. |
+| Native 1024×768 | 4 | 71.57 s | 74.93 s | 4.22 GiB | 728.0 MiB | 777 MiB | Only path with full-res global composition (included roaster's face and chalkboard behind him). |
+
+Logs, zoomed station crops (`station-crops.png`) and PNGs are in
+`~/iris-lite-laptop/hires-finish.lDqB9Z` on WSL.
+
 ## Final image upscaling on the MX330
 
 On 2026-12-24, a standalone experiment enlarged finished RGB images
