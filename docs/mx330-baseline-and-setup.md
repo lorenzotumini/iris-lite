@@ -23,6 +23,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
   - [Native 1024 controls for the mug portrait](#native-1024-controls-for-the-mug-portrait)
   - [Progressive preset integration](#progressive-preset-integration)
   - [Choosing a progressive finish](#choosing-a-progressive-finish)
+  - [Rectangular generation and high-resolution edits](#rectangular-generation-and-high-resolution-edits)
 - [Final image upscaling on the MX330](#final-image-upscaling-on-the-mx330)
   - [Face restoration with GFPGAN](#face-restoration-with-gfpgan)
   - [Lanczos color with x2plus detail](#lanczos-color-with-x2plus-detail)
@@ -855,6 +856,50 @@ compared both finishes with zero, one and two references. The 1024
 image comparisons above used text only.
 
 Logs and checks are in `~/iris-lite-laptop/progressive-preview.qMPiQF`.
+
+### Rectangular generation and high-resolution edits
+
+On 2026-12-26 the MX330 ran four spot checks on AC with four OpenBLAS
+threads and the hybrid CUDA build. Each generation used Quality, four
+steps, TAEF2, fresh prompt encoding (128 rows) and a warmed transformer
+file. Wall time includes PNG I/O. The standalone x2plus run used the
+saved Refined café portrait from the [preset comparison](#progressive-preset-integration).
+
+| Workflow | Output | Denoising | Wall | Peak workspace | Sampled VRAM |
+|---|---|---:|---:|---:|---:|
+| Balanced conservatory portrait, seed 5101 | 768×1024 | 31.82 s | 41.92 s | 728 MiB | 777 MiB |
+| Refined sweater edit, seed 2731 | 1024×1024 | 115.10 s | 125.92 s | 952 MiB | 1,001 MiB |
+| Balanced café portrait + station, seed 6083 | 1024×1024 | 99.67 s | 108.39 s | 986.8 MiB | 1,035 MiB |
+| x2plus on the 1024 café portrait | 2048×2048 | — | 29.43 s | 602.7 MiB | 651 MiB |
+
+All three generations kept all four single-block chains and all 20
+double blocks on CUDA. WSL recorded no swap I/O. GPU sampling used a
+200 ms interval, with gaps up to 240 ms and temperatures up to 73 °C.
+The edits used different prompts and schedules, so their times cannot
+isolate the cost of adding a second reference.
+
+The rectangular target progressed from 384×512 to 576×768 to 768×1024.
+The face, curls and jacket looked natural. The sweater turned burgundy
+as requested. The glasses, smile and framing remained recognizable,
+though the skin looked warmer and the background patron changed.
+The combined edit retained the arch, green shutters and readable
+VERONA sign. The man kept his glasses and smile but gained a shirt
+collar and appeared under much stronger sunlight.
+The 2048 upscale preserved the framing and ran in one input tile, so
+this does not test seams between tiles.
+
+**Reference resizing.** Both edit paths call `fit_refs_for_attention`
+in [iris.c](../iris.c) before encoding. The check estimates the memory
+for a dense FP32 attention matrix across 24 heads, reserves 512 text
+positions and applies a 4 GiB limit inherited from Metal. This also
+affects hybrid CUDA even though its attention is tiled. The single
+1024 reference was encoded at 720×720. The two 1024 references were
+each encoded at 512×512. With the actual 128 text rows the final calls
+therefore used 6,249 and 6,272 tokens respectively. Neither run tested
+full-resolution references or crossed the 9,728-token tuning threshold.
+
+Logs, commands, telemetry and outputs are in
+`~/iris-lite-laptop/hires-check.CWPsxI` on WSL.
 
 ## Final image upscaling on the MX330
 

@@ -57,10 +57,11 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ### Next
 
-- **High-resolution generation.** Compare both progressive presets with native generation and x2plus on more seeds and rectangular images. Check faces, hands, lettering, reference fidelity and multi-reference memory use. Measure TAEF2 acceleration outside the hybrid build.
+- **High-resolution reference fidelity.** The [1024 edit checks](docs/mx330-baseline-and-setup.md#rectangular-generation-and-high-resolution-edits) exposed a dense attention limit on hybrid CUDA. Test a reference budget based on tiled workspace. Compare identity, lettering, runtime and memory against today's resizing with one reference first. Keep safe limits for other backends and fallback paths.
 
 ### Planned
 
+- **High-resolution coverage.** Broaden the rectangular and progressive comparisons only where the choice of preset affects the result. Measure TAEF2 acceleration outside the hybrid build.
 - **Upscaling coverage.** Check tile joins on larger inputs, especially text and regular patterns under tight memory limits. Keep [GFPGAN](docs/mx330-baseline-and-setup.md#face-restoration-with-gfpgan) experimental given the changes to facial features.
 - **Fast resolution coverage.** Broaden the [384×384 and 768×768 checks](docs/mx330-baseline-and-setup.md#rdm-prompt-and-resolution-checks) before recommending those sizes. Check hands and object geometry.
 - **Compact weights on the device backend.** The current `make cuda` transformer and Qwen3 paths bypass device execution for compact INT8 weights. Implement and measure compact streaming and residency separately from the hybrid backend. Profile uploads, partial retention, prefetch and host memory cost. Compare first and repeated generations, including high-resolution VAE decode and transformer eviction.
