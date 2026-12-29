@@ -106,6 +106,12 @@ typedef struct iris_transformer_flux3 {
 
     /* Device copy of the model (GPU path), NULL when running on the CPU */
     struct f3_dev *dev;
+#ifdef IRIS_DEV
+    int dev_failed;
+#endif
+#ifdef IRIS_CUDA_UNIFIED
+    unsigned int cuda_mode_gen;
+#endif
 
     /* CPU work memory, grown on demand */
     float *wbuf;            /* f32 copy of the current weight matrix */
@@ -576,6 +582,7 @@ static void dev_free(iris_transformer_flux3_t *tf) {
 /* Upload the model to the device. Returns 0 (leaving tf->dev NULL) if the
  * device runs out of memory, so the CPU path is used instead. */
 static int dev_load(iris_transformer_flux3_t *tf) {
+    iris_dev_clear_error();
     struct f3_dev *d = calloc(1, sizeof(*d));
     if (!d) return 0;
     tf->dev = d;
@@ -621,12 +628,12 @@ static int dev_load(iris_transformer_flux3_t *tf) {
     d->vec_bf16 = ok ? iris_dev_alloc(vl.total * sizeof(uint16_t)) : NULL;
     ok &= d->vec && d->vec_bf16;
 
-    if (!ok) {
-        fprintf(stderr, "FLUX.3: not enough GPU memory, using the CPU\n");
+    if (ok) iris_dev_sync();
+    if (!ok || !iris_dev_ok()) {
+        fprintf(stderr, "FLUX.3: GPU weight upload failed, using the CPU\n");
         dev_free(tf);
         return 0;
     }
-    iris_dev_sync();
     return 1;
 }
 
@@ -731,6 +738,7 @@ static float *forward_dev(iris_transformer_flux3_t *tf,
         fprintf(stderr, "FLUX.3: GPU allocation failed for %d tokens\n", total);
         return NULL;
     }
+    iris_dev_clear_error();
     f3_vec_layout_t vl = vec_layout(tf);
 
     /* 1. Timestep embeddings (image at t, text and references at 0), plus
@@ -831,6 +839,10 @@ static float *forward_dev(iris_transformer_flux3_t *tf,
     iris_dev_linear_f32(d->out, d->norm, d->proj_out, img_seq, dim, tf->in_channels);
     float *vel_tokens = malloc((size_t)img_seq * tf->in_channels * sizeof(float));
     iris_dev_download(vel_tokens, d->out, (size_t)img_seq * tf->in_channels * sizeof(float));
+    if (!iris_dev_ok()) {
+        free(vel_tokens);
+        goto fail_weights;
+    }
 
     float *out = malloc((size_t)tf->in_channels * img_seq * sizeof(float));
     for (int s = 0; s < img_seq; s++)
@@ -866,9 +878,25 @@ float *iris_transformer_forward_flux3(iris_transformer_flux3_t *tf,
                                       const int *ref_w, int num_refs,
                                       float t, float t_target) {
 #ifdef IRIS_DEV
-    if (tf->dev)
-        return forward_dev(tf, img, img_h, img_w, txt, txt_seq, refs, ref_h, ref_w,
-                           num_refs, t, t_target);
+#ifdef IRIS_CUDA_UNIFIED
+    unsigned int gen = iris_cuda_mode_generation();
+    if (tf->cuda_mode_gen != gen) {
+        tf->cuda_mode_gen = gen;
+        tf->dev_failed = 0;
+        if (tf->dev) dev_free(tf);
+    }
+#endif
+    if (iris_dev_available()) {
+        if (!tf->dev && !tf->dev_failed && !dev_load(tf)) tf->dev_failed = 1;
+        if (tf->dev) {
+            float *out = forward_dev(tf, img, img_h, img_w, txt, txt_seq, refs, ref_h, ref_w,
+                                     num_refs, t, t_target);
+            if (out) return out;
+            tf->dev_failed = 1;
+        }
+    } else if (tf->dev) {
+        dev_free(tf);
+    }
 #endif
     int dim = tf->dim;
     int img_seq = img_h * img_w;
@@ -1190,7 +1218,10 @@ iris_transformer_flux3_t *iris_transformer_load_flux3(const char *model_dir) {
     }
 
 #ifdef IRIS_DEV
-    if (iris_dev_available()) dev_load(tf);
+#ifdef IRIS_CUDA_UNIFIED
+    tf->cuda_mode_gen = iris_cuda_mode_generation();
+#endif
+    if (iris_dev_available() && !dev_load(tf)) tf->dev_failed = 1;
 #endif
     if (iris_verbose)
         fprintf(stderr, "  FLUX.3 transformer: dim=%d heads=%d blocks=%dx3+%d mlp=%d%s%s\n",

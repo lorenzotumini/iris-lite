@@ -121,15 +121,29 @@ void iris_taef2_free(iris_taef2 *net) {
     free(net);
 }
 
-static int run_network(const iris_taef2 *net, const float *input, float *output, int h, int w) {
+static int run_network_with_retry(const iris_taef2 *net, const float *input, float *output,
+                                  int h, int w, int (*release_memory)(void *), void *opaque) {
 #ifdef IRIS_CUDA_UNIFIED
     if (iris_dev_available()) {
         if (iris_cuda_device_taef2(net, input, output, h, w)) return 1;
+        const char *enabled = getenv("IRIS_CUDA_VAE");
+        if ((!enabled || strcmp(enabled, "0") != 0) && release_memory && release_memory(opaque) &&
+            iris_cuda_device_taef2(net, input, output, h, w))
+            return 1;
     } else if (iris_cuda_offload_taef2(net, input, output, h, w)) return 1;
 #elif defined(USE_CUDA_TAEF2)
     if (iris_cuda_device_taef2(net, input, output, h, w)) return 1;
+    const char *enabled = getenv("IRIS_CUDA_VAE");
+    if ((!enabled || strcmp(enabled, "0") != 0) && release_memory && release_memory(opaque) &&
+        iris_cuda_device_taef2(net, input, output, h, w))
+        return 1;
 #elif defined(USE_CUDA_OFFLOAD)
+    (void)release_memory;
+    (void)opaque;
     if (iris_cuda_offload_taef2(net, input, output, h, w)) return 1;
+#else
+    (void)release_memory;
+    (void)opaque;
 #endif
     size_t stride = (size_t)h * w * (net->encoder ? 1 : 64) * 64;
     float *memory = malloc(3 * stride * sizeof(float));
@@ -179,7 +193,7 @@ float *iris_taef2_encode(const iris_taef2 *net, const float *img, int h, int w,
     float *packed = NULL;
     if (!rgb || !z) goto done;
     for (size_t i = 0; i < pixels * 3; i++) rgb[i] = img[i] * 0.5f + 0.5f;
-    if (!run_network(net, rgb, z, h, w)) goto done;
+    if (!run_network_with_retry(net, rgb, z, h, w, NULL, NULL)) goto done;
     packed = malloc(latent_bytes);
     if (packed) {
         iris_patchify(packed, z, 1, 32, h/8, w/8, 2);
@@ -192,7 +206,8 @@ done:
     return packed;
 }
 
-iris_image *iris_taef2_decode(const iris_taef2 *net, const float *latent, int h, int w) {
+iris_image *iris_taef2_decode_with_retry(const iris_taef2 *net, const float *latent, int h, int w,
+                                         int (*release_memory)(void *), void *opaque) {
     if (!latent || h <= 0 || w <= 0 || h > IRIS_VAE_MAX_DIM/16 || w > IRIS_VAE_MAX_DIM/16)
         return NULL;
     int pixels = h * w * 256;
@@ -202,7 +217,7 @@ iris_image *iris_taef2_decode(const iris_taef2 *net, const float *latent, int h,
     if (!input || !rgb) goto done;
     iris_unpatchify(input, latent, 1, 32, h, w, 2);
     for (int i = 0; i < h * w * 128; i++) input[i] = 3.f * tanhf(input[i] / 3.f);
-    if (!run_network(net, input, rgb, h*2, w*2)) goto done;
+    if (!run_network_with_retry(net, input, rgb, h*2, w*2, release_memory, opaque)) goto done;
     img = iris_image_create(w*16, h*16, 3);
     if (img) {
         for (int c = 0; c < 3; c++)
@@ -213,4 +228,8 @@ done:
     free(input);
     free(rgb);
     return img;
+}
+
+iris_image *iris_taef2_decode(const iris_taef2 *net, const float *latent, int h, int w) {
+    return iris_taef2_decode_with_retry(net, latent, h, w, NULL, NULL);
 }

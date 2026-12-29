@@ -330,6 +330,26 @@ int iris_text_rows(iris_ctx *ctx);
 #define IRIS_TEXT_CONTEXT_ADAPTIVE (-1)
 int iris_set_text_context(iris_ctx *ctx, int rows);
 
+/* Select the CUDA execution mode for unified CUDA builds:
+ * "auto" (default), "device", "stream", "hybrid", or "cpu".
+ * Pass NULL to clear any override and follow IRIS_CUDA_MODE ("auto" if unset).
+ * Returns 0 on success or -1 with iris_get_error() on an invalid or unsupported mode. */
+int iris_set_cuda_mode(const char *mode);
+const char *iris_get_cuda_mode(void);
+
+/* Query the compiled backend and currently active execution path.
+ * Safe to call before loading a model (initializes the backend if needed). */
+typedef struct {
+    const char *backend;    /* Build backend: "cuda", "cuda-offload", "rocm", "mps", "blas", or "cpu" */
+    const char *device;     /* Device name (e.g. GPU model), "disabled", or "none" */
+    const char *execution;  /* Active execution path: "device", "hybrid", or "cpu" */
+    const char *cuda_mode;  /* Requested CUDA mode ("auto", "device", "stream", "hybrid", "cpu") */
+    int gpu_available;      /* 1 if a GPU execution path is currently active */
+    int compact_available;  /* 1 if the GPU device backend runs compact INT8/BF16 */
+} iris_backend_info;
+
+void iris_get_backend_info(iris_backend_info *info);
+
 /*
  * Check if model has non-commercial license (e.g., 9B model).
  */

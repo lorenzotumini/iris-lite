@@ -11,8 +11,15 @@ int main(void) {
     assert(iris_cuda_use_device(IRIS_CUDA_STREAM, 12));
     assert(!iris_cuda_use_device(IRIS_CUDA_HYBRID, 12));
     assert(!iris_cuda_use_device(IRIS_CUDA_CPU, 12));
+    assert(!strcmp(iris_cuda_mode_name(iris_cuda_parse_mode("stream")), "stream"));
+    assert(!strcmp(iris_cuda_mode_name(iris_cuda_parse_mode(NULL)), "auto"));
     setenv("IRIS_CUDA_MODE", "oops", 1);
     assert(iris_cuda_mode() == IRIS_CUDA_INVALID);
+    assert(iris_cuda_should_evict_flux(IRIS_CUDA_AUTO, 0));
+    assert(iris_cuda_should_evict_flux(IRIS_CUDA_AUTO, 5));
+    assert(!iris_cuda_should_evict_flux(IRIS_CUDA_STREAM, 0));
+    assert(!iris_cuda_should_evict_flux(IRIS_CUDA_DEVICE, 0));
+    assert(iris_cuda_should_evict_flux(IRIS_CUDA_DEVICE, 3));
 
     const size_t mib = (size_t)1 << 20;
     size_t input = 128 * 7680;

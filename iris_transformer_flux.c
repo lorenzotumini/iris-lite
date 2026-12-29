@@ -230,7 +230,9 @@ typedef struct iris_transformer_flux {
 #endif
 #ifdef IRIS_CUDA_UNIFIED
     int cuda_fallback;  /* Don't retry a failed placement on every denoising step. */
+    unsigned int cuda_mode_gen;
 #endif
+    int target_h, target_w; /* Progressive sampling peak latent size hint (0 = current step) */
 
     /* Configuration */
     int hidden_size;        /* 3072 */
@@ -548,6 +550,31 @@ static int map_shared_weight(iris_transformer_flux_t *tf, const char *name, int 
     return *bf16 || *f32;
 }
 
+/* Keep the current projections usable if any FP32 conversion fails during
+ * a mode switch. Only the FP32 buffers are owned by the transformer. */
+static int map_shared_projections(iris_transformer_flux_t *tf, int use_bf16) {
+    float *img = NULL, *txt = NULL, *out = NULL;
+    uint16_t *img_bf16 = NULL, *txt_bf16 = NULL, *out_bf16 = NULL;
+    if (!map_shared_weight(tf, "x_embedder.weight", use_bf16, &img, &img_bf16) ||
+        !map_shared_weight(tf, "context_embedder.weight", use_bf16, &txt, &txt_bf16) ||
+        !map_shared_weight(tf, "proj_out.weight", use_bf16, &out, &out_bf16)) {
+        free(img);
+        free(txt);
+        free(out);
+        return 0;
+    }
+    free(tf->img_in_weight);
+    free(tf->txt_in_weight);
+    free(tf->final_proj_weight);
+    tf->img_in_weight = img;
+    tf->img_in_weight_bf16 = img_bf16;
+    tf->txt_in_weight = txt;
+    tf->txt_in_weight_bf16 = txt_bf16;
+    tf->final_proj_weight = out;
+    tf->final_proj_weight_bf16 = out_bf16;
+    return 1;
+}
+
 /* A compact checkpoint may keep attention in the source precision.
  * Cache the INT8 views once, alongside the block's on-demand weights. */
 static int map_attention_int8(iris_int8_matrix_t *matrix, const safetensors_file_t *file,
@@ -767,14 +794,31 @@ static void free_mmap_blocks(iris_transformer_flux_t *tf) {
             free_single_block_weights(&tf->single_blocks[i]);
 }
 
+void iris_transformer_set_target_size_flux(iris_transformer_flux_t *tf, int target_h, int target_w) {
+    if (!tf) return;
+    tf->target_h = target_h;
+    tf->target_w = target_w;
+}
+
+int iris_transformer_has_dev_flux(const iris_transformer_flux_t *tf) {
+#ifdef IRIS_DEV
+    return tf && tf->dev != NULL;
+#else
+    (void)tf;
+    return 0;
+#endif
+}
+
 /* Sampling is complete. Keep the transformer and its read-only mappings
  * usable for the next image, but drop resident pages before VAE decode.
  * The kernel can keep the file data in its reclaimable page cache. */
 void iris_transformer_free_mmap_cache_flux(iris_transformer_flux_t *tf) {
-    if (!tf || !tf->use_mmap) return;
+    if (!tf) return;
+    tf->target_h = tf->target_w = 0;
 #ifdef IRIS_CUDA_UNIFIED
     tf->cuda_fallback = 0;
 #endif
+    if (!tf->use_mmap) return;
     free_mmap_blocks(tf);
 #ifdef __linux__
     for (int i = 0; i < tf->num_sf_files; i++) {
@@ -4038,7 +4082,7 @@ static int dev_load_double_flux(iris_transformer_flux_t *tf, int i) {
         int ok = dev_load_compact_stream(tf, i, 0, &b.txt_int8, b.txt_norm_q_weight, b.txt_norm_k_weight) &&
                  dev_load_compact_stream(tf, i, 1, &b.img_int8, b.img_norm_q_weight, b.img_norm_k_weight);
         free_double_block_weights(&b);
-        return ok;
+        return ok && iris_dev_ok();
     }
 #endif
     load_double_block_weights(&b, tf->sf_files, tf->num_sf_files, i, dim, mlp, 1, 0);
@@ -4053,7 +4097,7 @@ static int dev_load_double_flux(iris_transformer_flux_t *tf, int i) {
         b.img_mlp_down_weight_bf16, b.img_norm_q_weight, b.img_norm_k_weight,
         dim, mlp, tf->head_dim);
     free_double_block_weights(&b);
-    return ok;
+    return ok && iris_dev_ok();
 }
 
 static int dev_load_single_flux(iris_transformer_flux_t *tf, int i, dev_single_flux_t *s) {
@@ -4095,7 +4139,7 @@ static int dev_load_single_flux(iris_transformer_flux_t *tf, int i, dev_single_f
         s->norm_k = dev_f32_flux(b.norm_k_weight, tf->head_dim);
     }
     free_single_block_weights(&b);
-    return ok && s->w_in && s->w_out && s->norm_q && s->norm_k;
+    return ok && s->w_in && s->w_out && s->norm_q && s->norm_k && iris_dev_ok();
 }
 
 static int dev_supports_compact_flux(const iris_transformer_flux_t *tf) {
@@ -4160,6 +4204,7 @@ static int dev_load_flux(iris_transformer_flux_t *tf, size_t activations) {
 #else
     (void)activations;
 #endif
+    iris_dev_clear_error();
     d->img_in = dev_weight_flux(tf, "x_embedder.weight", dim * tf->latent_channels);
     d->txt_in = dev_weight_flux(tf, "context_embedder.weight", dim * tf->text_dim);
     d->t_lin1 = dev_weight_flux(tf, "time_guidance_embed.timestep_embedder.linear_1.weight", dim * tc);
@@ -4207,6 +4252,7 @@ static int dev_load_flux(iris_transformer_flux_t *tf, size_t activations) {
     d->vec_bf16 = iris_dev_alloc((tc + dim) * sizeof(uint16_t));
     if (!d->vec || !d->vec_bf16) goto fail;
     iris_dev_sync();
+    if (!iris_dev_ok()) goto fail;
 #ifdef __linux__
     /* A resident compact transformer needs no host weights on the next
      * prompt. Keep the read-only mapping available for CPU fallback. */
@@ -4265,31 +4311,71 @@ static float *forward_dev_flux(iris_transformer_flux_t *tf,
     int dim = tf->hidden_size, mlp = tf->mlp_hidden, hd = tf->head_dim, half = hd / 2;
     int channels = tf->latent_channels, img_seq = img_h * img_w, images = img_seq;
     for (int r = 0; r < num_refs; r++) images += refs[r].h * refs[r].w;
+    int ref_seq = images - img_seq;
     int seq = txt_seq + images;
     size_t in_elems = (size_t)images * channels;
     if (in_elems < (size_t)txt_seq * tf->text_dim) in_elems = (size_t)txt_seq * tf->text_dim;
+    int plan_img_seq = img_seq;
+    if (tf->target_h > 0 && tf->target_w > 0) {
+        int target_seq = tf->target_h * tf->target_w;
+        if (target_seq > plan_img_seq) plan_img_seq = target_seq;
+    }
+    int plan_images = plan_img_seq + ref_seq;
+    int plan_seq = txt_seq + plan_images;
+    size_t plan_in_elems = (size_t)plan_images * channels;
+    if (plan_in_elems < (size_t)txt_seq * tf->text_dim)
+        plan_in_elems = (size_t)txt_seq * tf->text_dim;
 #ifdef IRIS_CUDA_UNIFIED
-    /* Wait for the real padded prompt, target and all reference latents.
-     * A later, larger request may need to give back cached weights. */
-    if (!tf->dev || seq > tf->dev->seq || in_elems > tf->dev->in_elems) {
-        size_t bytes = iris_cuda_flux_activations(seq, in_elems, dim, mlp, channels, hd);
+    /* Wait for the real padded prompt, target (or progressive final size) and
+     * all reference latents. A later, larger request or tighter VRAM may need
+     * to release scratch or give back cached weights. */
+    if (!tf->dev || plan_seq > tf->dev->seq || plan_in_elems > tf->dev->in_elems) {
+        size_t bytes = iris_cuda_flux_activations(plan_seq, plan_in_elems, dim, mlp, channels, hd);
         if (iris_verbose)
             fprintf(stderr, "FLUX.2: %d image + %d reference + %d text rows, %zu MiB activations\n",
-                    img_seq, images - img_seq, txt_seq, bytes >> 20);
+                    plan_img_seq, ref_seq, txt_seq, bytes >> 20);
         if (tf->dev) {
             /* Activation and input buffers grow independently. Budget only
              * their increments, plus any transient weight buffers. */
-            size_t new_rows = seq > tf->dev->seq ? seq - tf->dev->seq : 0;
-            size_t new_input = in_elems > tf->dev->in_elems ? in_elems - tf->dev->in_elems : 0;
+            size_t new_rows = plan_seq > tf->dev->seq ? plan_seq - tf->dev->seq : 0;
+            size_t new_input = plan_in_elems > tf->dev->in_elems ? plan_in_elems - tf->dev->in_elems : 0;
             size_t growth = iris_cuda_flux_activations(new_rows, new_input, dim, mlp, channels, hd);
-            if (iris_cuda_flux_reserve(growth, tf->dev->stream_bytes) > iris_dev_memory_available())
+            size_t need = iris_cuda_flux_reserve(growth, tf->dev->stream_bytes);
+            size_t available = iris_dev_memory_available();
+            if (need > available) {
+                iris_cuda_offload_trim();
+                iris_dev_release_scratch();
+                available = iris_dev_memory_available();
+            }
+            if (need > available &&
+                iris_cuda_should_evict_flux(iris_cuda_mode(),
+                                            tf->dev->resident_double + tf->dev->resident_single))
                 dev_free_flux(tf);
         }
         if (!tf->dev && !dev_load_flux(tf, bytes)) return NULL;
+    } else if (tf->dev->stream_bytes) {
+        /* Free VRAM may have shrunk between runs (e.g. VAE weights or another
+         * process). Release scratch first, then re-budget cached blocks
+         * instead of OOMing mid-step and dropping straight to hybrid. */
+        size_t need = tf->dev->stream_bytes + ((size_t)64 << 20);
+        size_t available = iris_dev_memory_available();
+        if (need > available) {
+            iris_cuda_offload_trim();
+            iris_dev_release_scratch();
+            available = iris_dev_memory_available();
+        }
+        if (need > available &&
+            iris_cuda_should_evict_flux(iris_cuda_mode(),
+                                        tf->dev->resident_double + tf->dev->resident_single)) {
+            dev_free_flux(tf);
+            size_t bytes = iris_cuda_flux_activations(plan_seq, plan_in_elems, dim, mlp, channels, hd);
+            if (!dev_load_flux(tf, bytes)) return NULL;
+        }
     }
 #endif
     struct dev_flux *d = tf->dev;
-    if (!dev_ensure_flux(tf, seq, in_elems)) goto fail;
+    if (!dev_ensure_flux(tf, plan_seq, plan_in_elems)) goto fail;
+    iris_dev_clear_error();
 
     /* Host layout conversion and the exact CPU RoPE tables, compacted to pairs. */
     float *tokens = malloc((size_t)images * channels * sizeof(float));
@@ -4441,6 +4527,7 @@ static float *forward_dev_flux(iris_transformer_flux_t *tf,
     iris_dev_layer_norm_mod(d->norm, d->x + (size_t)txt_seq * dim, fin + dim, fin, img_seq, dim, 1e-6f);
     iris_dev_linear_f32(d->out, d->norm, d->proj_final, img_seq, dim, channels);
     iris_dev_download(tokens, d->out, (size_t)img_seq * channels * sizeof(float));
+    if (!iris_dev_ok()) goto fail_weights;
     for (int s = 0; s < img_seq; s++)
         for (int c = 0; c < channels; c++)
             output[(size_t)c * img_seq + s] = tokens[(size_t)s * channels + c];
@@ -4479,6 +4566,38 @@ static void transpose_nchw_to_nlc(float *dst, const float *src, int seq, int cha
     }
 }
 
+#ifdef IRIS_CUDA_UNIFIED
+/* Re-align cached GPU weights and host weight format if the caller switched
+ * CUDA modes via iris_set_cuda_mode() on an open context. */
+static int flux_sync_cuda_mode(iris_transformer_flux_t *tf) {
+    unsigned int gen = iris_cuda_mode_generation();
+    if (tf->cuda_mode_gen == gen) return 1;
+    /* Release device weights before initializing hybrid CUDA so cuBLAS setup
+     * does not compete with a resident transformer on tight VRAM. */
+    if (!iris_dev_available() && iris_cuda_mode() != IRIS_CUDA_CPU && tf->dev)
+        dev_free_flux(tf);
+    if (tf->use_mmap) {
+        int want_bf16 = iris_dev_available() || iris_cuda_offload_available();
+        if (want_bf16 != tf->use_bf16) {
+            if (!map_shared_projections(tf, want_bf16)) return 0;
+            free_mmap_blocks(tf);
+            tf->use_bf16 = want_bf16;
+            if (tf->int8_weights) {
+                safetensors_close(tf->int8_weights);
+                tf->int8_weights = NULL;
+            }
+            const char *int8_path = getenv("IRIS_CUDA_INT8_WEIGHTS");
+            if (!tf->compact_weights && want_bf16 && int8_path && *int8_path)
+                tf->int8_weights = open_int8_weights(tf, int8_path);
+        }
+    }
+    if (tf->dev) dev_free_flux(tf);
+    tf->cuda_fallback = 0;
+    tf->cuda_mode_gen = gen;
+    return 1;
+}
+#endif
+
 /* Unified transformer forward pass for text-to-image (num_refs == 0),
  * single-reference img2img (num_refs == 1), and multi-reference conditioning. */
 static float *flux_forward_internal(iris_transformer_flux_t *tf,
@@ -4488,6 +4607,7 @@ static float *flux_forward_internal(iris_transformer_flux_t *tf,
                                     float timestep) {
 #ifdef IRIS_DEV
 #ifdef IRIS_CUDA_UNIFIED
+    if (!flux_sync_cuda_mode(tf)) return NULL;
     if (!tf->cuda_fallback && tf->use_mmap && iris_dev_available() && !tf->int8_weights &&
         (!tf->compact_weights || dev_supports_compact_flux(tf))) {
 #else
@@ -4499,6 +4619,7 @@ static float *flux_forward_internal(iris_transformer_flux_t *tf,
     }
 #ifdef IRIS_CUDA_UNIFIED
     if (!tf->cuda_fallback) {
+        if (tf->dev) dev_free_flux(tf);
         tf->cuda_fallback = 1;
         iris_dev_release_scratch();
         if (iris_verbose)
@@ -5596,6 +5717,7 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char 
 #elif defined(USE_CUDA_OFFLOAD)
 #ifdef IRIS_CUDA_UNIFIED
     /* Map BF16 for both routes. Initialize hybrid CUDA only when needed. */
+    tf->cuda_mode_gen = iris_cuda_mode_generation();
     tf->use_bf16 = iris_dev_available() || iris_cuda_offload_available();
 #else
     tf->use_bf16 = iris_cuda_offload_available();
@@ -5616,12 +5738,7 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char 
 #else
     const int map_modulation = 1;
 #endif
-    if (!map_shared_weight(tf, "x_embedder.weight", tf->use_bf16,
-                           &tf->img_in_weight, &tf->img_in_weight_bf16) ||
-        !map_shared_weight(tf, "context_embedder.weight", tf->use_bf16,
-                           &tf->txt_in_weight, &tf->txt_in_weight_bf16) ||
-        !map_shared_weight(tf, "proj_out.weight", tf->use_bf16,
-                           &tf->final_proj_weight, &tf->final_proj_weight_bf16) ||
+    if (!map_shared_projections(tf, tf->use_bf16) ||
         !map_shared_weight(tf, "double_stream_modulation_img.linear.weight", map_modulation,
                            &tf->adaln_double_img_weight, &tf->adaln_double_img_weight_bf16) ||
         !map_shared_weight(tf, "double_stream_modulation_txt.linear.weight", map_modulation,

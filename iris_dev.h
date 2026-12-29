@@ -32,10 +32,15 @@ extern "C" {
 int iris_dev_init(void);
 int iris_dev_available(void);
 const char *iris_dev_name(void);
+const char *iris_dev_backend_name(void);
 /* Available device memory; SIZE_MAX means no discrete memory budget. */
 size_t iris_dev_memory_available(void);
-void iris_dev_release_scratch(void);
+/* Release cached scratch buffers. Returns 1 if any buffer was freed. */
+int iris_dev_release_scratch(void);
 int iris_dev_prepare_convolution(void);
+/* Sticky compute/scratch error state for void compute operations. */
+int iris_dev_ok(void);
+void iris_dev_clear_error(void);
 
 /* Leave space for activations and library scratch when choosing residency.
  * Recheck allocations at the actual sequence size. */

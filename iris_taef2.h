@@ -28,6 +28,8 @@ void iris_taef2_free(iris_taef2 *net);
 float *iris_taef2_encode(const iris_taef2 *net, const float *img, int h, int w,
                          int *out_h, int *out_w);
 iris_image *iris_taef2_decode(const iris_taef2 *net, const float *latent, int h, int w);
+iris_image *iris_taef2_decode_with_retry(const iris_taef2 *net, const float *latent, int h, int w,
+                                         int (*release_memory)(void *), void *opaque);
 int iris_cuda_device_taef2(const iris_taef2 *net, const float *input, float *output, int h, int w);
 int iris_cuda_offload_taef2(const iris_taef2 *net, const float *input, float *output, int h, int w);
 #ifdef __cplusplus

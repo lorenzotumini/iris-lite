@@ -121,6 +121,10 @@ typedef struct {
 typedef struct zi_transformer {
 #ifdef ZI_DEV
     struct zi_dev *dev;
+    int dev_failed;
+#ifdef IRIS_CUDA_UNIFIED
+    unsigned int cuda_mode_gen;
+#endif
 #endif
     /* Architecture config */
     int dim;                    /* 3840 */
@@ -1906,6 +1910,7 @@ static void zi_dev_free(zi_transformer_t *tf) {
 }
 
 static int zi_dev_load(zi_transformer_t *tf) {
+    iris_dev_clear_error();
     struct zi_dev *d = calloc(1, sizeof(*d));
     tf->dev = d;
     if (!d) goto fail;
@@ -1950,6 +1955,7 @@ static int zi_dev_load(zi_transformer_t *tf) {
     d->mods = iris_dev_alloc(((size_t)(tf->n_refiner + tf->n_layers) * 4 + 1) * dim * sizeof(float));
     if (!d->vec || !d->vec_bf16 || !d->mods) goto fail;
     iris_dev_sync();
+    if (!iris_dev_ok()) goto fail;
     return 1;
 fail:
     fprintf(stderr, "Z-Image: GPU weight upload failed, using the CPU\n");
@@ -2035,6 +2041,7 @@ static float *zi_forward_dev(zi_transformer_t *tf, const float *latent, int late
     size_t in_elems = (size_t)img_seq * patch;
     if (in_elems < (size_t)cap_seq * tf->cap_feat_dim) in_elems = (size_t)cap_seq * tf->cap_feat_dim;
     if (!zi_dev_ensure(tf, seq, in_elems)) goto fail;
+    iris_dev_clear_error();
     float *tokens = malloc((size_t)img_seq * patch * sizeof(float));
     float *output = calloc((size_t)tf->in_channels * latent_h * latent_w, sizeof(float));
     int *pos = calloc((size_t)seq * 3, sizeof(int));
@@ -2144,6 +2151,7 @@ static float *zi_forward_dev(zi_transformer_t *tf, const float *latent, int late
     iris_dev_linear_f32(d->out, d->norm, d->proj_final, img_seq, dim, patch);
     iris_dev_add_bias(d->out, d->proj_final_bias, img_seq, patch);
     iris_dev_download(tokens, d->out, (size_t)img_seq * patch * sizeof(float));
+    if (!iris_dev_ok()) goto fail_weights;
     zi_unpatchify(output, tokens, tf->in_channels, latent_h, latent_w, ps);
     free(tokens);
     double final_time = zi_time_ms() - start;
@@ -2182,9 +2190,23 @@ float *iris_transformer_forward_zimage(zi_transformer_t *tf,
                                 const float *cap_feats,
                                 int cap_seq_len) {
 #ifdef ZI_DEV
-    if (tf->dev) {
-        float *out = zi_forward_dev(tf, latent, latent_h, latent_w, timestep, cap_feats, cap_seq_len);
-        if (out) return out;
+#ifdef IRIS_CUDA_UNIFIED
+    unsigned int gen = iris_cuda_mode_generation();
+    if (tf->cuda_mode_gen != gen) {
+        tf->cuda_mode_gen = gen;
+        tf->dev_failed = 0;
+        if (tf->dev) zi_dev_free(tf);
+    }
+#endif
+    if (iris_dev_available()) {
+        if (!tf->dev && !tf->dev_failed && !zi_dev_load(tf)) tf->dev_failed = 1;
+        if (tf->dev) {
+            float *out = zi_forward_dev(tf, latent, latent_h, latent_w, timestep, cap_feats, cap_seq_len);
+            if (out) return out;
+            tf->dev_failed = 1;
+        }
+    } else if (tf->dev) {
+        zi_dev_free(tf);
     }
 #endif
 #ifdef USE_METAL
@@ -2930,7 +2952,10 @@ zi_transformer_t *zi_transformer_load_safetensors(const char *model_dir,
     tf->max_seq = 0;
 
 #ifdef ZI_DEV
-    if (iris_dev_available()) zi_dev_load(tf);
+#ifdef IRIS_CUDA_UNIFIED
+    tf->cuda_mode_gen = iris_cuda_mode_generation();
+#endif
+    if (iris_dev_available() && !zi_dev_load(tf)) tf->dev_failed = 1;
 #endif
 
     /* Close safetensors files unless CPU mmap mode is active. */

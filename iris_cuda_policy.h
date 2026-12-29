@@ -7,13 +7,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef enum {
     IRIS_CUDA_AUTO, IRIS_CUDA_DEVICE, IRIS_CUDA_STREAM,
     IRIS_CUDA_HYBRID, IRIS_CUDA_CPU, IRIS_CUDA_INVALID
 } iris_cuda_mode_t;
 
-static inline iris_cuda_mode_t iris_cuda_mode(void) {
-    const char *s = getenv("IRIS_CUDA_MODE");
+static inline iris_cuda_mode_t iris_cuda_parse_mode(const char *s) {
     if (!s || !*s || !strcmp(s, "auto")) return IRIS_CUDA_AUTO;
     if (!strcmp(s, "device")) return IRIS_CUDA_DEVICE;
     if (!strcmp(s, "stream")) return IRIS_CUDA_STREAM;
@@ -21,6 +24,32 @@ static inline iris_cuda_mode_t iris_cuda_mode(void) {
     if (!strcmp(s, "cpu")) return IRIS_CUDA_CPU;
     return IRIS_CUDA_INVALID;
 }
+
+static inline const char *iris_cuda_mode_name(iris_cuda_mode_t mode) {
+    switch (mode) {
+        case IRIS_CUDA_AUTO: return "auto";
+        case IRIS_CUDA_DEVICE: return "device";
+        case IRIS_CUDA_STREAM: return "stream";
+        case IRIS_CUDA_HYBRID: return "hybrid";
+        case IRIS_CUDA_CPU: return "cpu";
+        default: return "invalid";
+    }
+}
+
+#ifdef IRIS_CUDA_UNIFIED
+iris_cuda_mode_t iris_cuda_active_mode(void);
+unsigned int iris_cuda_mode_generation(void);
+static inline iris_cuda_mode_t iris_cuda_mode(void) {
+    return iris_cuda_active_mode();
+}
+#else
+static inline iris_cuda_mode_t iris_cuda_mode(void) {
+    return iris_cuda_parse_mode(getenv("IRIS_CUDA_MODE"));
+}
+static inline unsigned int iris_cuda_mode_generation(void) {
+    return 0;
+}
+#endif
 
 static inline int iris_cuda_use_device(iris_cuda_mode_t mode, int major) {
     return major >= 8 && (mode == IRIS_CUDA_AUTO || mode == IRIS_CUDA_DEVICE ||
@@ -48,11 +77,21 @@ static inline int iris_cuda_prefer_hybrid(iris_cuda_mode_t mode, size_t free_byt
     return mode == IRIS_CUDA_AUTO && (free_bytes < shared || free_bytes - shared < reserve);
 }
 
+/* Releasing tf->dev only helps if auto mode can switch to hybrid or if
+ * cached transformer blocks can be given back to make room. */
+static inline int iris_cuda_should_evict_flux(iris_cuda_mode_t mode, int resident_blocks) {
+    return mode == IRIS_CUDA_AUTO || resident_blocks > 0;
+}
+
 static inline size_t iris_cuda_weight_budget(iris_cuda_mode_t mode, size_t free_bytes,
                                               size_t reserve) {
     if (mode == IRIS_CUDA_STREAM) return 0;
     if (reserve < ((size_t)2 << 30)) reserve = (size_t)2 << 30;
     return free_bytes > reserve ? free_bytes - reserve : 0;
 }
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -72,9 +72,17 @@ typedef cudaDeviceProp dev_prop_t;
 #define FA_STRIDE (FA_D + FA_PAD)        /* shared row stride (bf16) */
 #define FA_SMEM (4 * FA_BC * FA_STRIDE * 2)  /* CUDA: 2 stages of K and V tiles */
 
+extern "C" int iris_verbose;
+
 static int g_ready = 0;
 static int g_compact = 0;
 static int g_flash = 0;      /* flash attention kernel available on this GPU */
+static int g_error = 0;      /* sticky error from void compute / scratch ops */
+static int g_atexit = 0;
+#ifdef IRIS_CUDA_UNIFIED
+static int g_init_requested = 0;
+static int g_dev_tried = 0;
+#endif
 static char g_name[256] = "none";
 static GPU(Stream_t) g_stream;
 static GPU(Stream_t) g_upload_stream;
@@ -110,8 +118,12 @@ __global__ void k_flash_attention(uint16_t *out, int ldo, const uint16_t *q, con
                                   float scale_log2, const int *key_mask);
 
 static bool check(GPU(Error_t) err, const char *what) {
-    if (err != GPU(Success))
+    if (err != GPU(Success)) {
         fprintf(stderr, "iris_dev: %s failed: %s\n", what, GPU(GetErrorString)(err));
+        /* Drain the runtime's per-thread error slot so hybrid fallback does
+         * not inherit a failure already captured by iris_dev. */
+        GPU(GetLastError)();
+    }
     return err == GPU(Success);
 }
 
@@ -120,27 +132,45 @@ static bool check(GPU(Error_t) err, const char *what) {
  * ======================================================================== */
 
 extern "C" int iris_dev_init(void) {
-    if (g_ready) return 1;
+    if (g_ready) return iris_dev_available();
 #ifdef IRIS_CUDA_UNIFIED
+    g_init_requested = 1;
     iris_cuda_mode_t mode = iris_cuda_mode();
-    if (mode == IRIS_CUDA_CPU || mode == IRIS_CUDA_INVALID) return 0;
+    if (mode == IRIS_CUDA_CPU) {
+        snprintf(g_name, sizeof(g_name), "disabled");
+        return 0;
+    }
+    if (mode == IRIS_CUDA_INVALID) return 0;
 #endif
     int device;
     dev_prop_t prop;
     if (GPU(GetDevice)(&device) != GPU(Success) ||
-        GPU(GetDeviceProperties)(&prop, device) != GPU(Success)) return 0;
+        GPU(GetDeviceProperties)(&prop, device) != GPU(Success)) {
+#ifdef IRIS_CUDA_UNIFIED
+        g_dev_tried = 1;
+#endif
+        snprintf(g_name, sizeof(g_name), "none");
+        GPU(GetLastError)();
+        return 0;
+    }
     snprintf(g_name, sizeof(g_name), "%s", prop.name);
 #ifdef IRIS_HIP
     /* The HIP flash attention kernel uses the RDNA3 (gfx11) WMMA layout. */
     g_flash = strncmp(prop.gcnArchName, "gfx11", 5) == 0;
+    g_compact = 1;  /* ROCm path uses BF16 hipBLAS GEMMs on all supported GPUs */
 #else
 #ifdef IRIS_CUDA_UNIFIED
     /* A hybrid-only run needs neither device staging buffers nor a second
      * cuBLAS handle. Never send BF16 GEMMs to pre-Ampere hardware. */
+    if (mode == IRIS_CUDA_HYBRID) return 0;
+    g_dev_tried = 1;
     if (!iris_cuda_use_device(mode, prop.major)) return 0;
 #endif
     cudaFuncAttributes attr;
-    if (cudaFuncGetAttributes(&attr, k_flash_attention) != cudaSuccess) {
+    cudaError_t attr_err = cudaFuncGetAttributes(&attr, k_flash_attention);
+    if (attr_err != cudaSuccess) {
+        fprintf(stderr, "CUDA: %s cannot run this build (%s; rebuild with GPU_ARCH=sm_%d%d)\n",
+                prop.name, cudaGetErrorString(attr_err), prop.major, prop.minor);
         cudaGetLastError();
         return 0;
     }
@@ -149,9 +179,17 @@ extern "C" int iris_dev_init(void) {
     g_flash = prop.major >= 8 && attr.ptxVersion >= 80 &&
               cudaFuncSetAttribute(k_flash_attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                    FA_SMEM) == cudaSuccess;
-    if (!g_flash) cudaGetLastError();
+    if (!g_flash) {
+        cudaGetLastError();
+        if (prop.major >= 8 && attr.ptxVersion < 80 && iris_verbose)
+            fprintf(stderr, "CUDA: FlashAttention disabled (PTX %d.%d < 8.0; rebuild with GPU_ARCH=sm_%d%d)\n",
+                    attr.ptxVersion / 10, attr.ptxVersion % 10, prop.major, prop.minor);
+    }
 #endif
-    if (GPU(StreamCreate)(&g_stream) != GPU(Success)) return 0;
+    if (GPU(StreamCreate)(&g_stream) != GPU(Success)) {
+        GPU(GetLastError)();
+        return 0;
+    }
 #ifndef IRIS_HIP
     for (int i = 0; i < 2; i++) {
         if (cudaMallocHost(&g_stage[i], STAGE_BYTES) != cudaSuccess) goto fail;
@@ -160,24 +198,62 @@ extern "C" int iris_dev_init(void) {
 #endif
     if (blasCreate(&g_blas) != BLAS_SUCCESS) goto fail;
     if (blasSetStream(g_blas, g_stream) != BLAS_SUCCESS) goto fail;
+    g_error = 0;
     g_ready = 1;
+    if (!g_atexit) {
+        atexit(iris_dev_cleanup);
+        g_atexit = 1;
+    }
     return 1;
 fail:
     iris_dev_cleanup();
+#ifdef IRIS_CUDA_UNIFIED
+    g_dev_tried = 1;
+#endif
     GPU(GetLastError)();
     return 0;
 }
 
-extern "C" int iris_dev_available(void) { return g_ready; }
-extern "C" int iris_dev_compact_available(void) { return g_ready && g_compact; }
-extern "C" const char *iris_dev_name(void) { return g_name; }
+extern "C" int iris_dev_available(void) {
+#ifdef IRIS_CUDA_UNIFIED
+    iris_cuda_mode_t mode = iris_cuda_mode();
+    if (mode == IRIS_CUDA_HYBRID || mode == IRIS_CUDA_CPU || mode == IRIS_CUDA_INVALID)
+        return 0;
+    if (!g_ready && g_init_requested && !g_dev_tried)
+        return iris_dev_init();
+#endif
+    return g_ready;
+}
+extern "C" int iris_dev_compact_available(void) { return iris_dev_available() && g_compact; }
+extern "C" const char *iris_dev_name(void) {
+#ifdef IRIS_CUDA_UNIFIED
+    if (iris_cuda_mode() == IRIS_CUDA_CPU) return "disabled";
+#endif
+    return g_name;
+}
+extern "C" const char *iris_dev_backend_name(void) {
+#ifdef IRIS_HIP
+    return "rocm";
+#else
+    return "cuda";
+#endif
+}
+extern "C" int iris_dev_ok(void) { return !g_error; }
+extern "C" void iris_dev_clear_error(void) {
+    g_error = 0;
+    if (g_ready) GPU(GetLastError)();
+}
 
 extern "C" size_t iris_dev_memory_available(void) {
     size_t available, total;
     return GPU(MemGetInfo)(&available, &total) == GPU(Success) ? available : 0;
 }
 
-extern "C" void iris_dev_release_scratch(void) {
+extern "C" int iris_dev_release_scratch(void) {
+    int freed = g_attn_scratch != NULL || g_conv_scratch != NULL || g_gn_scratch != NULL;
+#ifdef IRIS_HIP
+    freed = freed || g_gemm_scratch != NULL;
+#endif
     iris_dev_free(g_attn_scratch);
     g_attn_scratch = NULL;
     g_attn_scratch_size = 0;
@@ -192,9 +268,14 @@ extern "C" void iris_dev_release_scratch(void) {
     iris_dev_free(g_gn_scratch);
     g_gn_scratch = NULL;
     g_gn_scratch_size = 0;
+    return freed;
 }
 
 extern "C" void iris_dev_cleanup(void) {
+#ifdef IRIS_CUDA_UNIFIED
+    g_init_requested = 0;
+    g_dev_tried = 0;
+#endif
     if (!g_stream) return;
     iris_dev_release_scratch();
     if (g_blas) blasDestroy(g_blas);
@@ -214,6 +295,7 @@ extern "C" void iris_dev_cleanup(void) {
     check(GPU(StreamDestroy)(g_stream), "stream destroy");
     g_stream = NULL;
     g_ready = 0;
+    g_error = 0;
 }
 
 extern "C" void *iris_dev_alloc(size_t bytes) {
@@ -269,7 +351,8 @@ static bool upload_rows(GPU(Stream_t) stream, void *dst, size_t dst_stride,
 
 extern "C" void iris_dev_upload_2d(void *dst, size_t dst_stride, const void *src,
                                    size_t src_stride, size_t row_bytes, size_t rows) {
-    upload_rows(g_stream, dst, dst_stride, src, src_stride, row_bytes, rows);
+    if (!upload_rows(g_stream, dst, dst_stride, src, src_stride, row_bytes, rows))
+        g_error = 1;
 }
 
 static bool upload_bytes(GPU(Stream_t) stream, void *dst, const void *src, size_t bytes) {
@@ -277,35 +360,48 @@ static bool upload_bytes(GPU(Stream_t) stream, void *dst, const void *src, size_
 }
 
 extern "C" void iris_dev_upload(void *dst, const void *src, size_t bytes) {
-    upload_bytes(g_stream, dst, src, bytes);
+    if (!upload_bytes(g_stream, dst, src, bytes))
+        g_error = 1;
 }
 
 extern "C" void iris_dev_download(void *dst, const void *src, size_t bytes) {
-    check(GPU(MemcpyAsync)(dst, src, bytes, GPU(MemcpyDeviceToHost), g_stream), "download");
-    check(GPU(StreamSynchronize)(g_stream), "sync");
+    if (!check(GPU(GetLastError)(), "kernel") ||
+        !check(GPU(MemcpyAsync)(dst, src, bytes, GPU(MemcpyDeviceToHost), g_stream), "download") ||
+        !check(GPU(StreamSynchronize)(g_stream), "sync"))
+        g_error = 1;
 }
 
 extern "C" void iris_dev_sync(void) {
-    check(GPU(StreamSynchronize)(g_stream), "sync");
+    if (!check(GPU(GetLastError)(), "kernel") ||
+        !check(GPU(StreamSynchronize)(g_stream), "sync"))
+        g_error = 1;
 }
 
 #ifndef IRIS_HIP
-extern "C" int iris_verbose;
-
 extern "C" int iris_cuda_device_taef2(const iris_taef2 *net, const float *input, float *output,
                                       int h, int w) {
     const char *enabled = getenv("IRIS_CUDA_VAE");
-    if (!g_ready || (enabled && !strcmp(enabled, "0"))) {
+    int active = iris_dev_available();
+    if (!active || (enabled && !strcmp(enabled, "0"))) {
         if (iris_verbose) fprintf(stderr, "TAEF2: %s on CPU (%s)\n",
                                   net->encoder ? "encode" : "decode",
-                                  g_ready ? "IRIS_CUDA_VAE=0" : "CUDA unavailable");
+                                  active ? "IRIS_CUDA_VAE=0" : "CUDA unavailable");
         return 0;
     }
 
-    // Prefer a whole frame when it fits. Retry in strips if memory changes
-    // between the free-memory check and allocation.
-    TaeWorkspace plan(net, h, w, iris_dev_memory_available());
+    // Leave headroom for cuBLAS scratch and allocator rounding. Release cached
+    // device scratch and retry in strips if full-frame allocation or run fails.
+    const size_t headroom = (size_t)64 << 20;
+    size_t available = iris_dev_memory_available();
+    size_t budget = available > headroom ? available - headroom : 0;
+    TaeWorkspace plan(net, h, w, budget);
     float *workspace = (float *)iris_dev_alloc(plan.bytes);
+    if (!workspace && iris_dev_release_scratch()) {
+        available = iris_dev_memory_available();
+        budget = available > headroom ? available - headroom : 0;
+        plan = TaeWorkspace(net, h, w, budget);
+        workspace = (float *)iris_dev_alloc(plan.bytes);
+    }
     if (!workspace && !plan.band) {
         TaeWorkspace strips(net, h, w, 0);
         if (strips.band) {
@@ -314,9 +410,20 @@ extern "C" int iris_cuda_device_taef2(const iris_taef2 *net, const float *input,
         }
     }
     int ok = workspace && plan.run(g_stream, g_blas, workspace, net, input, output, h, w);
-    // Wait for pending copies before the CPU fallback reuses the host buffers.
+    // Wait for pending copies before any retry or CPU fallback reuses the host buffers.
     iris_dev_free(workspace);
     if (!ok) cudaGetLastError();
+    if (!ok && !plan.band) {
+        iris_dev_release_scratch();
+        TaeWorkspace strips(net, h, w, 0);
+        if (strips.band) {
+            float *strip_ws = (float *)iris_dev_alloc(strips.bytes);
+            ok = strip_ws && strips.run(g_stream, g_blas, strip_ws, net, input, output, h, w);
+            iris_dev_free(strip_ws);
+            if (ok) plan = strips;
+            else cudaGetLastError();
+        }
+    }
     if (iris_verbose)
         fprintf(stderr, "TAEF2: %dx%d %s %s\n", net->encoder ? w : w*8, net->encoder ? h : h*8,
                 net->encoder ? "encode" : "decode",
@@ -623,8 +730,10 @@ static void linear(void *y, blas_dtype_t y_type, const uint16_t *x, const uint16
                    W, BLAS_R_16BF, in, k, x, BLAS_R_16BF, in, k, &zero,
                    y, y_type, out, (long long)rows * out, split,
                    BLAS_COMPUTE_32F, BLAS_GEMM_DEFAULT);
-    if (st != BLAS_SUCCESS)
+    if (st != BLAS_SUCCESS) {
+        g_error = 1;
         fprintf(stderr, "iris_dev: GEMM %dx%dx%d failed\n", rows, out, in);
+    }
 }
 
 extern "C" void iris_dev_linear_f32(float *y, const uint16_t *x, const uint16_t *W,
@@ -1057,6 +1166,7 @@ extern "C" void iris_dev_attention(uint16_t *out, int ldo,
     while (!ensure_attn_scratch(per_query * nq_max)) {
         nq_max /= 2;
         if (!nq_max) {
+            g_error = 1;
             fprintf(stderr, "iris_dev: attention scratch allocation failed\n");
             return;
         }
@@ -1076,21 +1186,23 @@ extern "C" void iris_dev_attention(uint16_t *out, int ldo,
         long long kv_stride = hpk == 1 ? head_dim : 0;
         for (int g = 0; g < groups; g++) {
             int h0 = g * hpk;
-            blasGemmStridedBatchedEx(g_blas, BLAS_OP_T, BLAS_OP_N, seq_k, nq, head_dim, &scale,
+            if (blasGemmStridedBatchedEx(g_blas, BLAS_OP_T, BLAS_OP_N, seq_k, nq, head_dim, &scale,
                 k + (size_t)g * head_dim, BLAS_R_16BF, ldi, kv_stride,
                 q + (size_t)q0 * ldi + (size_t)h0 * head_dim, BLAS_R_16BF, ldi, head_dim,
                 &zero, S + (size_t)h0 * s_stride, BLAS_R_32F, seq_k, s_stride,
-                batch, BLAS_COMPUTE_32F, BLAS_GEMM_DEFAULT);
+                batch, BLAS_COMPUTE_32F, BLAS_GEMM_DEFAULT) != BLAS_SUCCESS)
+                g_error = 1;
         }
         k_softmax<<<heads * nq, ROW_THREADS, 0, g_stream>>>(P, S, nq, seq_k, q0,
                                                             causal, key_mask);
         for (int g = 0; g < groups; g++) {
             int h0 = g * hpk;
-            blasGemmStridedBatchedEx(g_blas, BLAS_OP_N, BLAS_OP_N, head_dim, nq, seq_k, &one,
+            if (blasGemmStridedBatchedEx(g_blas, BLAS_OP_N, BLAS_OP_N, head_dim, nq, seq_k, &one,
                 v + (size_t)g * head_dim, BLAS_R_16BF, ldi, kv_stride,
                 P + (size_t)h0 * s_stride, BLAS_R_16BF, seq_k, s_stride,
                 &zero, out + (size_t)q0 * ldo + (size_t)h0 * head_dim, BLAS_R_16BF, ldo,
-                head_dim, batch, BLAS_COMPUTE_32F, BLAS_GEMM_DEFAULT);
+                head_dim, batch, BLAS_COMPUTE_32F, BLAS_GEMM_DEFAULT) != BLAS_SUCCESS)
+                g_error = 1;
         }
     }
 }
@@ -1161,6 +1273,7 @@ extern "C" void iris_dev_conv2d(float *out, const float *in, const uint16_t *w, 
     int row_len = k * k * cin;
     if (!iris_dev_prepare_convolution() ||
         g_conv_scratch_bytes < (size_t)row_len * sizeof(uint16_t)) {
+        g_error = 1;
         fprintf(stderr, "iris_dev: convolution scratch allocation failed\n");
         return;
     }
@@ -1231,7 +1344,10 @@ extern "C" void iris_dev_group_norm(float *out, const float *in, const float *ga
         iris_dev_free(g_gn_scratch);
         g_gn_scratch = (float *)iris_dev_alloc(need * sizeof(float));
         g_gn_scratch_size = g_gn_scratch ? need : 0;
-        if (!g_gn_scratch) return;
+        if (!g_gn_scratch) {
+            g_error = 1;
+            return;
+        }
     }
     float *part = g_gn_scratch, *stats = g_gn_scratch + (size_t)groups * GN_BLOCKS;
     int cg = c / groups;

@@ -25,6 +25,7 @@
 #define GN_BLOCKS 64
 
 static int g_ready = 0;
+static int g_error = 0;
 static char g_name[256] = "none";
 static id<MTLDevice> g_device;
 static id<MTLCommandQueue> g_queue;
@@ -331,18 +332,23 @@ int iris_dev_init(void) {
 int iris_dev_available(void) { return g_ready; }
 
 size_t iris_dev_memory_available(void) { return SIZE_MAX; }
-void iris_dev_release_scratch(void) {}
+int iris_dev_release_scratch(void) { return 0; }
 int iris_dev_prepare_convolution(void) { return 1; }
+int iris_dev_ok(void) { return !g_error; }
+void iris_dev_clear_error(void) { g_error = 0; }
 const char *iris_dev_name(void) { return g_name; }
+const char *iris_dev_backend_name(void) { return "mps"; }
 
 /* Commit the open command buffer and wait for it. */
 static void flush(void) {
     if (!g_cmd) return;
     [g_cmd commit];
     [g_cmd waitUntilCompleted];
-    if (g_cmd.status == MTLCommandBufferStatusError)
+    if (g_cmd.status == MTLCommandBufferStatusError) {
+        g_error = 1;
         fprintf(stderr, "iris_dev: Metal command buffer failed: %s\n",
                 g_cmd.error.localizedDescription.UTF8String);
+    }
     g_cmd = nil;
 }
 

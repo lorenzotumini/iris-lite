@@ -180,6 +180,8 @@ int iris_vae_use_taef2_encoder(iris_vae_t *vae, const char *path) {
 #ifdef VAE_DEV
 static float *vae_encode_dev(iris_vae_t *vae, const float *img, int H, int W,
                              int *out_h, int *out_w);
+static void vdev_free_buffers(struct vae_dev *d);
+static void vdev_free(iris_vae_t *vae);
 #endif
 
 /* ========================================================================
@@ -511,8 +513,16 @@ float *iris_vae_encode(iris_vae_t *vae, const float *img,
 #ifdef VAE_DEV
     if (iris_dev_available() && batch == 1) {
         float *latent = vae_encode_dev(vae, img, H, W, out_h, out_w);
-        if (latent) return latent;
+        if (latent) {
+            if (iris_dev_memory_available() != SIZE_MAX && vae->dev)
+                vdev_free_buffers(vae->dev);
+            return latent;
+        }
+        vdev_free(vae);
+        iris_dev_release_scratch();
         fprintf(stderr, "VAE: GPU encode failed, falling back\n");
+    } else if (!iris_dev_available() && vae->dev) {
+        vdev_free(vae);
     }
 #endif
 
@@ -1074,6 +1084,33 @@ static void vdev_free_buffers(struct vae_dev *d) {
     d->buf_elems = d->attn_elems = 0;
 }
 
+static void vdev_free_encoder(iris_vae_t *vae, struct vae_dev *d) {
+    iris_dev_free(d->enc_conv_in_w); d->enc_conv_in_w = NULL;
+    iris_dev_free(d->enc_conv_in_b); d->enc_conv_in_b = NULL;
+    iris_dev_free(d->enc_conv_out_w); d->enc_conv_out_w = NULL;
+    iris_dev_free(d->enc_conv_out_b); d->enc_conv_out_b = NULL;
+    iris_dev_free(d->quant_w); d->quant_w = NULL;
+    iris_dev_free(d->quant_b); d->quant_b = NULL;
+    vdev_free_resblock(&d->enc_mid1);
+    memset(&d->enc_mid1, 0, sizeof(d->enc_mid1));
+    vdev_free_resblock(&d->enc_mid2);
+    memset(&d->enc_mid2, 0, sizeof(d->enc_mid2));
+    if (d->down) {
+        for (int i = 0; i < 4 * vae->num_res_blocks; i++) vdev_free_resblock(&d->down[i]);
+        free(d->down);
+        d->down = NULL;
+    }
+    for (int i = 0; i < 3; i++) {
+        iris_dev_free(d->downsample_w[i]); d->downsample_w[i] = NULL;
+        iris_dev_free(d->downsample_b[i]); d->downsample_b[i] = NULL;
+    }
+    vdev_free_attn(&d->enc_attn);
+    memset(&d->enc_attn, 0, sizeof(d->enc_attn));
+    iris_dev_free(d->enc_norm_out_w); d->enc_norm_out_w = NULL;
+    iris_dev_free(d->enc_norm_out_b); d->enc_norm_out_b = NULL;
+    d->enc_loaded = 0;
+}
+
 static void vdev_free(iris_vae_t *vae) {
     struct vae_dev *d = vae->dev;
     if (!d) return;
@@ -1097,25 +1134,7 @@ static void vdev_free(iris_vae_t *vae) {
     iris_dev_free(d->norm_out_w);
     iris_dev_free(d->norm_out_b);
 
-    iris_dev_free(d->enc_conv_in_w);
-    iris_dev_free(d->enc_conv_in_b);
-    iris_dev_free(d->enc_conv_out_w);
-    iris_dev_free(d->enc_conv_out_b);
-    iris_dev_free(d->quant_w);
-    iris_dev_free(d->quant_b);
-    vdev_free_resblock(&d->enc_mid1);
-    vdev_free_resblock(&d->enc_mid2);
-    if (d->down) {
-        for (int i = 0; i < 4 * vae->num_res_blocks; i++) vdev_free_resblock(&d->down[i]);
-        free(d->down);
-    }
-    for (int i = 0; i < 3; i++) {
-        iris_dev_free(d->downsample_w[i]);
-        iris_dev_free(d->downsample_b[i]);
-    }
-    vdev_free_attn(&d->enc_attn);
-    iris_dev_free(d->enc_norm_out_w);
-    iris_dev_free(d->enc_norm_out_b);
+    vdev_free_encoder(vae, d);
     vdev_free_buffers(d);
     free(d);
     vae->dev = NULL;
@@ -1158,6 +1177,7 @@ static int vdev_load(iris_vae_t *vae) {
     d->conv_out_b = vdev_f32(vae->dec_conv_out_bias, 3);
     ok &= d->norm_out_w && d->norm_out_b && d->conv_out_w && d->conv_out_b;
 
+    ok &= iris_dev_ok();
     if (!ok) vdev_free(vae);
     return ok;
 }
@@ -1238,6 +1258,7 @@ static void vdev_attention(struct vae_dev *d, const vae_dev_attn_t *a, float *ou
 
 static iris_image *vae_decode_dev(iris_vae_t *vae, const float *latent,
                                   int latent_h, int latent_w) {
+    iris_dev_clear_error();
     if (!vae->dev && !vdev_load(vae)) return NULL;
     int h = latent_h * 2, w = latent_w * 2;   /* unpatchified latent size */
     if (!vdev_ensure_buffers(vae, h, w) ||
@@ -1316,6 +1337,11 @@ static iris_image *vae_decode_dev(iris_vae_t *vae, const float *latent,
         return NULL;
     }
     iris_dev_download(rgb, t1, (size_t)h * w * 3 * sizeof(float));
+    if (!iris_dev_ok()) {
+        iris_image_free(img);
+        free(rgb);
+        return NULL;
+    }
     for (size_t i = 0; i < (size_t)h * w * 3; i++) {
         float val = (rgb[i] + 1.0f) * 0.5f * 255.0f;
         if (val < 0) val = 0;
@@ -1356,6 +1382,8 @@ static int vdev_load_encoder(iris_vae_t *vae) {
         d->quant_b = vdev_f32(vae->quant_conv_bias, z2);
         ok &= d->quant_w && d->quant_b;
     }
+    ok &= iris_dev_ok();
+    if (!ok) vdev_free_encoder(vae, d);
     d->enc_loaded = ok;
     return ok;
 }
@@ -1363,6 +1391,7 @@ static int vdev_load_encoder(iris_vae_t *vae) {
 /* GPU encoder, same structure as iris_vae_encode(). img: [3, H, W]. */
 static float *vae_encode_dev(iris_vae_t *vae, const float *img, int H, int W,
                              int *out_h, int *out_w) {
+    iris_dev_clear_error();
     if (!vae->dev && !vdev_load(vae)) return NULL;
     if (!vae->dev->enc_loaded && !vdev_load_encoder(vae)) return NULL;
     if (!vdev_ensure_buffers(vae, H / 8, W / 8) ||
@@ -1431,6 +1460,11 @@ static float *vae_encode_dev(iris_vae_t *vae, const float *img, int H, int W,
         return NULL;
     }
     iris_dev_download(moments_hwc, x, n * sizeof(float));
+    if (!iris_dev_ok()) {
+        free(moments_hwc);
+        free(moments);
+        return NULL;
+    }
     for (int c = 0; c < z2; c++)
         for (size_t p = 0; p < (size_t)h * w; p++) moments[c * (size_t)h * w + p] = moments_hwc[p * z2 + c];
     free(moments_hwc);
@@ -1444,7 +1478,8 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
                                        int batch, int latent_h, int latent_w,
                                        int (*release_memory)(void *), void *opaque) {
     if (vae->tiny)
-        return batch == 1 ? iris_taef2_decode(vae->tiny, latent, latent_h, latent_w) : NULL;
+        return batch == 1 ? iris_taef2_decode_with_retry(vae->tiny, latent, latent_h, latent_w,
+                                                         release_memory, opaque) : NULL;
 #if !defined(VAE_DEV)
     (void)release_memory;
     (void)opaque;
@@ -1454,10 +1489,16 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
         iris_image *gpu_result = vae_decode_dev(vae, latent, latent_h, latent_w);
         if (!gpu_result && release_memory && release_memory(opaque))
             gpu_result = vae_decode_dev(vae, latent, latent_h, latent_w);
-        if (iris_dev_memory_available() != SIZE_MAX && vae->dev)
-            vdev_free_buffers(vae->dev);
-        if (gpu_result) return gpu_result;
+        if (gpu_result) {
+            if (iris_dev_memory_available() != SIZE_MAX && vae->dev)
+                vdev_free_buffers(vae->dev);
+            return gpu_result;
+        }
+        vdev_free(vae);
+        iris_dev_release_scratch();
         fprintf(stderr, "VAE: GPU decode failed, falling back\n");
+    } else if (!iris_dev_available() && vae->dev) {
+        vdev_free(vae);
     }
 #endif
 

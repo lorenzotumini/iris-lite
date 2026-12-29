@@ -596,9 +596,9 @@ For ROCm builds, use `OPENBLAS=1` for OpenBLAS on the CPU, `GPU_ARCH` to overrid
 `make cuda` targets the build machine's GPU by default. Set `GPU_ARCH` to
 build for a different GPU. For example, Pascal needs a compatible toolkit
 such as CUDA 12.4 and `GPU_ARCH=sm_61`. Set `NVCC` and `CUDA_HOME` for a
-nonstandard toolkit location. The build enables OpenBLAS when detected by
-`pkg-config`. Use `OPENBLAS=1` to request it explicitly (recommended for
-hybrid execution) or `OPENBLAS=0` for generic CPU kernels.
+nonstandard toolkit location. The build enables OpenBLAS when detected via
+`pkg-config` or a compiler link check. Use `OPENBLAS=1` to request it
+explicitly (recommended for hybrid execution) or `OPENBLAS=0` for generic CPU kernels.
 
 Start with `auto`. Use `-v` to see Qwen3 placement, FLUX.2 activation
 size, memory estimates, resident block counts and any fallback.
@@ -616,11 +616,13 @@ size, memory estimates, resident block counts and any fallback.
 | `hybrid` | Keep the CPU pipeline and offload eligible operations to CUDA in a bounded workspace. |
 | `cpu` | Disable both CUDA paths. |
 
-Set `IRIS_CUDA_MODE` before loading a model to select a mode for the process,
-including C API callers. The CLI flag takes precedence. Hardware support and
-allocation failures can still trigger fallback. Without usable CUDA, Iris
-uses the CPU. The model-aware hybrid selection targets FLUX.2. Z-Image and
-FLUX.3 retain their own device memory checks.
+Set `IRIS_CUDA_MODE` or call `iris_set_cuda_mode()` to select a mode for the
+process (`iris_get_cuda_mode()` and `iris_get_backend_info()` report the
+requested mode and active backend). Backend build targets also produce
+`libiris.a` with the matching backend objects. The CLI flag takes precedence.
+Hardware support and allocation failures can still trigger fallback. Without
+usable CUDA, Iris uses the CPU. The model-aware hybrid selection targets
+FLUX.2. Z-Image and FLUX.3 retain their own device memory checks.
 
 Qwen3, FLUX.2 and the VAE can use different paths in one generation.
 For FLUX.2, Iris counts actual target, reference and padded text rows,

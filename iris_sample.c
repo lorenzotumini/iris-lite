@@ -18,6 +18,12 @@
 #ifdef USE_METAL
 #include "iris_metal.h"
 #endif
+#ifdef IRIS_CUDA_UNIFIED
+#include "iris_dev.h"
+#endif
+#ifdef USE_CUDA_OFFLOAD
+#include "iris_cuda_offload.h"
+#endif
 
 /* Timing utilities for performance analysis - use wall-clock time */
 static double get_time_ms(void) {
@@ -252,6 +258,8 @@ typedef struct iris_vae iris_vae_t;
 
 /* Free cached mmap weights after denoising */
 extern void iris_transformer_free_mmap_cache_flux(iris_transformer_flux_t *tf);
+extern void iris_transformer_set_target_size_flux(iris_transformer_flux_t *tf,
+                                                  int target_h, int target_w);
 
 /* Forward declarations */
 extern float *iris_transformer_forward_flux(iris_transformer_flux_t *tf,
@@ -285,6 +293,17 @@ extern float *iris_transformer_forward_multirefs_flux(iris_transformer_flux_t *t
 extern iris_image *iris_vae_decode(iris_vae_t *vae, const float *latent,
                                    int batch, int latent_h, int latent_w);
 extern void iris_image_free(iris_image *img);
+
+static iris_image *decode_step_image(iris_vae_t *vae, const float *latent, int h, int w) {
+#ifdef IRIS_CUDA_UNIFIED
+    if (iris_dev_available()) iris_cuda_offload_trim();
+#endif
+    iris_image *img = iris_vae_decode(vae, latent, 1, h, w);
+#ifdef USE_CUDA_OFFLOAD
+    iris_cuda_offload_trim();
+#endif
+    return img;
+}
 
 /* At fixed resolution, FLUX.2 uses the same velocity for the Euler update
  * and the optional clean prediction. Reuse the spent velocity buffer
@@ -412,6 +431,11 @@ float *iris_sample_euler_flux(void *transformer, const iris_prediction_sink *pre
     double total_denoising_start = get_time_ms();
     double step_times[IRIS_MAX_STEPS];
 
+    /* Size unified CUDA placement for the final progressive resolution so
+     * steps 1-2 and 3-4 stay on the same backend without mid-run eviction. */
+    if (iris_progressive_flux(preset))
+        iris_transformer_set_target_size_flux(tf, target_h, target_w);
+
     for (int step = 0; step < num_steps; step++) {
         float t_curr = schedule[step];
         float t_next = schedule[step + 1];
@@ -479,8 +503,8 @@ float *iris_sample_euler_flux(void *transformer, const iris_prediction_sink *pre
 
         /* Step image callback - decode and display intermediate result */
         if (iris_step_image_callback && iris_step_image_vae && step + 1 < num_steps) {
-            iris_image *img = iris_vae_decode((iris_vae_t *)iris_step_image_vae,
-                                              z_curr, 1, h, w);
+            iris_image *img = decode_step_image((iris_vae_t *)iris_step_image_vae,
+                                                z_curr, h, w);
             if (img) {
                 iris_step_image_callback(step + 1, num_steps, img);
                 iris_image_free(img);
@@ -603,8 +627,8 @@ float *iris_sample_euler_zimage(void *transformer,
                 decode_w = step_w;
             }
 
-            iris_image *img = iris_vae_decode((iris_vae_t *)iris_step_image_vae,
-                                              decode_latent, 1, decode_h, decode_w);
+            iris_image *img = decode_step_image((iris_vae_t *)iris_step_image_vae,
+                                                decode_latent, decode_h, decode_w);
             if (img) {
                 iris_step_image_callback(step + 1, num_steps, img);
                 iris_image_free(img);
@@ -706,8 +730,8 @@ float *iris_sample_euler_cfg_flux(void *transformer, const iris_prediction_sink 
             progress_callback(step + 1, num_steps);
 
         if (iris_step_image_callback && iris_step_image_vae && step + 1 < num_steps) {
-            iris_image *img = iris_vae_decode((iris_vae_t *)iris_step_image_vae,
-                                              z_curr, 1, h, w);
+            iris_image *img = decode_step_image((iris_vae_t *)iris_step_image_vae,
+                                                z_curr, h, w);
             if (img) {
                 iris_step_image_callback(step + 1, num_steps, img);
                 iris_image_free(img);
@@ -784,8 +808,8 @@ float *iris_sample_euler_cfg_refs_flux(void *transformer, const iris_prediction_
             progress_callback(step + 1, num_steps);
 
         if (iris_step_image_callback && iris_step_image_vae && step + 1 < num_steps) {
-            iris_image *img = iris_vae_decode((iris_vae_t *)iris_step_image_vae,
-                                              z_curr, 1, h, w);
+            iris_image *img = decode_step_image((iris_vae_t *)iris_step_image_vae,
+                                                z_curr, h, w);
             if (img) {
                 iris_step_image_callback(step + 1, num_steps, img);
                 iris_image_free(img);
@@ -861,8 +885,8 @@ float *iris_sample_euler_cfg_multirefs_flux(void *transformer, const iris_predic
             progress_callback(step + 1, num_steps);
 
         if (iris_step_image_callback && iris_step_image_vae && step + 1 < num_steps) {
-            iris_image *img = iris_vae_decode((iris_vae_t *)iris_step_image_vae,
-                                              z_curr, 1, h, w);
+            iris_image *img = decode_step_image((iris_vae_t *)iris_step_image_vae,
+                                                z_curr, h, w);
             if (img) {
                 iris_step_image_callback(step + 1, num_steps, img);
                 iris_image_free(img);
@@ -959,8 +983,8 @@ float *iris_sample_euler_flux3(void *transformer,
             progress_callback(step + 1, num_steps);
 
         if (iris_step_image_callback && iris_step_image_vae && step + 1 < num_steps) {
-            iris_image *img = iris_vae_decode((iris_vae_t *)iris_step_image_vae,
-                                              z_curr, 1, h, w);
+            iris_image *img = decode_step_image((iris_vae_t *)iris_step_image_vae,
+                                                z_curr, h, w);
             if (img) {
                 iris_step_image_callback(step + 1, num_steps, img);
                 iris_image_free(img);
@@ -1024,8 +1048,8 @@ float *iris_sample_euler_ancestral(void *transformer,
 
         /* Step image callback - decode and display intermediate result */
         if (iris_step_image_callback && iris_step_image_vae && step + 1 < num_steps) {
-            iris_image *img = iris_vae_decode((iris_vae_t *)iris_step_image_vae,
-                                              z_curr, 1, h, w);
+            iris_image *img = decode_step_image((iris_vae_t *)iris_step_image_vae,
+                                                z_curr, h, w);
             if (img) {
                 iris_step_image_callback(step + 1, num_steps, img);
                 iris_image_free(img);
@@ -1097,8 +1121,8 @@ float *iris_sample_heun(void *transformer,
 
         /* Step image callback - decode and display intermediate result */
         if (iris_step_image_callback && iris_step_image_vae && step + 1 < num_steps) {
-            iris_image *img = iris_vae_decode((iris_vae_t *)iris_step_image_vae,
-                                              z_curr, 1, h, w);
+            iris_image *img = decode_step_image((iris_vae_t *)iris_step_image_vae,
+                                                z_curr, h, w);
             if (img) {
                 iris_step_image_callback(step + 1, num_steps, img);
                 iris_image_free(img);

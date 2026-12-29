@@ -1169,9 +1169,12 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
     /* Run through transformer layers */
 #ifdef QWEN3_DEV
     /* CUDA / ROCm: whole forward pass on the GPU, weights from the mmap */
-    if (model->use_mmap && (model->int8_scratch ? iris_dev_compact_available() : iris_dev_available()) &&
-        qwen3_forward_dev(model, seq_len, attention_mask, out_layers, num_out))
-        goto concatenate;
+    if (model->use_mmap && (model->int8_scratch ? iris_dev_compact_available() : iris_dev_available())) {
+        if (qwen3_forward_dev(model, seq_len, attention_mask, out_layers, num_out))
+            goto concatenate;
+    } else if (model->dev) {
+        qwen3_dev_free(model);
+    }
 #endif
 #ifdef USE_METAL
     /* Try fully GPU-resident path: 1 sync instead of 72, skips unneeded layers */
@@ -1481,6 +1484,9 @@ typedef struct {
 } qwen3_dev_layer_t;
 
 struct qwen3_dev {
+#ifdef IRIS_CUDA_UNIFIED
+    unsigned int cuda_mode_gen;
+#endif
     qwen3_dev_layer_t *layers;    /* [num_layers] */
     uint16_t *weight_scratch;     /* NULL for BF16 checkpoints */
     int streaming;
@@ -1621,9 +1627,17 @@ static void qwen3_dev_free(qwen3_model_t *model) {
 
 /* Upload layers up to last_layer and size the activations for seq tokens. */
 static int qwen3_dev_prepare(qwen3_model_t *model, int last_layer, int seq) {
+#ifdef IRIS_CUDA_UNIFIED
+    unsigned int gen = iris_cuda_mode_generation();
+    if (model->dev && model->dev->cuda_mode_gen != gen)
+        qwen3_dev_free(model);
+#endif
     if (!model->dev) {
         model->dev = calloc(1, sizeof(struct qwen3_dev));
         if (!model->dev) return 0;
+#ifdef IRIS_CUDA_UNIFIED
+        model->dev->cuda_mode_gen = gen;
+#endif
         model->dev->layers = calloc(model->num_layers, sizeof(qwen3_dev_layer_t));
         if (!model->dev->layers) return 0;
         size_t hidden = model->hidden_size;
@@ -1649,7 +1663,7 @@ static int qwen3_dev_prepare(qwen3_model_t *model, int last_layer, int seq) {
     while (!d->streaming && d->num_loaded <= last_layer) {
         int ok = qwen3_dev_load_layer(model, &d->layers[d->num_loaded], d->num_loaded);
         d->num_loaded++;   /* free() handles a partially uploaded layer */
-        if (!ok) return 0;
+        if (!ok || !iris_dev_ok()) return 0;
     }
     if (seq > d->seq) {
         size_t hidden = model->hidden_size, inter = model->intermediate_size;
@@ -1683,6 +1697,7 @@ static int qwen3_dev_prepare(qwen3_model_t *model, int last_layer, int seq) {
 static int qwen3_forward_dev(qwen3_model_t *model, int seq_len, const int *attention_mask,
                              const int *out_layers, int num_out) {
     int last_layer = out_layers[num_out - 1];
+    iris_dev_clear_error();
     if (!qwen3_dev_prepare(model, last_layer, seq_len)) goto fail;
     struct qwen3_dev *d = model->dev;
     int hidden = model->hidden_size, inter = model->intermediate_size, hd = model->head_dim;
@@ -1694,11 +1709,12 @@ static int qwen3_forward_dev(qwen3_model_t *model, int seq_len, const int *atten
     iris_dev_upload(d->rope_cos, model->rope_cos, (size_t)seq_len * (hd / 2) * sizeof(float));
     iris_dev_upload(d->rope_sin, model->rope_sin, (size_t)seq_len * (hd / 2) * sizeof(float));
     if (attention_mask) iris_dev_upload(d->mask, attention_mask, seq_len * sizeof(int));
+    if (!iris_dev_ok()) goto fail;
 
     for (int l = 0; l <= last_layer; l++) {
         qwen3_dev_layer_t temporary = {0};
         qwen3_dev_layer_t *dl = d->streaming ? &temporary : &d->layers[l];
-        if (d->streaming && !qwen3_dev_load_layer(model, dl, l)) {
+        if (d->streaming && (!qwen3_dev_load_layer(model, dl, l) || !iris_dev_ok())) {
             qwen3_dev_free_layer(dl);
             goto fail;
         }
@@ -1727,14 +1743,20 @@ static int qwen3_forward_dev(qwen3_model_t *model, int seq_len, const int *atten
             if (l == out_layers[i])
                 iris_dev_download(model->layer_outputs[i], d->x,
                                   (size_t)seq_len * hidden * sizeof(float));
+        if (!iris_dev_ok()) {
+            if (d->streaming) qwen3_dev_free_layer(dl);
+            goto fail;
+        }
         if (d->streaming) qwen3_dev_free_layer(dl);
         if (iris_text_progress_callback)
             iris_text_progress_callback(l, model->num_layers);
     }
     return 1;
 fail:
-    fprintf(stderr, "Qwen3: GPU allocation failed, falling back\n");
+    fprintf(stderr, "Qwen3: GPU encoding failed, falling back\n");
     qwen3_dev_free(model);
+    /* The hybrid fallback checks CUDA's per-thread error on its first projection. */
+    iris_dev_clear_error();
     return 0;
 }
 #endif /* QWEN3_DEV */

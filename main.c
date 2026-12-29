@@ -281,6 +281,18 @@ static void print_usage(const char *prog) {
  * Main
  * ======================================================================== */
 
+static void cleanup_backends(void) {
+    static int cleaned = 0;
+    if (cleaned) return;
+    cleaned = 1;
+#ifdef USE_METAL
+    iris_metal_cleanup();
+#endif
+#ifdef IRIS_DEV
+    iris_dev_cleanup();
+#endif
+}
+
 int main(int argc, char *argv[]) {
 #ifdef USE_METAL
     iris_metal_init();
@@ -369,12 +381,15 @@ int main(int argc, char *argv[]) {
     int force_base = 0;
     int no_license_info = 0;
     int blas_threads = 0; (void)blas_threads;
+#ifdef IRIS_CUDA_UNIFIED
+    const char *cuda_mode_arg = NULL;
+#endif
     term_graphics_proto graphics_proto = detect_terminal_graphics();
 
     int opt;
     while ((opt = getopt_long(argc, argv, "d:p:o:W:H:s:g:S:i:t:e:n:qvhVmMD",
                               long_options, NULL)) != -1) {
-        if (opt != 271 && opt != 'i' && opt != 'o' && opt != 'k' && opt != 'q' &&
+        if (opt != 271 && opt != 274 && opt != 'i' && opt != 'o' && opt != 'k' && opt != 'q' &&
             opt != 'v' && opt != 259 && opt != 'z') generation_args = 1;
         switch (opt) {
             case 'd': model_dir = optarg; break;
@@ -399,10 +414,7 @@ int main(int argc, char *argv[]) {
             case 'v': output_level = OUTPUT_VERBOSE; iris_verbose = 1; break;
 #ifdef IRIS_CUDA_UNIFIED
             case 274:
-                if (!*optarg || setenv("IRIS_CUDA_MODE", optarg, 1) != 0) {
-                    fprintf(stderr, "Error: could not set --cuda-mode\n");
-                    return 1;
-                }
+                cuda_mode_arg = optarg;
                 break;
 #endif
             case 'h': print_usage(argv[0]); return 0;
@@ -484,59 +496,18 @@ int main(int argc, char *argv[]) {
 #endif
 
 #ifdef IRIS_CUDA_UNIFIED
-    if (iris_cuda_mode() == IRIS_CUDA_INVALID) {
-        fprintf(stderr, "Error: invalid --cuda-mode or IRIS_CUDA_MODE '%s' (choose auto, device, stream, hybrid or cpu)\n",
+    if (cuda_mode_arg) {
+        if (iris_set_cuda_mode(cuda_mode_arg) != 0) {
+            fprintf(stderr, "Error: invalid --cuda-mode '%s' (choose auto, device, stream, hybrid or cpu)\n",
+                    cuda_mode_arg);
+            return 1;
+        }
+    } else if (iris_cuda_mode() == IRIS_CUDA_INVALID) {
+        fprintf(stderr, "Error: invalid IRIS_CUDA_MODE '%s' (choose auto, device, stream, hybrid or cpu)\n",
                 getenv("IRIS_CUDA_MODE"));
         return 1;
     }
 #endif
-#ifdef IRIS_DEV
-    iris_dev_init();
-#endif
-    /* Backend banner (suppressed by --quiet) */
-    if (output_level != OUTPUT_QUIET) {
-#ifdef IRIS_CUDA_UNIFIED
-        const char *request = getenv("IRIS_CUDA_MODE");
-        const char *backend = iris_dev_available() ? "device" :
-                              iris_cuda_offload_available() ? "hybrid" : "CPU";
-        fprintf(stderr, "CUDA: %s, requested %s, using %s\n", iris_dev_name(),
-                request && *request ? request : "auto", backend);
-#elif defined(IRIS_DEV)
-        if (iris_dev_available())
-            fprintf(stderr, "GPU: %s\n", iris_dev_name());
-        else
-            fprintf(stderr, "GPU: none found, running on the CPU\n");
-#endif
-#ifdef USE_METAL
-        if (iris_metal_available()) {
-            long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-            char cpu_brand[128] = "Apple Silicon";
-            size_t len = sizeof(cpu_brand);
-            sysctlbyname("machdep.cpu.brand_string", cpu_brand, &len, NULL, 0);
-            fprintf(stderr, "MPS: Metal GPU | %s | %ld cores\n", cpu_brand, ncpu);
-        }
-#elif defined(USE_BLAS)
-#ifdef __APPLE__
-        {
-            char cpu_brand[128] = "Apple Silicon";
-            size_t len = sizeof(cpu_brand);
-            sysctlbyname("machdep.cpu.brand_string", cpu_brand, &len, NULL, 0);
-            long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-            fprintf(stderr, "BLAS: Accelerate | %s | %ld cores\n", cpu_brand, ncpu);
-            if (blas_threads > 0)
-                fprintf(stderr, "Warning: --blas-threads ignored (Accelerate manages threading automatically)\n");
-        }
-#else
-        fprintf(stderr, "BLAS: OpenBLAS | %s | %d threads / %d procs\n",
-                openblas_get_corename(),
-                openblas_get_num_threads(),
-                openblas_get_num_procs());
-        fprintf(stderr, "      %s\n", openblas_get_config());
-#endif
-#else
-        fprintf(stderr, "CPU: generic C kernels\n");
-#endif
-    }
 
     if (!model_dir && upscale) {
         if (num_inputs != 1 || !output_path || generation_args || optind != argc) {
@@ -619,6 +590,54 @@ int main(int argc, char *argv[]) {
     if (steps_set && (params.num_steps < 1 || params.num_steps > IRIS_MAX_STEPS)) {
         fprintf(stderr, "Error: Steps must be between 1 and %d\n", IRIS_MAX_STEPS);
         return 1;
+    }
+
+#ifdef IRIS_DEV
+    iris_dev_init();
+#endif
+    atexit(cleanup_backends);
+    /* Backend banner (suppressed by --quiet) */
+    if (output_level != OUTPUT_QUIET) {
+#ifdef IRIS_CUDA_UNIFIED
+        iris_backend_info info;
+        iris_get_backend_info(&info);
+        fprintf(stderr, "CUDA: %s, requested %s, using %s\n", info.device,
+                info.cuda_mode, strcmp(info.execution, "cpu") == 0 ? "CPU" : info.execution);
+#elif defined(IRIS_DEV)
+        if (iris_dev_available())
+            fprintf(stderr, "GPU: %s\n", iris_dev_name());
+        else
+            fprintf(stderr, "GPU: none found, running on the CPU\n");
+#endif
+#ifdef USE_METAL
+        if (iris_metal_available()) {
+            long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+            char cpu_brand[128] = "Apple Silicon";
+            size_t len = sizeof(cpu_brand);
+            sysctlbyname("machdep.cpu.brand_string", cpu_brand, &len, NULL, 0);
+            fprintf(stderr, "MPS: Metal GPU | %s | %ld cores\n", cpu_brand, ncpu);
+        }
+#elif defined(USE_BLAS)
+#ifdef __APPLE__
+        {
+            char cpu_brand[128] = "Apple Silicon";
+            size_t len = sizeof(cpu_brand);
+            sysctlbyname("machdep.cpu.brand_string", cpu_brand, &len, NULL, 0);
+            long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+            fprintf(stderr, "BLAS: Accelerate | %s | %ld cores\n", cpu_brand, ncpu);
+            if (blas_threads > 0)
+                fprintf(stderr, "Warning: --blas-threads ignored (Accelerate manages threading automatically)\n");
+        }
+#else
+        fprintf(stderr, "BLAS: OpenBLAS | %s | %d threads / %d procs\n",
+                openblas_get_corename(),
+                openblas_get_num_threads(),
+                openblas_get_num_procs());
+        fprintf(stderr, "      %s\n", openblas_get_config());
+#endif
+#else
+        fprintf(stderr, "CPU: generic C kernels\n");
+#endif
     }
 
     /* Set seed */
@@ -951,13 +970,7 @@ int main(int argc, char *argv[]) {
     /* Cleanup */
     iris_image_free(output);
     iris_free(ctx);
-
-#ifdef USE_METAL
-    iris_metal_cleanup();
-#endif
-#ifdef IRIS_DEV
-    iris_dev_cleanup();
-#endif
+    cleanup_backends();
 
     return preview_error ? 1 : 0;
 }

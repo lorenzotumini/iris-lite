@@ -68,7 +68,7 @@ endif
 # Backend: generic (pure C, no BLAS)
 # =============================================================================
 generic: CFLAGS = $(CFLAGS_BASE) -DGENERIC_BUILD
-generic: clean $(TARGET)
+generic: clean $(TARGET) $(LIB)
 	@echo ""
 	@echo "Built with GENERIC backend (pure C, no BLAS)"
 	@echo "This will be slow but has zero dependencies."
@@ -83,7 +83,7 @@ else
 blas: CFLAGS = $(CFLAGS_BASE) -DUSE_BLAS -DUSE_OPENBLAS -I/usr/include/openblas
 blas: LDFLAGS += -lopenblas
 endif
-blas: clean $(TARGET)
+blas: clean $(TARGET) $(LIB)
 	@echo ""
 	@echo "Built with BLAS backend (~30x faster than generic)"
 
@@ -96,22 +96,24 @@ NVCC ?= nvcc
 HIPCC ?= hipcc
 CUDA_HOME ?= /usr/local/cuda
 ROCM_HOME ?= /opt/rocm
+DETECT_OPENBLAS = $(shell (pkg-config --exists openblas 2>/dev/null || printf '#include <cblas.h>\nint main(void){return 0;}\n' | $(CC) -x c - -I/usr/include/openblas -lopenblas -o /dev/null 2>/dev/null) && echo 1)
 DEV_CFLAGS = $(CFLAGS_BASE) -DIRIS_DEV $(if $(filter-out 0,$(OPENBLAS)),-DUSE_BLAS -DUSE_OPENBLAS -I/usr/include/openblas)
 DEV_BLAS_LIBS = $(if $(filter-out 0,$(OPENBLAS)),-lopenblas)
 CUDA_CFLAGS = $(DEV_CFLAGS) -DIRIS_CUDA_UNIFIED -DUSE_CUDA_OFFLOAD -DUSE_CUDA_TAEF2
 CUDA_CC = $(NVCC) -O3 -arch=$(or $(GPU_ARCH),native) -DIRIS_CUDA_UNIFIED
 
-cuda: OPENBLAS ?= $(shell pkg-config --exists openblas 2>/dev/null && echo 1)
+cuda: OPENBLAS ?= $(DETECT_OPENBLAS)
 cuda: clean
-	@$(MAKE) --no-print-directory $(TARGET) DEV_OBJS="iris_cuda.o iris_cuda_offload.o" CFLAGS="$(CUDA_CFLAGS)" \
+	@$(MAKE) --no-print-directory $(TARGET) $(LIB) DEV_OBJS="iris_cuda.o iris_cuda_offload.o" CFLAGS="$(CUDA_CFLAGS)" \
 		DEV_CC="$(CUDA_CC) -x cu" \
 		DEV_LDFLAGS="-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ $(DEV_BLAS_LIBS)"
 	@echo ""
 	@echo "Built with unified CUDA backend$(if $(DEV_BLAS_LIBS), and OpenBLAS)"
+	$(if $(DEV_BLAS_LIBS),,@echo "Note: OpenBLAS not detected; CPU and hybrid fallbacks use generic C kernels (install OpenBLAS or pass OPENBLAS=1)")
 
 # Keep the inference pipeline on CPU and offload large projections.
 cuda-offload: clean
-	@$(MAKE) --no-print-directory $(TARGET) DEV_OBJS=iris_cuda_offload.o \
+	@$(MAKE) --no-print-directory $(TARGET) $(LIB) DEV_OBJS=iris_cuda_offload.o \
 		CFLAGS="$(CFLAGS_BASE) -DUSE_BLAS -DUSE_OPENBLAS -DUSE_CUDA_OFFLOAD -I/usr/include/openblas" \
 		DEV_CC="$(NVCC) -O3 -arch=$(or $(GPU_ARCH),sm_61) -x cu" \
 		DEV_LDFLAGS="-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ -lopenblas"
@@ -120,12 +122,13 @@ cuda-offload: clean
 iris_cuda_offload.o: iris_cuda_offload.cu iris_cuda_offload.h iris_cuda_taef2.cuh iris_taef2.h iris_upscale.h iris.h
 	$(DEV_CC) -c -o $@ $<
 
+rocm: OPENBLAS ?= $(DETECT_OPENBLAS)
 rocm: clean
-	@$(MAKE) --no-print-directory $(TARGET) DEV_OBJS=iris_cuda.o CFLAGS="$(DEV_CFLAGS)" \
+	@$(MAKE) --no-print-directory $(TARGET) $(LIB) DEV_OBJS=iris_cuda.o CFLAGS="$(DEV_CFLAGS)" \
 		DEV_CC="$(HIPCC) -O3 --offload-arch=$(or $(GPU_ARCH),native) -DIRIS_HIP -x hip" \
 		DEV_LDFLAGS="-L$(ROCM_HOME)/lib -lhipblas -lamdhip64 -lstdc++ $(DEV_BLAS_LIBS)"
 	@echo ""
-	@echo "Built with ROCm backend"
+	@echo "Built with ROCm backend$(if $(DEV_BLAS_LIBS), and OpenBLAS)"
 
 iris_cuda.o: iris_cuda.cu iris_dev.h iris_cuda_taef2.cuh iris_taef2.h iris.h
 	$(DEV_CC) -c -o $@ $<
@@ -145,6 +148,7 @@ mps: clean mps-build
 
 mps-build: $(SRCS:.c=.mps.o) $(CLI_SRCS:.c=.mps.o) iris_metal.o iris_dev_metal.o main.mps.o
 	$(CC) $(MPS_CFLAGS) -o $(TARGET) $^ $(MPS_LDFLAGS)
+	ar rcs $(LIB) $(SRCS:.c=.mps.o) iris_metal.o iris_dev_metal.o
 
 %.mps.o: %.c iris.h iris_kernels.h
 	$(CC) $(MPS_CFLAGS) -c -o $@ $<
@@ -178,14 +182,14 @@ $(TARGET): $(OBJS) $(CLI_OBJS) main.o $(DEV_OBJS)
 
 lib: $(LIB)
 
-$(LIB): $(OBJS)
+$(LIB): $(OBJS) $(DEV_OBJS)
 	ar rcs $@ $^
 
 %.o: %.c iris.h iris_kernels.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 iris_safetensors.o iris_transformer_flux.o: iris_safetensors.h
-iris_transformer_flux.o: iris_cuda_offload.h
+iris_transformer_flux.o iris_sample.o iris_upscale.o: iris_cuda_offload.h
 iris_cuda.o iris_cuda_offload.o $(OBJS) main.o: iris_cuda_policy.h
 
 iris-quantize: iris_quantize.c iris_safetensors.c iris_safetensors.h
@@ -223,7 +227,7 @@ test-cuda-policy:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
 	$(CC) $(CFLAGS_BASE) -I. debug/test_cuda_policy.c -o "$$tmp/test"; "$$tmp/test"
 
-test-cuda-compact test-cuda-bf16: OPENBLAS ?= $(shell pkg-config --exists openblas 2>/dev/null && echo 1)
+test-cuda-compact test-cuda-bf16: OPENBLAS ?= $(DETECT_OPENBLAS)
 test-cuda-compact test-cuda-bf16:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test" "$$tmp/backend.o" "$$tmp/hybrid.o"; rmdir "$$tmp"' EXIT; \
 	$(CUDA_CC) -c iris_cuda.cu -o "$$tmp/backend.o"; \
@@ -231,6 +235,7 @@ test-cuda-compact test-cuda-bf16:
 	$(CC) $(CUDA_CFLAGS) -I. debug/test_cuda_streaming.c $(SRCS) "$$tmp/backend.o" "$$tmp/hybrid.o" \
 		-Wl,--wrap=iris_dev_memory_available -Wl,--wrap=iris_dev_restage_int8 -Wl,--wrap=iris_dev_restage \
 		-Wl,--wrap=iris_dev_alloc -Wl,--wrap=iris_cuda_offload_single_block \
+		-Wl,--wrap=iris_dev_upload -Wl,--wrap=safetensors_get_f32 \
 		-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ $(DEV_BLAS_LIBS) $(LDFLAGS) -o "$$tmp/test"; \
 	IRIS_CUDA_MODE=auto "$$tmp/test" $(if $(filter test-cuda-bf16,$@),bf16 "$(MODEL_DIR)",compact "$(QUALITY_DIR)")
 

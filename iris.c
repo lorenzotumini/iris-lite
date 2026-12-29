@@ -11,9 +11,10 @@
 #ifdef USE_CUDA_OFFLOAD
 #include "iris_cuda_offload.h"
 #endif
-#if defined(IRIS_DEV) && !defined(USE_METAL)
+#ifdef IRIS_DEV
 #include "iris_dev.h"
 #endif
+#include "iris_cuda_policy.h"
 #include "iris_kernels.h"
 #include "iris_safetensors.h"
 #include "iris_qwen3.h"
@@ -65,6 +66,7 @@ extern iris_transformer_flux_t *iris_transformer_load_flux(FILE *f);
 extern iris_transformer_flux_t *iris_transformer_load_safetensors_flux(const char *model_dir);
 extern iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char *model_dir);
 extern void iris_transformer_free_flux(iris_transformer_flux_t *tf);
+extern int iris_transformer_has_dev_flux(const iris_transformer_flux_t *tf);
 extern float *iris_transformer_forward_flux(iris_transformer_flux_t *tf,
                                         const float *img_latent, int img_h, int img_w,
                                         const float *txt_emb, int txt_seq,
@@ -223,6 +225,7 @@ struct iris_ctx {
 
     /* Memory mode */
     int use_mmap;  /* Use mmap for text encoder (lower memory, slower) */
+    int in_sampling; /* Guard against freeing active transformer during preview decode */
     int cache_refs, cached_count;
     iris_cached_ref cached_refs[REF_CACHE_SLOTS];  /* Most recently used first */
 };
@@ -237,6 +240,123 @@ const char *iris_get_error(void) {
 static void set_error(const char *msg) {
     strncpy(g_error_msg, msg, sizeof(g_error_msg) - 1);
     g_error_msg[sizeof(g_error_msg) - 1] = '\0';
+}
+
+#ifdef IRIS_CUDA_UNIFIED
+static int g_cuda_mode_set = 0;
+static iris_cuda_mode_t g_cuda_mode_override = IRIS_CUDA_AUTO;
+static unsigned int g_cuda_mode_gen = 0;
+
+iris_cuda_mode_t iris_cuda_active_mode(void) {
+    if (g_cuda_mode_set) return g_cuda_mode_override;
+    return iris_cuda_parse_mode(getenv("IRIS_CUDA_MODE"));
+}
+
+unsigned int iris_cuda_mode_generation(void) {
+    return g_cuda_mode_gen;
+}
+#endif
+
+int iris_set_cuda_mode(const char *mode) {
+    if (!mode) {
+#ifdef IRIS_CUDA_UNIFIED
+        iris_cuda_mode_t before = iris_cuda_active_mode();
+        g_cuda_mode_set = 0;
+        iris_cuda_mode_t active = iris_cuda_active_mode();
+        if (active != before) g_cuda_mode_gen++;
+        if (active == IRIS_CUDA_HYBRID || active == IRIS_CUDA_CPU)
+            iris_dev_release_scratch();
+        if (active == IRIS_CUDA_CPU)
+            iris_cuda_offload_trim();
+#endif
+        return 0;
+    }
+    if (!*mode) {
+        set_error("Invalid CUDA mode (choose auto, device, stream, hybrid or cpu)");
+        return -1;
+    }
+    iris_cuda_mode_t parsed = iris_cuda_parse_mode(mode);
+    if (parsed == IRIS_CUDA_INVALID) {
+        set_error("Invalid CUDA mode (choose auto, device, stream, hybrid or cpu)");
+        return -1;
+    }
+#ifdef IRIS_CUDA_UNIFIED
+    iris_cuda_mode_t before = iris_cuda_active_mode();
+    g_cuda_mode_override = parsed;
+    g_cuda_mode_set = 1;
+    if (parsed != before) g_cuda_mode_gen++;
+    if (parsed == IRIS_CUDA_HYBRID || parsed == IRIS_CUDA_CPU)
+        iris_dev_release_scratch();
+    if (parsed == IRIS_CUDA_CPU)
+        iris_cuda_offload_trim();
+    return 0;
+#else
+    if (parsed == IRIS_CUDA_AUTO) return 0;
+    set_error("CUDA mode selection requires the unified CUDA build");
+    return -1;
+#endif
+}
+
+const char *iris_get_cuda_mode(void) {
+#ifdef IRIS_CUDA_UNIFIED
+    return iris_cuda_mode_name(iris_cuda_active_mode());
+#else
+    return "auto";
+#endif
+}
+
+void iris_get_backend_info(iris_backend_info *info) {
+    if (!info) return;
+    memset(info, 0, sizeof(*info));
+    info->cuda_mode = iris_get_cuda_mode();
+#ifdef IRIS_CUDA_UNIFIED
+    iris_dev_init();
+    int dev = iris_dev_available();
+    int hyb = !dev && iris_cuda_offload_available();
+    info->backend = iris_dev_backend_name();
+    info->device = iris_dev_name();
+    info->execution = dev ? "device" : hyb ? "hybrid" : "cpu";
+    info->gpu_available = dev || hyb;
+    info->compact_available = iris_dev_compact_available();
+#elif defined(USE_CUDA_OFFLOAD)
+    int hyb = iris_cuda_offload_available();
+    info->backend = "cuda-offload";
+    info->device = iris_cuda_offload_device_name();
+    info->execution = hyb ? "hybrid" : "cpu";
+    info->gpu_available = hyb;
+#elif defined(USE_METAL)
+#ifdef IRIS_DEV
+    iris_dev_init();
+    int dev = iris_dev_available();
+#else
+    int dev = 0;
+#endif
+    int metal = iris_metal_available();
+    info->backend = "mps";
+#ifdef IRIS_DEV
+    info->device = dev ? iris_dev_name() : metal ? "Apple Silicon" : "none";
+#else
+    info->device = metal ? "Apple Silicon" : "none";
+#endif
+    info->execution = (dev || metal) ? "device" : "cpu";
+    info->gpu_available = dev || metal;
+#elif defined(IRIS_DEV)
+    iris_dev_init();
+    int dev = iris_dev_available();
+    info->backend = iris_dev_backend_name();
+    info->device = iris_dev_name();
+    info->execution = dev ? "device" : "cpu";
+    info->gpu_available = dev;
+    info->compact_available = iris_dev_compact_available();
+#elif defined(USE_BLAS)
+    info->backend = "blas";
+    info->device = "CPU";
+    info->execution = "cpu";
+#else
+    info->backend = "cpu";
+    info->device = "CPU";
+    info->execution = "cpu";
+#endif
 }
 
 int iris_set_prediction_callback(iris_ctx *ctx, iris_prediction_cb_t callback, void *user) {
@@ -759,6 +879,9 @@ void iris_free(iris_ctx *ctx) {
     iris_transformer_free_flux(ctx->transformer);
     iris_transformer_free_zimage(ctx->zi_transformer);
     iris_transformer_free_flux3(ctx->flux3_transformer);
+#if defined(IRIS_DEV) && !defined(USE_METAL)
+    iris_dev_release_scratch();
+#endif
 
     free(ctx);
 }
@@ -880,12 +1003,19 @@ void iris_release_text_encoder(iris_ctx *ctx) {
 #if defined(IRIS_DEV) && !defined(USE_METAL)
 static int iris_release_transformers_for_decode(void *opaque) {
     iris_ctx *ctx = opaque;
+    int freed = iris_dev_release_scratch();
+    if (ctx->in_sampling) return freed;
+    int had_flux = iris_transformer_has_dev_flux(ctx->transformer);
+    int had_other = ctx->flux3_transformer != NULL || ctx->zi_transformer != NULL;
+    if (!had_flux && !had_other) return freed;
     if (iris_verbose)
         fprintf(stderr, "VAE: releasing transformer weights and retrying GPU decode\n");
-    iris_transformer_free_flux(ctx->transformer);
+    if (had_flux) {
+        iris_transformer_free_flux(ctx->transformer);
+        ctx->transformer = NULL;
+    }
     iris_transformer_free_flux3(ctx->flux3_transformer);
     iris_transformer_free_zimage(ctx->zi_transformer);
-    ctx->transformer = NULL;
     ctx->flux3_transformer = NULL;
     ctx->zi_transformer = NULL;
     iris_dev_release_scratch();
@@ -1152,6 +1282,7 @@ static iris_image *iris_generate_zimage_with_embeddings(iris_ctx *ctx,
 
     /* Sample using Z-Image Euler method.
      * The transformer takes [in_ch, pre_h, pre_w] and returns same shape. */
+    ctx->in_sampling = 1;
     float *denoised = iris_sample_euler_zimage(
         ctx->zi_transformer, z, 1, in_ch, pre_h, pre_w,
         ps,
@@ -1159,6 +1290,7 @@ static iris_image *iris_generate_zimage_with_embeddings(iris_ctx *ctx,
         schedule, p.num_steps,
         NULL
     );
+    ctx->in_sampling = 0;
 
     free(z);
     free(schedule);
@@ -1238,11 +1370,13 @@ static iris_image *iris_generate_flux3_with_embeddings(iris_ctx *ctx,
     float *z = iris_init_noise(1, IRIS_LATENT_CHANNELS, latent_h, latent_w, seed);
     float *schedule = iris_selected_flux3_schedule(&p, latent_h * latent_w);
 
+    ctx->in_sampling = 1;
     float *latent = iris_sample_euler_flux3(ctx->flux3_transformer, z,
                                             IRIS_LATENT_CHANNELS, latent_h, latent_w,
                                             text_emb, text_seq, uncond_emb, uncond_seq,
                                             NULL, NULL, NULL, 0,
                                             schedule, p.num_steps, guidance, NULL);
+    ctx->in_sampling = 0;
     free(z);
     free(schedule);
     if (!latent) {
@@ -1421,11 +1555,13 @@ static iris_image *iris_generate_flux3_refs(iris_ctx *ctx, const char *prompt,
     int64_t seed = (p.seed < 0) ? (int64_t)time(NULL) : p.seed;
     float *z = iris_init_noise(1, IRIS_LATENT_CHANNELS, latent_h, latent_w, seed);
     float *schedule = iris_selected_flux3_schedule(&p, latent_h * latent_w);
+    ctx->in_sampling = 1;
     float *latent = iris_sample_euler_flux3(ctx->flux3_transformer, z,
                                             IRIS_LATENT_CHANNELS, latent_h, latent_w,
                                             text_emb, text_seq, uncond_emb, uncond_seq,
                                             (const float *const *)lat, lh, lw, num_refs,
                                             schedule, p.num_steps, guidance, NULL);
+    ctx->in_sampling = 0;
     free(z);
     free(schedule);
     if (!latent) {
@@ -1587,6 +1723,7 @@ iris_image *iris_generate(iris_ctx *ctx, const char *prompt,
 
     /* Sample */
     float *latent;
+    ctx->in_sampling = 1;
     if (ctx->is_distilled) {
         latent = iris_sample_euler_flux(
             ctx->transformer, &ctx->predictions,
@@ -1606,6 +1743,7 @@ iris_image *iris_generate(iris_ctx *ctx, const char *prompt,
             NULL
         );
     }
+    ctx->in_sampling = 0;
 
     free(z);
     free(schedule);
@@ -1705,6 +1843,7 @@ iris_image *iris_generate_with_embeddings(iris_ctx *ctx,
 
     /* Sample - note: pre-computed embeddings only support distilled path.
      * CFG requires two embeddings which the caller doesn't provide. */
+    ctx->in_sampling = 1;
     float *latent = iris_sample_euler_flux(
         ctx->transformer, &ctx->predictions,
         z, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
@@ -1712,6 +1851,7 @@ iris_image *iris_generate_with_embeddings(iris_ctx *ctx,
         schedule, p.num_steps, p.schedule,
         NULL  /* progress_callback */
     );
+    ctx->in_sampling = 0;
 
     free(z);
     free(schedule);
@@ -1806,6 +1946,7 @@ iris_image *iris_generate_with_embeddings_and_noise(iris_ctx *ctx,
     float *schedule = iris_selected_schedule(&p, image_seq_len);
 
     /* Sample */
+    ctx->in_sampling = 1;
     float *latent = iris_sample_euler_flux(
         ctx->transformer, &ctx->predictions,
         z, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
@@ -1813,6 +1954,7 @@ iris_image *iris_generate_with_embeddings_and_noise(iris_ctx *ctx,
         schedule, p.num_steps, p.schedule,
         NULL  /* progress_callback */
     );
+    ctx->in_sampling = 0;
 
     free(z);
     free(schedule);
@@ -2059,6 +2201,7 @@ iris_image *iris_img2img(iris_ctx *ctx, const char *prompt,
 
     /* Sample using in-context conditioning */
     float *latent;
+    ctx->in_sampling = 1;
     if (ctx->is_distilled) {
         latent = iris_sample_euler_flux(
             ctx->transformer, &ctx->predictions,
@@ -2081,6 +2224,7 @@ iris_image *iris_img2img(iris_ctx *ctx, const char *prompt,
             NULL
         );
     }
+    ctx->in_sampling = 0;
 
     free(z);
     free(img_latent);
@@ -2296,6 +2440,7 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
 
     /* Sample with multi-reference conditioning */
     float *latent;
+    ctx->in_sampling = 1;
     if (ctx->is_distilled) {
         latent = iris_sample_euler_flux(
             ctx->transformer, &ctx->predictions,
@@ -2317,6 +2462,7 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
             NULL
         );
     }
+    ctx->in_sampling = 0;
 
     /* Cleanup */
     free(z);
@@ -2478,7 +2624,7 @@ iris_image *iris_decode_latent(iris_ctx *ctx, const float *latent,
                                int latent_h, int latent_w) {
     if (!ctx || !latent || !ctx->vae) return NULL;
     if (iris_phase_callback) iris_phase_callback("decoding image", 0);
-    iris_image *img = iris_vae_decode(ctx->vae, latent, 1, latent_h, latent_w);
+    iris_image *img = iris_decode_final(ctx, latent, latent_h, latent_w);
     if (iris_phase_callback) iris_phase_callback("decoding image", 1);
     return img;
 }
@@ -2578,6 +2724,7 @@ iris_image *iris_img2img_debug_py(iris_ctx *ctx, const iris_params *params) {
     float *schedule = iris_selected_schedule(&p, image_seq_len);
 
     /* Sample with refs */
+    ctx->in_sampling = 1;
     float *latent = iris_sample_euler_flux(
         ctx->transformer, &ctx->predictions,
         noise, 1, IRIS_LATENT_CHANNELS, latent_h, latent_w,
@@ -2586,6 +2733,7 @@ iris_image *iris_img2img_debug_py(iris_ctx *ctx, const iris_params *params) {
         schedule, p.num_steps, p.schedule,
         NULL  /* progress_callback */
     );
+    ctx->in_sampling = 0;
 
     free(noise);
     free(ref_latent);
