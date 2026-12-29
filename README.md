@@ -79,6 +79,12 @@ If a face, detail or composition looks off, try the same seed with
 `--text-context 512`. This restores the original conditioning and can
 produce a different result. It takes longer for short prompts.
 
+The original BF16 distilled FLUX.2 Klein 4B model keeps 512 positions by
+default. Pass `--text-context adaptive` to use Quality's shorter padding
+for this model, or call `iris_set_text_context(ctx, IRIS_TEXT_CONTEXT_ADAPTIVE)`.
+This can change the image even with the same seed. See the
+[BF16 CUDA measurements](LOW_MEMORY_ROADMAP.md#bf16-on-desktop-cuda).
+
 For one-step text-to-image drafts, download **Fast** instead:
 
 ```bash
@@ -472,7 +478,7 @@ active encoder clears cached reference latents.
     --no-license-info Suppress non-commercial license warning (9B model)
 -e, --embeddings PATH Load pre-computed text embeddings (advanced)
     --save-embeddings PATH Save exact FP32 prompt embeddings and exit
-    --text-context MODE Quality prompt length: auto (default) or 512 (original)
+    --text-context MODE FLUX.2 prompt length: auto (default), adaptive (distilled 4B), 512
 -h, --help            Show help
 ```
 
@@ -596,7 +602,7 @@ Results can differ from FP32 CPU and hybrid runs. TAEF2 uses the same FP32
 CUDA kernels as the hybrid build and releases its workspace after each call.
 
 The device backend checks free VRAM separately for Qwen3 and the transformer.
-When a compact transformer exceeds the weight budget, Iris keeps as many
+When a BF16 or compact FLUX.2 transformer exceeds the weight budget, Iris keeps as many
 blocks resident as the budget permits and streams the rest. Two alternating
 buffers let it upload the next single block during computation. Run with `-v`
 to check the resident block counts, Qwen3 placement and TAEF2 execution.
@@ -678,6 +684,7 @@ The reference tests use the original BF16 `flux-klein-4b` checkpoint.
 ```bash
 make test-compact    # Exercise both compact models
 make test-cuda-compact  # Compare Quality pixels with 4 and 2 GiB loader limits (Linux CUDA)
+make test-cuda-bf16 MODEL_DIR=flux-klein-4b  # Compare original VAE pixels at 6 and 2 GiB
 make test-downloads  # Offline installer checks, no weights or build needed
 make test-reference-cache  # Check pixel matching, eviction and ownership without weights
 make test        # Compare with original-decoder references

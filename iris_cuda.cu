@@ -341,17 +341,19 @@ static unsigned ew_blocks(size_t n) {
  * Elementwise Kernels
  * ======================================================================== */
 
-/* Upload into an idle slot while the other slot is in use. The two
- * synchronous host copies share the existing pinned staging buffers. */
-extern "C" int iris_dev_restage_int8(void *dst, const iris_dev_int8_rows *part, size_t in) {
+/* Synchronous host copies share the existing pinned staging buffers. */
+extern "C" int iris_dev_restage(void *dst, const void *src, size_t bytes) {
     if (!g_upload_stream && GPU(StreamCreate)(&g_upload_stream) != GPU(Success)) {
         GPU(GetLastError)();
         g_upload_stream = NULL;
     }
-    GPU(Stream_t) stream = g_upload_stream ? g_upload_stream : g_stream;
+    return upload_bytes(g_upload_stream ? g_upload_stream : g_stream, dst, src, bytes);
+}
+
+extern "C" int iris_dev_restage_int8(void *dst, const iris_dev_int8_rows *part, size_t in) {
     size_t scales = part->rows * sizeof(float), weights = part->rows * in;
-    return upload_bytes(stream, dst, part->scales, scales) &&
-           upload_bytes(stream, (char *)dst + scales, part->weights, weights);
+    return iris_dev_restage(dst, part->scales, scales) &&
+           iris_dev_restage((char *)dst + scales, part->weights, weights);
 }
 
 extern "C" void *iris_dev_pack_int8(const iris_dev_int8_rows *parts, int count, size_t in) {

@@ -324,8 +324,10 @@ int iris_text_dim(iris_ctx *ctx);
 /* Rows in a saved FLUX.2 prompt. Returns zero for variable-length models. */
 int iris_text_rows(iris_ctx *ctx);
 
-/* Prompt encoding only. Use zero for the model default or 512 for the
- * original FLUX.2 context. Returns -1 for an unsupported length. */
+/* Prompt encoding only. Use zero for the model default, 512 for the
+ * original FLUX.2 context, or IRIS_TEXT_CONTEXT_ADAPTIVE for distilled
+ * Klein 4B (128/256/512 rows). Returns -1 for an unsupported mode. */
+#define IRIS_TEXT_CONTEXT_ADAPTIVE (-1)
 int iris_set_text_context(iris_ctx *ctx, int rows);
 
 /*

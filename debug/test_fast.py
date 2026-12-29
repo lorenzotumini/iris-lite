@@ -114,6 +114,8 @@ def check(binary, fast, quality, shared):
         assert "saved context" in info and not output.exists(), info
         info = run(fast, "--text-context", "512", "-p", prompt, "-o", output, fail=True)
         assert "--text-context" in info and not output.exists(), info
+        info = run(fast, "--text-context", "adaptive", "-p", prompt, "-o", output, fail=True)
+        assert "Adaptive text context" in info and not output.exists(), info
         info = run(fast, "-e", normal, "-o", output, fail=True)
         assert "Expected 48 embedding rows" in info and not output.exists(), info
         info = run(fast, "--base", "-p", prompt, "-o", output, fail=True)

@@ -69,7 +69,9 @@ typedef struct {
 #ifndef USE_METAL
 int iris_dev_compact_available(void);
 void *iris_dev_pack_int8(const iris_dev_int8_rows *parts, int count, size_t in);
-/* Refresh one previously allocated matrix. Its prior use must be complete. */
+/* Refresh an idle slot while the other slot is in use. The copy completes
+ * before returning and can overlap compute when a second stream is available. */
+int iris_dev_restage(void *dst, const void *src, size_t bytes);
 int iris_dev_restage_int8(void *dst, const iris_dev_int8_rows *part, size_t in);
 void iris_dev_expand_int8(uint16_t *dst, const void *packed, int in, int out);
 #endif

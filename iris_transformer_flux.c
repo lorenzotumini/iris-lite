@@ -770,7 +770,7 @@ static void free_mmap_blocks(iris_transformer_flux_t *tf) {
 void iris_transformer_free_mmap_cache_flux(iris_transformer_flux_t *tf) {
     if (!tf || !tf->use_mmap) return;
     free_mmap_blocks(tf);
-#if defined(__linux__) && !defined(IRIS_DEV)
+#ifdef __linux__
     for (int i = 0; i < tf->num_sf_files; i++) {
         safetensors_file_t *sf = tf->sf_files[i];
         madvise(sf->data, sf->file_size, MADV_DONTNEED);
@@ -4066,8 +4066,17 @@ static int dev_load_single_flux(iris_transformer_flux_t *tf, int i, dev_single_f
     {
         const uint16_t *in = b.qkv_mlp_weight_bf16, *out = b.proj_mlp_weight_bf16;
         size_t ni = (3 * dim + 2 * mlp) * dim, no = dim * (dim + mlp);
-        s->w_in = dev_rows_flux(&in, &ni, 1);
-        s->w_out = dev_rows_flux(&out, &no, 1);
+#ifndef USE_METAL
+        if (s->w_in && s->w_out) {
+            ok = ok && in && out &&
+                 iris_dev_restage(s->w_in, in, ni * sizeof(*in)) &&
+                 iris_dev_restage(s->w_out, out, no * sizeof(*out));
+        } else
+#endif
+        {
+            s->w_in = dev_rows_flux(&in, &ni, 1);
+            s->w_out = dev_rows_flux(&out, &no, 1);
+        }
     }
     if (ok && s->norm_q && s->norm_k) {
         /* These copies run on the compute stream and wait for the preceding
@@ -4123,30 +4132,25 @@ static int dev_load_flux(iris_transformer_flux_t *tf) {
     d->single = calloc(tf->num_single_layers, sizeof(*d->single));
     if ((!d->streams && tf->num_double_layers) || (!d->single && tf->num_single_layers)) goto fail;
     size_t elements = 4 * dim * dim + 3 * dim * mlp;
+    /* Each double block has two streams. Both formats keep FP32 head
+     * norms, and compact projections also store one FP32 scale per row. */
+    size_t norms = 2 * tf->head_dim * sizeof(float);
+    size_t single_bytes = elements * sizeof(uint16_t) + norms;
+    size_t double_bytes = 2 * single_bytes;
     if (tf->compact_weights) {
         d->weight_scratch = iris_dev_alloc((3 * dim + 2 * mlp) * dim * sizeof(uint16_t));
         if (!d->weight_scratch) goto fail;
-
-        /* Retain a prefix in execution order. Each double block has two
-         * streams. Include FP32 row scales and the two head norms per stream. */
-        size_t norms = 2 * tf->head_dim * sizeof(float);
-        size_t double_bytes = 2 * (elements + (5 * dim + 2 * mlp) * sizeof(float) + norms);
-        size_t single_bytes = elements + (4 * dim + 2 * mlp) * sizeof(float) + norms;
-        size_t budget = iris_dev_weight_budget();
-        while (d->resident_double < tf->num_double_layers && budget >= double_bytes) {
-            budget -= double_bytes;
-            d->resident_double++;
-        }
-        while (d->resident_single < tf->num_single_layers && budget >= single_bytes) {
-            budget -= single_bytes;
-            d->resident_single++;
-        }
-    } else {
-        size_t blocks = 2 * tf->num_double_layers + tf->num_single_layers;
-        if (iris_dev_weights_fit(elements * blocks * sizeof(uint16_t))) {
-            d->resident_double = tf->num_double_layers;
-            d->resident_single = tf->num_single_layers;
-        }
+        double_bytes = 2 * (elements + (5 * dim + 2 * mlp) * sizeof(float) + norms);
+        single_bytes = elements + (4 * dim + 2 * mlp) * sizeof(float) + norms;
+    }
+    size_t budget = iris_dev_weight_budget();
+    while (d->resident_double < tf->num_double_layers && budget >= double_bytes) {
+        budget -= double_bytes;
+        d->resident_double++;
+    }
+    while (d->resident_single < tf->num_single_layers && budget >= single_bytes) {
+        budget -= single_bytes;
+        d->resident_single++;
     }
     for (int i = 0; i < d->resident_double; i++)
         if (!dev_load_double_flux(tf, i)) goto fail;
@@ -4332,10 +4336,13 @@ static float *forward_dev_flux(iris_transformer_flux_t *tf,
     iris_dev_sync();
     double double_time = tf_get_time_ms() - start;
     start = tf_get_time_ms();
-    /* Alternate two streamed compact blocks so uploads can overlap compute.
-     * With only one slot available, free it after each block as for BF16. */
+    /* Alternate two streamed blocks so uploads can overlap compute.
+     * With only one slot available, free it after each block. */
     int first = d->resident_single;
-    int overlap = tf->compact_weights && tf->num_single_layers - first >= 2;
+    int overlap = 0;
+#ifndef USE_METAL
+    overlap = tf->num_single_layers - first >= 2;
+#endif
     for (int l = 0; l < tf->num_single_layers; l++) {
         dev_single_flux_t *b = &d->single[l];
         if (l >= first) {

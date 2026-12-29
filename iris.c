@@ -193,7 +193,7 @@ struct iris_ctx {
     int is_distilled;  /* 1 = distilled, 0 = base with CFG */
     int is_rdm;        /* Fast uses a different transformer and text context */
     int is_quality;
-    int force_full_context;
+    int adaptive_context;
     int text_dim;      /* Text embedding dimension (7680 for 4B, varies for 9B) */
     int is_non_commercial; /* 1 if model has non-commercial license (9B) */
     int num_heads;     /* Transformer attention heads (24 for 4B, 32 for 9B) */
@@ -316,6 +316,11 @@ static int compact_weights(const char *dir, const char *name) {
     int compact = safetensors_compact_int8_valid(sf);
     safetensors_close(sf);
     return compact;
+}
+
+static int distilled_klein_4b(const iris_ctx *ctx) {
+    return ctx->is_distilled && !ctx->is_rdm && !ctx->is_zimage &&
+           !ctx->is_flux3 && ctx->num_heads == 24 && ctx->text_dim == 7680;
 }
 
 iris_ctx *iris_load_dir(const char *model_dir) {
@@ -589,10 +594,10 @@ iris_ctx *iris_load_dir_with_vae(const char *model_dir, iris_encoder encoder, ir
         }
     }
 
-    ctx->is_quality = ctx->is_distilled && !ctx->is_rdm && !ctx->is_zimage &&
-        !ctx->is_flux3 && num_heads == 24 && ctx->text_dim == 7680 &&
+    ctx->is_quality = distilled_klein_4b(ctx) &&
         compact_weights(model_dir, "text_encoder/model.safetensors") &&
         compact_weights(model_dir, "transformer/diffusion_pytorch_model.safetensors");
+    ctx->adaptive_context = ctx->is_quality;
 
     /* Select once per context, independently of transformer precision. */
     snprintf(path, sizeof(path), "%s/vae/diffusion_pytorch_model.safetensors", model_dir);
@@ -764,8 +769,7 @@ int iris_validate_schedule(const iris_ctx *ctx, const iris_params *params) {
         return -1;
     }
     if (params && iris_progressive_flux(params->schedule)) {
-        if (!ctx->is_distilled || ctx->is_rdm || ctx->is_zimage || ctx->is_flux3 ||
-            ctx->num_heads != 24 || ctx->text_dim != 7680) {
+        if (!distilled_klein_4b(ctx)) {
             set_error("Progressive sampling requires distilled FLUX.2 Klein 4B or Iris Lite Quality.");
             return -1;
         }
@@ -789,17 +793,22 @@ int iris_validate_schedule(const iris_ctx *ctx, const iris_params *params) {
 
 int iris_text_rows(iris_ctx *ctx) {
     if (!ctx || ctx->is_zimage || ctx->is_flux3) return 0;
-    if (ctx->is_quality && !ctx->force_full_context) return 0;
+    if (ctx->adaptive_context) return 0;
     return ctx->is_rdm ? IRIS_RDM_SEQ_LEN : QWEN3_MAX_SEQ_LEN;
 }
 
 int iris_set_text_context(iris_ctx *ctx, int rows) {
-    if (!ctx || (rows && (rows != QWEN3_MAX_SEQ_LEN || ctx->is_rdm ||
-                          ctx->is_zimage || ctx->is_flux3))) {
+    if (rows == IRIS_TEXT_CONTEXT_ADAPTIVE) {
+        if (!ctx || !distilled_klein_4b(ctx)) {
+            set_error("Adaptive text context requires distilled FLUX.2 Klein 4B or Iris Lite Quality");
+            return -1;
+        }
+    } else if (!ctx || (rows && (rows != QWEN3_MAX_SEQ_LEN || ctx->is_rdm ||
+                                 ctx->is_zimage || ctx->is_flux3))) {
         set_error("512-row text context requires a non-Fast FLUX.2 model");
         return -1;
     }
-    ctx->force_full_context = rows != 0;
+    ctx->adaptive_context = rows == IRIS_TEXT_CONTEXT_ADAPTIVE || (!rows && ctx->is_quality);
     return 0;
 }
 
@@ -829,6 +838,7 @@ void iris_set_base_mode(iris_ctx *ctx) {
     /* FLUX.3 checkpoints declare whether they are flow maps (distilled). */
     if (!ctx || ctx->is_flux3 || ctx->is_rdm) return;
     ctx->is_quality = 0;
+    ctx->adaptive_context = 0;
     ctx->is_distilled = 0;
     ctx->default_steps = 50;
     ctx->default_guidance = 4.0f;
@@ -975,7 +985,8 @@ static float *encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len,
     }
 
     if (!ctx->qwen3_encoder) {
-        if (require_encoder || ctx->is_zimage || ctx->is_flux3 || ctx->is_rdm || ctx->is_quality) {
+        if (require_encoder || ctx->is_zimage || ctx->is_flux3 || ctx->is_rdm ||
+            ctx->is_quality || ctx->adaptive_context) {
             /* The sequence length depends on the prompt's token count. */
             *out_seq_len = 0;
             set_error("Qwen3 text encoder unavailable");
@@ -991,7 +1002,7 @@ static float *encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len,
         ctx->is_zimage ? QWEN3_EXTRACT_ZIMAGE :
         ctx->is_rdm ? QWEN3_EXTRACT_RDM :
         ctx->is_flux3 ? QWEN3_EXTRACT_FLUX3 :
-        ctx->is_quality && !ctx->force_full_context ? QWEN3_EXTRACT_QUALITY : QWEN3_EXTRACT_FLUX);
+        ctx->adaptive_context ? QWEN3_EXTRACT_QUALITY : QWEN3_EXTRACT_FLUX);
 
     /* Encode text using Qwen3 */
     if (iris_phase_callback) iris_phase_callback("encoding text", 0);

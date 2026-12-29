@@ -256,7 +256,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "Other options:\n");
     fprintf(stderr, "  -e, --embeddings PATH Load pre-computed text embeddings\n");
     fprintf(stderr, "      --save-embeddings PATH Encode a prompt to a new FP32 file and exit\n");
-    fprintf(stderr, "      --text-context MODE Quality prompt length: auto (default) or 512 (original)\n");
+    fprintf(stderr, "      --text-context MODE FLUX.2 prompt length: auto (default), adaptive (distilled 4B), 512\n");
     fprintf(stderr, "  -m, --mmap            Use memory-mapped weights (default, fastest on MPS)\n");
     fprintf(stderr, "      --no-mmap         Disable mmap, load all weights upfront\n");
     fprintf(stderr, "      --no-license-info Suppress non-commercial license warning\n");
@@ -442,9 +442,10 @@ int main(int argc, char *argv[]) {
                 break;
             case 264:
                 if (!strcmp(optarg, "auto")) text_context = 0;
+                else if (!strcmp(optarg, "adaptive")) text_context = IRIS_TEXT_CONTEXT_ADAPTIVE;
                 else if (!strcmp(optarg, "512")) text_context = IRIS_MAX_SEQ_LEN;
                 else {
-                    fprintf(stderr, "Invalid --text-context '%s' (choose auto or 512)\n", optarg);
+                    fprintf(stderr, "Invalid --text-context '%s' (choose auto, adaptive or 512)\n", optarg);
                     return 1;
                 }
                 break;
@@ -526,7 +527,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (text_context && embeddings_path) {
-        fprintf(stderr, "Error: -e uses the saved context. Re-encode with --text-context 512 and --save-embeddings.\n");
+        fprintf(stderr, "Error: -e uses the saved context. Select --text-context when encoding with --save-embeddings.\n");
         return 1;
     }
     if (save_embeddings_path &&

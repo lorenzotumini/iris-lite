@@ -67,8 +67,8 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 ### CUDA and portability milestones
 
 1. **Desktop INT8 CUDA — complete on the two test cards.** [Quality and Fast checks](#compact-models-on-desktop-cuda) cover GPU TAEF2, high resolutions, repeated prompts, original VAE eviction and constrained VRAM. The exit criteria were checked outputs and first/repeat time, RAM and VRAM measurements on 8 and 16 GiB. Revisit tuning when a real workload shows a bottleneck or regression.
-2. **Next — benchmark and optimize BF16.** Compare against a pinned antirez/iris.c revision with identical prompts, seeds, steps, resolutions and original VAE. Isolate adaptive conditioning, kernel fusion and reduced memory traffic. Check image fidelity when padding or precision changes. Share measured improvements with INT8 where applicable and finish with matched results on both desktop cards.
-3. **Unify CUDA selection.** Compare device and hybrid execution on the same workloads. Choose resident, streamed or hybrid execution in one build using GPU capabilities, model format, resolution, references and free memory. Provide a manual override and log the decision. Verify defaults and fallback on both desktop cards, simulated budgets and the MX330 at release checkpoints.
+2. **BF16 desktop comparison — complete for distilled Klein 4B.** [Original VAE measurements](#bf16-on-desktop-cuda) show faster partial residency on 8 GiB and similar resident performance on 16 GiB. Keep 512 text rows by default. Adaptive padding changes the image and remains opt-in.
+3. **Next — unify CUDA selection.** Compare device and hybrid execution on the same workloads. Choose resident, streamed or hybrid execution in one build using GPU capabilities, model format, resolution, references and free memory. Provide a manual override and log the decision. Verify defaults and fallback on both desktop cards, simulated budgets and the MX330 at release checkpoints.
 4. **Broaden hardware coverage.** Establish CPU results on the shared-memory laptop. Profile its integrated GPU with a small Vulkan or OpenVINO prototype and assess NPU support if available. Prioritize repeatable end-to-end improvements across common hardware. Validate the existing ROCm and Metal targets as machines become available.
 
 ### Research backlog
@@ -168,6 +168,68 @@ Retaining five double blocks and two single blocks reduced that to
 existing pinned upload buffers reduced it further to 2.45–2.66 / 1.90–2.02 s.
 `make test-cuda-compact` caps the loader's free-memory query at 4 and 2 GiB
 and checks that matrix uploads reuse buffers and output pixels match.
+
+## BF16 on desktop CUDA
+
+On 2026-12-29, we compared [antirez/iris.c at df6391e](https://github.com/antirez/iris.c/commit/df6391ea43acad5d5bb89556f75988c8f74de5bf),
+the revision merged into Iris Lite, with Iris Lite at `6a887ee` and the BF16
+changes. All three used the original distilled FLUX.2 Klein 4B weights,
+Qwen3 with 512 rows, the original VAE, “A red apple on a wooden table”,
+seed 123 and four steps. Linux, CUDA 13.5, native sm_86 and sm_120 code,
+OpenBLAS with four threads and mmap enabled.
+
+Each cell gives **first / repeat seconds** from one warm-filesystem run.
+A fresh process called `iris_generate` twice on one context, encoding the
+prompt each time. The first time includes device and model setup. Both
+include decoding and exclude saving the PNG. The initial cold read took
+34.84 s on the 5060 Ti at 512 and is excluded. We stopped upstream runs
+when the log reported CPU fallback.
+
+| GPU | Size | Upstream | Iris Lite 6a887ee | New default |
+|---|---|---:|---:|---:|
+| RTX 3070 Ti 8 GiB | 512² | FLUX CPU fallback | 6.74 / 6.08 | 4.26 / 3.13 |
+| RTX 3070 Ti 8 GiB | 1024² | FLUX CPU fallback | 9.54 / 9.02 | 6.52 / 6.12 |
+| RTX 5060 Ti 16 GiB | 512² | 3.59 / 2.30 | 3.36 / 2.05 | 3.48 / 2.05 |
+| RTX 5060 Ti 16 GiB | 1024² | 6.28 / Qwen3 CPU fallback | 6.02 / 4.70 | 6.12 / 4.70 |
+
+All completed default runs matched the earlier fork's RGB pixels exactly
+on the same GPU, including the upstream outputs. On the 3070 Ti, the new
+loader kept all five double blocks and nine of twenty single blocks in
+VRAM on the first image. It uses the same free-memory budget and alternating
+upload buffers as INT8. At 1024 the VAE released the transformer to retry
+GPU decode. The second image reloaded five double and three single blocks.
+The times above include that retry. On the 5060 Ti, all transformer blocks
+stayed resident and Qwen3 streamed on the 1024 repeat.
+
+**Memory trade-off.** On the 3070 Ti at 512, sampled process VRAM grew
+from 2,256 to 6,702 MiB. At 1024 it went from 6,632 to 6,028 MiB. The
+5060 Ti used 13,548 and 13,670 MiB respectively before and after the
+change. Samples came from `nvidia-smi` every 20 ms and can miss brief peaks.
+On Linux, releasing read-only transformer pages after sampling reduced
+peak process RSS across the two images from 13.7 to 8.6 GiB on both cards.
+The files remain mapped and the OS can keep them in its page cache.
+
+### Isolated BF16 checks
+
+- **Transfers.** At 512 on the 3070 Ti, retaining blocks with serial
+  transfers took 4.59 / 3.64 s. Alternating two buffers took 4.18 / 3.12 s.
+  At 1024 the same change took 7.58 / 7.98 s down to 6.54 / 6.12 s.
+  `make test-cuda-bf16 MODEL_DIR=flux-klein-4b` compares pixels and counts
+  buffer refreshes with 6 and 2 GiB caps on the loader's free-memory query.
+  On the 5060 Ti, the counts were 88 and 144 respectively. Both outputs
+  matched unrestricted generation at 256×192. These caps simulate a loader
+  decision, while the actual hardware still has 16 GiB.
+- **Fusion.** A temporary 3,072-wide kernel combined a single block's
+  gated residual with the next block's normalization. It matched RGB pixels
+  on the 5060 Ti. Repeat time was 2.04 s at 512 and 4.65 s at 1024, within
+  1% of the default in this pair. We left the specialization out.
+- **Adaptive conditioning.** The 19-token prompt used 128 rows with
+  `--text-context adaptive`. At 512, first / repeat times were 3.98 / 2.93 s
+  on the 3070 Ti and 3.16 / 1.75 s on the 5060 Ti. At 1024 they were
+  6.31 / 5.80 s and 5.71 / 4.31 s. The apple remained recognizable, but its
+  outline and highlights shifted. Mean absolute RGB differences from 512
+  rows ranged from 12.62 to 22.69 out of 255 across these four comparisons.
+  This single prompt cannot establish general image quality.
 
 ## Current MX330 baseline snapshot
 

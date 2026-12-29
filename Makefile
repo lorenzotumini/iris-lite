@@ -48,6 +48,7 @@ endif
 	@echo "  make test     - Run inference test"
 	@echo "  make test-compact - Check installed Quality and Fast models"
 	@echo "  make test-cuda-compact - Compare streamed and resident Quality outputs on CUDA"
+	@echo "  make test-cuda-bf16    - Compare BF16 CUDA outputs under different VRAM budgets"
 	@echo "  make test-cuda-attention - Check long attention on SM 6.1 (no weights needed)"
 	@echo "  make test-cuda-layout - Compare BF16 projection layouts on SM 6.1 (no weights needed)"
 	@echo "  make test-cuda-workspace - Check INT8 chaining under a tight CUDA limit"
@@ -212,14 +213,14 @@ test-cuda-attention test-cuda-layout test-cuda-conv: test-cuda-%: debug/test_cud
 
 QUALITY_DIR ?= iris-lite-quality
 FAST_DIR ?= iris-lite-fast
-.PHONY: test-cuda-compact
-test-cuda-compact:
+.PHONY: test-cuda-compact test-cuda-bf16
+test-cuda-compact test-cuda-bf16:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test" "$$tmp/backend.o"; rmdir "$$tmp"' EXIT; \
 	$(NVCC) -O3 -arch=$(or $(GPU_ARCH),native) -c iris_cuda.cu -o "$$tmp/backend.o"; \
-	$(CC) $(DEV_CFLAGS) -DUSE_CUDA_TAEF2 -I. debug/test_cuda_compact.c $(SRCS) "$$tmp/backend.o" \
-		-Wl,--wrap=iris_dev_memory_available -Wl,--wrap=iris_dev_restage_int8 \
+	$(CC) $(DEV_CFLAGS) -DUSE_CUDA_TAEF2 -I. debug/test_cuda_streaming.c $(SRCS) "$$tmp/backend.o" \
+		-Wl,--wrap=iris_dev_memory_available -Wl,--wrap=iris_dev_restage_int8 -Wl,--wrap=iris_dev_restage \
 		-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ $(DEV_BLAS_LIBS) $(LDFLAGS) -o "$$tmp/test"; \
-	"$$tmp/test" "$(QUALITY_DIR)"
+	"$$tmp/test" $(if $(filter test-cuda-bf16,$@),bf16 "$(MODEL_DIR)",compact "$(QUALITY_DIR)")
 
 test-compact:
 	@python3 debug/test_fast.py "$(FAST_DIR)" "$(QUALITY_DIR)" --binary ./$(TARGET) $(if $(filter 1,$(SHARED)),--shared)
