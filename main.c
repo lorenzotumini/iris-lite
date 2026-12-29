@@ -40,6 +40,9 @@
 #ifdef IRIS_DEV
 #include "iris_dev.h"
 #endif
+#ifdef IRIS_CUDA_UNIFIED
+#include "iris_cuda_offload.h"
+#endif
 
 #ifdef USE_BLAS
 #ifdef __APPLE__
@@ -257,6 +260,9 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -e, --embeddings PATH Load pre-computed text embeddings\n");
     fprintf(stderr, "      --save-embeddings PATH Encode a prompt to a new FP32 file and exit\n");
     fprintf(stderr, "      --text-context MODE FLUX.2 prompt length: auto (default), adaptive (distilled 4B), 512\n");
+#ifdef IRIS_CUDA_UNIFIED
+    fprintf(stderr, "      --cuda-mode MODE  auto (default), device, stream, hybrid or cpu\n");
+#endif
     fprintf(stderr, "  -m, --mmap            Use memory-mapped weights (default, fastest on MPS)\n");
     fprintf(stderr, "      --no-mmap         Disable mmap, load all weights upfront\n");
     fprintf(stderr, "      --no-license-info Suppress non-commercial license warning\n");
@@ -278,9 +284,6 @@ static void print_usage(const char *prog) {
 int main(int argc, char *argv[]) {
 #ifdef USE_METAL
     iris_metal_init();
-#endif
-#ifdef IRIS_DEV
-    iris_dev_init();
 #endif
 
     /* Command line options */
@@ -326,6 +329,9 @@ int main(int argc, char *argv[]) {
         {"decoder",    required_argument, 0, 263},
         {"encoder",    required_argument, 0, 265},
         {"text-context", required_argument, 0, 264},
+#ifdef IRIS_CUDA_UNIFIED
+        {"cuda-mode", required_argument, 0, 274},
+#endif
         {0, 0, 0, 0}
     };
 
@@ -391,6 +397,14 @@ int main(int argc, char *argv[]) {
             case 'n': noise_path = optarg; break;
             case 'q': output_level = OUTPUT_QUIET; break;
             case 'v': output_level = OUTPUT_VERBOSE; iris_verbose = 1; break;
+#ifdef IRIS_CUDA_UNIFIED
+            case 274:
+                if (!*optarg || setenv("IRIS_CUDA_MODE", optarg, 1) != 0) {
+                    fprintf(stderr, "Error: could not set --cuda-mode\n");
+                    return 1;
+                }
+                break;
+#endif
             case 'h': print_usage(argv[0]); return 0;
             case 'V':
                 fprintf(stderr, "Iris Lite v1.0.0\n");
@@ -469,9 +483,25 @@ int main(int argc, char *argv[]) {
     if (blas_threads > 0) openblas_set_num_threads(blas_threads);
 #endif
 
+#ifdef IRIS_CUDA_UNIFIED
+    if (iris_cuda_mode() == IRIS_CUDA_INVALID) {
+        fprintf(stderr, "Error: invalid --cuda-mode or IRIS_CUDA_MODE '%s' (choose auto, device, stream, hybrid or cpu)\n",
+                getenv("IRIS_CUDA_MODE"));
+        return 1;
+    }
+#endif
+#ifdef IRIS_DEV
+    iris_dev_init();
+#endif
     /* Backend banner (suppressed by --quiet) */
     if (output_level != OUTPUT_QUIET) {
-#ifdef IRIS_DEV
+#ifdef IRIS_CUDA_UNIFIED
+        const char *request = getenv("IRIS_CUDA_MODE");
+        const char *backend = iris_dev_available() ? "device" :
+                              iris_cuda_offload_available() ? "hybrid" : "CPU";
+        fprintf(stderr, "CUDA: %s, requested %s, using %s\n", iris_dev_name(),
+                request && *request ? request : "auto", backend);
+#elif defined(IRIS_DEV)
         if (iris_dev_available())
             fprintf(stderr, "GPU: %s\n", iris_dev_name());
         else
@@ -504,7 +534,7 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "      %s\n", openblas_get_config());
 #endif
 #else
-        fprintf(stderr, "Generic: Pure C backend (no acceleration)\n");
+        fprintf(stderr, "CPU: generic C kernels\n");
 #endif
     }
 
@@ -628,8 +658,8 @@ int main(int argc, char *argv[]) {
     }
 
     /* Enable mmap mode if requested (reduces memory, slower inference) */
+    iris_set_mmap(ctx, use_mmap);
     if (use_mmap) {
-        iris_set_mmap(ctx, 1);
         LOG_VERBOSE("  Using mmap mode for text encoder (lower memory)\n");
     }
 

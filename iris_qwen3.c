@@ -1193,6 +1193,11 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
     int map_bf16 = 0;
 #ifdef USE_CUDA_OFFLOAD
     map_bf16 = load_on_demand && iris_cuda_offload_available();
+#ifdef IRIS_CUDA_UNIFIED
+    if (iris_verbose)
+        fprintf(stderr, "Qwen3: %s (%s)\n", iris_cuda_offload_available() ? "hybrid CUDA" : "CPU",
+                model->int8_scratch ? "INT8" : map_bf16 ? "BF16" : "FP32");
+#endif
 #endif
 
     for (int layer_idx = 0; layer_idx <= last_layer; layer_idx++) {
@@ -1728,7 +1733,7 @@ static int qwen3_forward_dev(qwen3_model_t *model, int seq_len, const int *atten
     }
     return 1;
 fail:
-    fprintf(stderr, "Qwen3: GPU allocation failed, using the CPU\n");
+    fprintf(stderr, "Qwen3: GPU allocation failed, falling back\n");
     qwen3_dev_free(model);
     return 0;
 }

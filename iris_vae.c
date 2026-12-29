@@ -512,7 +512,7 @@ float *iris_vae_encode(iris_vae_t *vae, const float *img,
     if (iris_dev_available() && batch == 1) {
         float *latent = vae_encode_dev(vae, img, H, W, out_h, out_w);
         if (latent) return latent;
-        fprintf(stderr, "VAE: GPU encode failed, using the CPU\n");
+        fprintf(stderr, "VAE: GPU encode failed, falling back\n");
     }
 #endif
 
@@ -1457,7 +1457,7 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
         if (iris_dev_memory_available() != SIZE_MAX && vae->dev)
             vdev_free_buffers(vae->dev);
         if (gpu_result) return gpu_result;
-        fprintf(stderr, "VAE: GPU decode failed, using the CPU\n");
+        fprintf(stderr, "VAE: GPU decode failed, falling back\n");
     }
 #endif
 

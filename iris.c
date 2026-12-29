@@ -354,6 +354,15 @@ iris_ctx *iris_load_dir_with_vae(const char *model_dir, iris_encoder encoder, ir
         return NULL;
     }
 
+#ifdef IRIS_CUDA_UNIFIED
+    /* Library callers need the same selection as the CLI. This is a no-op
+     * when the device backend has already been initialized. */
+    if (iris_cuda_mode() == IRIS_CUDA_INVALID) {
+        set_error("Invalid IRIS_CUDA_MODE (choose auto, device, stream, hybrid or cpu)");
+        return NULL;
+    }
+    iris_dev_init();
+#endif
     iris_ctx *ctx = calloc(1, sizeof(iris_ctx));
     if (!ctx) {
         set_error("Out of memory");
@@ -363,6 +372,9 @@ iris_ctx *iris_load_dir_with_vae(const char *model_dir, iris_encoder encoder, ir
     /* Set defaults - max 1792x1792 (requires ~18GB VAE work buffers) */
     ctx->max_width = IRIS_VAE_MAX_DIM;
     ctx->max_height = IRIS_VAE_MAX_DIM;
+#ifdef IRIS_CUDA_UNIFIED
+    ctx->use_mmap = 1;
+#endif
     strncpy(ctx->model_version, "1.0", sizeof(ctx->model_version) - 1);
     strncpy(ctx->model_dir, model_dir, sizeof(ctx->model_dir) - 1);
 
@@ -882,16 +894,20 @@ static int iris_release_transformers_for_decode(void *opaque) {
 #endif
 
 static iris_image *iris_decode_final(iris_ctx *ctx, const float *latent, int h, int w) {
+#ifdef IRIS_CUDA_UNIFIED
+    /* A hybrid denoiser may have run between device encoding and decode. */
+    if (iris_dev_available()) iris_cuda_offload_trim();
+#endif
 #if defined(IRIS_DEV) && !defined(USE_METAL)
-    return iris_vae_decode_with_retry(ctx->vae, latent, 1, h, w,
-                                      iris_release_transformers_for_decode, ctx);
+    iris_image *image = iris_vae_decode_with_retry(ctx->vae, latent, 1, h, w,
+                                                   iris_release_transformers_for_decode, ctx);
 #else
     iris_image *image = iris_vae_decode(ctx->vae, latent, 1, h, w);
+#endif
 #ifdef USE_CUDA_OFFLOAD
     iris_cuda_offload_trim();
 #endif
     return image;
-#endif
 }
 
 /* Lazy-load the Flux transformer from safetensors files. Deferred to

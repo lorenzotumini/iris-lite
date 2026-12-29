@@ -13,7 +13,8 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 - **Compact INT8 models ([recipes and releases](docs/models.md)):**
   - **Iris Lite Quality** (6.87 GiB): 4-step distilled FLUX.2 Klein 4B with INT8 Qwen3 (27 layers), 100 INT8 transformer projections (including double-block attention), original tokenizer and VAE. Text-to-image, editing, and multi-reference.
   - **Iris Lite Fast** (6.87 GiB standalone, **+3.79 GiB** hard-linked alongside Quality): 1-step EPFL VITA RDM transformer with the same INT8 recipe, 512×512 default, 48 text positions. Text-to-image only.
-- **Hybrid CUDA execution (`make cuda-offload`, FLUX.2 Klein 4B):**
+- **[Automatic CUDA selection](#unified-cuda-selection) (`make cuda`).** The same binary supports resident and streamed device execution, hybrid offload and CPU fallback. Use `--cuda-mode` to override the default and `-v` to check the actual path for each stage.
+- **Hybrid CUDA execution (`--cuda-mode hybrid`, FLUX.2 Klein 4B):**
   - Within-block residency for double blocks and across-block chaining for single blocks (`IRIS_CUDA_SINGLE_CHAIN`) across txt2img, img2img, and multi-ref.
   - Both BF16 single-block projections and resident BF16 double-block MLPs transpose weights during FP32 conversion on SM 6.1 at 768 or more rows. They reuse the existing workspace.
   - Fused INT8 SwiGLU epilogue and transposed INT8 weights on Pascal SM 6.1 for both single-block projections and the double-block MLPs. Transposition starts at 512 rows, counted separately for each double-block stream.
@@ -68,8 +69,8 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 1. **Desktop INT8 CUDA — complete on the two test cards.** [Quality and Fast checks](#compact-models-on-desktop-cuda) cover GPU TAEF2, high resolutions, repeated prompts, original VAE eviction and constrained VRAM. The exit criteria were checked outputs and first/repeat time, RAM and VRAM measurements on 8 and 16 GiB. Revisit tuning when a real workload shows a bottleneck or regression.
 2. **BF16 desktop comparison — complete for distilled Klein 4B.** [Original VAE measurements](#bf16-on-desktop-cuda) show faster partial residency on 8 GiB and similar resident performance on 16 GiB. Keep 512 text rows by default. Adaptive padding changes the image and remains opt-in.
-3. **Next — unify CUDA selection.** Compare device and hybrid execution on the same workloads. Choose resident, streamed or hybrid execution in one build using GPU capabilities, model format, resolution, references and free memory. Provide a manual override and log the decision. Verify defaults and fallback on both desktop cards, simulated budgets and the MX330 at release checkpoints.
-4. **Broaden hardware coverage.** Establish CPU results on the shared-memory laptop. Profile its integrated GPU with a small Vulkan or OpenVINO prototype and assess NPU support if available. Prioritize repeatable end-to-end improvements across common hardware. Validate the existing ROCm and Metal targets as machines become available.
+3. **Unified CUDA — desktop checks complete.** [Matched runs](#unified-cuda-selection) cover both desktop GPUs, constrained memory, changing resolutions and allocation failures. At the next MX330 release checkpoint, build for SM 6.1 with the laptop's CUDA 12 toolkit. Compare automatic mode with the existing hybrid-only build on Quality, Fast and a reference edit before retiring `make cuda-offload`.
+4. **Next — broaden hardware coverage.** Establish CPU results on the shared-memory laptop. Profile its integrated GPU with a small Vulkan or OpenVINO prototype and assess NPU support if available. Prioritize repeatable end-to-end improvements across common hardware. Validate the existing ROCm and Metal targets as machines become available.
 
 ### Research backlog
 
@@ -230,6 +231,79 @@ The files remain mapped and the OS can keep them in its page cache.
   outline and highlights shifted. Mean absolute RGB differences from 512
   rows ranged from 12.62 to 22.69 out of 255 across these four comparisons.
   This single prompt cannot establish general image quality.
+
+## Unified CUDA selection
+
+The [unified build](README.md#cuda-execution-modes) uses the selected
+GPU's compute capability, then checks memory separately for Qwen3 and the
+FLUX.2 transformer. The transformer waits until the prompt, image and
+reference row counts are known. The estimate includes shared matrices,
+any INT8 expansion space, activations, temporary blocks and 256 MiB of
+headroom. Block caching reserves the larger of 2 GiB and the estimated
+activation, streaming and scratch needs. If streaming would exceed free
+memory, automatic mode uses the hybrid FLUX.2 path. A failed device upload
+or allocation can also switch the denoiser to hybrid for the rest of the
+sampling run. The next generation can try device execution again.
+
+### Matched runs on 2026-12-29
+
+Linux, CUDA 13.5, native sm_86 and sm_120 code, four OpenBLAS threads.
+One warm-filesystem CLI run per cell, wall seconds including startup,
+prompt encoding, decoding and saving. All runs used “A red apple on a
+wooden table”, seed 123, 512×512 and the model's default text context.
+Quality and BF16 used four steps, Fast used one. Compact runs used TAEF2,
+BF16 used the original VAE. The edit added a 512×512 apple reference
+(1,024 extra rows). The reference increased estimated activation memory
+from 127 to 236 MiB.
+
+| GPU | Workload | Auto | Forced stream | Forced hybrid |
+|---|---|---:|---:|---:|
+| RTX 3070 Ti | Quality | 2.60 | 3.37 | 3.67 |
+| | Fast | 1.90 | 1.70 | 1.65 |
+| | BF16 | 4.41 | 5.86 | 11.31 |
+| | Quality edit | 3.30 | — | 4.99 |
+| RTX 5060 Ti | Quality | 2.35 | 3.05 | 3.70 |
+| | Fast | 1.73 | 1.60 | 1.64 |
+| | BF16 | 3.54 | 5.39 | 12.05 |
+| | Quality edit | 3.00 | — | 4.96 |
+
+Auto and forced streaming matched device pixels from `bf053f7` on each
+card. Forced hybrid matched the same revision's `make cuda-offload` pixels.
+Comparing automatic with hybrid instead, mean absolute RGB differences
+ranged from 0.38 to 4.04 out of 255. Device execution uses BF16 internally
+and hybrid generally uses FP32. Keep the execution mode consistent when
+comparing images. For Quality at 512, process VRAM sampled every 20 ms
+on the 5060 Ti peaked at 4,696 / 1,114 / 512 MiB for auto / stream / hybrid.
+
+Fast has only one denoising step, so retaining weights can cost time on
+the first image. In a separate two-call `iris_generate` test, the second
+Fast image on the 3070 Ti took 0.86 / 1.27 / 1.37 s in auto / stream /
+hybrid. On the 5060 Ti it took 0.76 / 1.13 / 1.36 s. Keep the resident
+default when memory permits. Use the override to compare one-shot workloads.
+
+### Memory pressure and recovery
+
+A temporary GPU allocation on the 5060 Ti reduced free VRAM after
+initialization. This exercises memory pressure with desktop compute and
+bandwidth. With Quality at 512, 4 GiB free kept five double blocks and two
+single blocks resident. At 2 GiB all blocks streamed. Both runs matched
+unrestricted pixels. With 766 MiB free, Qwen3 streamed, FLUX.2 used hybrid
+and TAEF2 decoded on the device. Both images matched each other and differed
+from unrestricted device output by 2.81/255 mean absolute RGB.
+
+With about 1,280 MiB free, three generations in **one context** switched
+from streaming at 512 to hybrid at 1024 and back to streaming at 512.
+Estimated requirements were 1,151 and 1,477 MiB. Both 512 images matched
+the unrestricted 512 output. The 1024 image matched a separate constrained
+hybrid-denoiser run.
+
+`make test-cuda-policy` checks the routing rules without a GPU.
+`make test-cuda-compact` and `make test-cuda-bf16` also compare low-budget
+selection with a failed device upload. Both paths must complete all 80
+single blocks through hybrid CUDA with identical pixels. With no visible
+GPU, a 64×64 Fast run with saved embeddings matched forced CPU output.
+The SM 7.5 compilation check and the simulated budgets do not validate
+the physical MX330.
 
 ## Current MX330 baseline snapshot
 

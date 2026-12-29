@@ -13,6 +13,7 @@ The original full chronological log is available with `git show 6d860d5:BENCHMAR
 | 2026-11-29 | Integrated device CUDA on 8 GiB Ampere & 16 GiB RTX 5060 Ti (1024×1024) | [Historical comparisons](docs/historical-comparisons.md#device-cuda-integration-on-8-gib-and-16-gib-gpus-2026-11-29) | FLUX.2 1024×1024 in 6.1 s (16 GiB) / 10.7 s (8 GiB streamed, 6.48 GiB VRAM) |
 | 2026-12-29 | Compact INT8 device CUDA, FP32 TAEF2 and partial residency | [Desktop benchmarks](LOW_MEMORY_ROADMAP.md#compact-models-on-desktop-cuda) | Quality 512×512 first / repeat in 2.43 / 1.57 s on RTX 3070 Ti and 2.29 / 1.41 s on RTX 5060 Ti |
 | 2026-12-29 | BF16 Klein 4B, original VAE, upstream `df6391e` and fork `6a887ee` | [Desktop BF16 comparison](LOW_MEMORY_ROADMAP.md#bf16-on-desktop-cuda) | RTX 3070 Ti 512×512 first / repeat fell from 6.74 / 6.08 s to 4.26 / 3.13 s with identical pixels. RTX 5060 Ti repeat stayed at 2.05 s. |
+| 2026-12-29 | Unified CUDA on RTX 3070 Ti and RTX 5060 Ti | [Execution modes and memory pressure](LOW_MEMORY_ROADMAP.md#unified-cuda-selection) | Device and hybrid outputs matched the respective `bf053f7` binaries. With 1,280 MiB free, changing resolution switched Quality from streaming to hybrid and back. |
 
 ## MX330 2 GiB laptop series (WSL2, FLUX.2 Klein 4B)
 

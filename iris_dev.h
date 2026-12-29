@@ -19,12 +19,16 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#ifdef IRIS_CUDA_UNIFIED
+#include "iris_cuda_policy.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Initialize the device. Returns 1 if a usable GPU was found. */
+/* Returns 1 when the device backend is ready. Hybrid CUDA initializes
+ * independently and does not require the device backend. */
 int iris_dev_init(void);
 int iris_dev_available(void);
 const char *iris_dev_name(void);
@@ -36,9 +40,13 @@ int iris_dev_prepare_convolution(void);
 /* Leave space for activations and library scratch when choosing residency.
  * Recheck allocations at the actual sequence size. */
 static inline size_t iris_dev_weight_budget(void) {
+#ifdef IRIS_CUDA_UNIFIED
+    return iris_cuda_weight_budget(iris_cuda_mode(), iris_dev_memory_available(), 0);
+#else
     size_t available = iris_dev_memory_available();
     const size_t reserve = (size_t)2 << 30;
     return available > reserve ? available - reserve : 0;
+#endif
 }
 
 static inline int iris_dev_weights_fit(size_t bytes) {

@@ -1,5 +1,8 @@
 /* CPU inference with selective CUDA projections and streamed BF16 or INT8 weights. */
 #include "iris_cuda_offload.h"
+#ifdef IRIS_CUDA_UNIFIED
+#include "iris_dev.h"
+#endif
 #include "iris_cuda_taef2.cuh"
 #include "iris_upscale.h"
 #include <cublas_v2.h>
@@ -64,6 +67,13 @@ static void free_workspace(void) {
 }
 
 void iris_cuda_offload_trim(void) {
+#ifdef IRIS_CUDA_UNIFIED
+    /* A fallback or x2plus tile should not crowd out the next device run. */
+    if (iris_dev_available()) {
+        free_workspace();
+        return;
+    }
+#endif
     if (adaptive_workspace && workspace_size > base_workspace) free_workspace();
 }
 
@@ -158,6 +168,9 @@ static void cleanup(void) {
 int iris_cuda_offload_available(void) {
     if (initialized) return available;
     initialized = 1;
+#ifdef IRIS_CUDA_UNIFIED
+    if (iris_cuda_mode() == IRIS_CUDA_CPU || iris_cuda_mode() == IRIS_CUDA_INVALID) return 0;
+#endif
     const char *enabled = getenv("IRIS_CUDA_OFFLOAD");
     if (enabled && !strcmp(enabled, "0")) return 0;
     const char *attention = getenv("IRIS_CUDA_ATTENTION");
@@ -176,7 +189,7 @@ int iris_cuda_offload_available(void) {
         unsigned long value = strtoul(limit, &end, 10);
         // Keep the workspace bounded even when a much larger GPU is available.
         if (!*limit || *end || value < 32 || value > 2048) {
-            fputs("CUDA offload: IRIS_CUDA_OFFLOAD_MIB must be 32–2048, using OpenBLAS\n", stderr);
+            fputs("CUDA offload: IRIS_CUDA_OFFLOAD_MIB must be 32–2048, using CPU\n", stderr);
             return 0;
         }
         workspace_limit = value * mib;
@@ -184,13 +197,15 @@ int iris_cuda_offload_available(void) {
     }
     int device;
     cudaDeviceProp properties;
+    cudaFuncAttributes attr;
     if (cudaGetDevice(&device) != cudaSuccess ||
         cudaGetDeviceProperties(&properties, device) != cudaSuccess ||
+        cudaFuncGetAttributes(&attr, vae_im2col) != cudaSuccess ||
         cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
         cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
         cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS ||
         cublasSetMathMode(blas, CUBLAS_PEDANTIC_MATH) != CUBLAS_STATUS_SUCCESS) {
-        fputs("CUDA offload unavailable, using OpenBLAS\n", stderr);
+        fputs("CUDA offload unavailable, using CPU\n", stderr);
         cleanup();
         cudaGetLastError();
         return 0;

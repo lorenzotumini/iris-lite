@@ -121,32 +121,51 @@ static bool check(GPU(Error_t) err, const char *what) {
 
 extern "C" int iris_dev_init(void) {
     if (g_ready) return 1;
-    int count = 0;
-    if (GPU(GetDeviceCount)(&count) != GPU(Success) || count == 0) return 0;
+#ifdef IRIS_CUDA_UNIFIED
+    iris_cuda_mode_t mode = iris_cuda_mode();
+    if (mode == IRIS_CUDA_CPU || mode == IRIS_CUDA_INVALID) return 0;
+#endif
+    int device;
     dev_prop_t prop;
-    if (GPU(GetDeviceProperties)(&prop, 0) != GPU(Success)) return 0;
+    if (GPU(GetDevice)(&device) != GPU(Success) ||
+        GPU(GetDeviceProperties)(&prop, device) != GPU(Success)) return 0;
     snprintf(g_name, sizeof(g_name), "%s", prop.name);
 #ifdef IRIS_HIP
     /* The HIP flash attention kernel uses the RDNA3 (gfx11) WMMA layout. */
     g_flash = strncmp(prop.gcnArchName, "gfx11", 5) == 0;
 #else
+#ifdef IRIS_CUDA_UNIFIED
+    /* A hybrid-only run needs neither device staging buffers nor a second
+     * cuBLAS handle. Never send BF16 GEMMs to pre-Ampere hardware. */
+    if (!iris_cuda_use_device(mode, prop.major)) return 0;
+#endif
+    cudaFuncAttributes attr;
+    if (cudaFuncGetAttributes(&attr, k_flash_attention) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
     g_compact = prop.major >= 8;  /* BF16 tensor cores */
     /* mma.sync bf16 / cp.async / ldmatrix, and more than 48 KB of shared memory. */
-    g_flash = prop.major >= 8 &&
+    g_flash = prop.major >= 8 && attr.ptxVersion >= 80 &&
               cudaFuncSetAttribute(k_flash_attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                    FA_SMEM) == cudaSuccess;
+    if (!g_flash) cudaGetLastError();
 #endif
     if (GPU(StreamCreate)(&g_stream) != GPU(Success)) return 0;
 #ifndef IRIS_HIP
     for (int i = 0; i < 2; i++) {
-        if (cudaMallocHost(&g_stage[i], STAGE_BYTES) != cudaSuccess) return 0;
-        if (cudaEventCreate(&g_stage_done[i]) != cudaSuccess) return 0;
+        if (cudaMallocHost(&g_stage[i], STAGE_BYTES) != cudaSuccess) goto fail;
+        if (cudaEventCreate(&g_stage_done[i]) != cudaSuccess) goto fail;
     }
 #endif
-    if (blasCreate(&g_blas) != BLAS_SUCCESS) return 0;
-    blasSetStream(g_blas, g_stream);
+    if (blasCreate(&g_blas) != BLAS_SUCCESS) goto fail;
+    if (blasSetStream(g_blas, g_stream) != BLAS_SUCCESS) goto fail;
     g_ready = 1;
     return 1;
+fail:
+    iris_dev_cleanup();
+    GPU(GetLastError)();
+    return 0;
 }
 
 extern "C" int iris_dev_available(void) { return g_ready; }
@@ -176,13 +195,16 @@ extern "C" void iris_dev_release_scratch(void) {
 }
 
 extern "C" void iris_dev_cleanup(void) {
-    if (!g_ready) return;
+    if (!g_stream) return;
     iris_dev_release_scratch();
-    blasDestroy(g_blas);
+    if (g_blas) blasDestroy(g_blas);
+    g_blas = NULL;
 #ifndef IRIS_HIP
     for (int i = 0; i < 2; i++) {
-        check(cudaFreeHost(g_stage[i]), "free host");
-        check(cudaEventDestroy(g_stage_done[i]), "event destroy");
+        if (g_stage[i]) check(cudaFreeHost(g_stage[i]), "free host");
+        if (g_stage_done[i]) check(cudaEventDestroy(g_stage_done[i]), "event destroy");
+        g_stage[i] = NULL;
+        g_stage_done[i] = NULL;
     }
 #endif
     if (g_upload_stream) {
@@ -190,6 +212,7 @@ extern "C" void iris_dev_cleanup(void) {
         g_upload_stream = NULL;
     }
     check(GPU(StreamDestroy)(g_stream), "stream destroy");
+    g_stream = NULL;
     g_ready = 0;
 }
 
@@ -808,6 +831,11 @@ k_flash_attention(uint16_t *out, int ldo, const uint16_t *q, const uint16_t *k,
     }
 #endif
 }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+/* Keep pre-Ampere images free of unsupported PTX instructions. The host
+ * checks both GPU capability and the kernel's PTX target before launch. */
+__global__ void k_flash_attention(uint16_t *, int, const uint16_t *, const uint16_t *,
+                                  const uint16_t *, int, int, int, float, const int *) {}
 #else
 /* ========================================================================
  * Flash Attention (CUDA, tensor cores)

@@ -40,8 +40,8 @@ All original BF16 model families remain supported:
   - Text-to-image, editing (`-i image`), and multi-reference (`-i` repeated).
 
 Iris Lite provides Metal (Apple), CUDA (NVIDIA), ROCm (AMD), and CPU backends.
-On older low-VRAM NVIDIA GPUs (such as a 2 GiB MX330), use the hybrid
-`make cuda-offload` build.
+One [CUDA build](#cuda-execution-modes) can keep weights on the GPU, stream
+them, or offload selected operations from the CPU.
 
 ## Quick Start
 
@@ -57,12 +57,11 @@ cd iris-lite
 | Hardware | Build | How it uses memory |
 | --- | --- | --- |
 | CPU-only or no usable GPU backend | `make blas` | CPU inference with memory-mapped weights (OpenBLAS on Linux, Accelerate on macOS). |
-| Older NVIDIA GPU with very little VRAM (Linux / WSL) | `make cuda-offload` | OpenBLAS build that offloads eligible FLUX.2 operations to CUDA inside a bounded workspace (requires CUDA toolkit with `nvcc` and cuBLAS). |
-| NVIDIA GPU running the device backend | `make cuda` | Runs inference stages on the GPU and streams weights when VRAM is tight. |
+| NVIDIA GPU (Linux / WSL) | `make cuda` | Selects device or hybrid CUDA automatically. Requires a toolkit with `nvcc` and cuBLAS that supports your GPU. |
 
 ### Generate your first image
 
-These commands use the CPU build. Substitute `make cuda-offload` for hybrid
+These commands use the CPU build. Substitute `make cuda` for automatic
 NVIDIA inference. The download script uses curl and `sha256sum` or `shasum`
 to fetch and verify **Iris Lite Quality** (6.87 GiB).
 
@@ -117,7 +116,7 @@ omit `--steps` for Fast.
 ## Features
 
 - **Zero dependencies**: Pure C implementation, works standalone. BLAS optional for ~30x speedup (Apple Accelerate on macOS, OpenBLAS on Linux)
-- **GPU acceleration**: CUDA on NVIDIA, Metal on Apple Silicon, and ROCm on AMD. The hybrid CUDA build accelerates selected FLUX.2 operations on older NVIDIA GPUs.
+- **GPU acceleration**: CUDA on NVIDIA, Metal on Apple Silicon, and ROCm on AMD. Hybrid CUDA accelerates selected FLUX.2 operations on older NVIDIA GPUs.
 - **Memory-mapped weights**: Enabled by default to reduce pressure on system RAM. Resident and streamed GPU weights let the device backend adapt to available VRAM.
 - **Text-to-image**: Generate images from text prompts
 - **Image-to-image**: Transform existing images with Quality and supported FLUX checkpoints
@@ -296,7 +295,7 @@ to double just the intermediate images with Lanczos. For example,
 `--save-predictions --upscale-previews` leaves the final size unchanged.
 You can combine it with either final upscaler.
 
-Quality uses CUDA on `make cuda-offload` when the workspace fits,
+Quality uses CUDA on either CUDA build when the workspace fits,
 with CPU fallback. On the [2 GiB MX330](docs/mx330-baseline-and-setup.md#packing-3x3-neighborhoods-on-cuda),
 enlarging a saved 512×512 image to 1024×1024 took about 8 seconds
 at 267 MiB sampled VRAM. Other builds use the CPU for x2plus, which
@@ -479,6 +478,7 @@ active encoder clears cached reference latents.
 -e, --embeddings PATH Load pre-computed text embeddings (advanced)
     --save-embeddings PATH Save exact FP32 prompt embeddings and exit
     --text-context MODE FLUX.2 prompt length: auto (default), adaptive (distilled 4B), 512
+    --cuda-mode MODE  auto (default), device, stream, hybrid or cpu (make cuda)
 -h, --help            Show help
 ```
 
@@ -591,9 +591,46 @@ See [Quick Start](#quick-start) for the low-memory build options. The inherited 
 
 For ROCm builds, use `OPENBLAS=1` for OpenBLAS on the CPU, `GPU_ARCH` to override the GPU architecture, and `ROCM_HOME` for a non-standard toolkit path.
 
-### CUDA device backend
+### CUDA execution modes
 
-`make cuda` targets the build machine's GPU by default. Override the architecture with `GPU_ARCH` when needed. Use `make cuda OPENBLAS=1` to enable OpenBLAS for CPU-side work. If the toolkit is installed outside the default layout, set `NVCC` and `CUDA_HOME` to point to it.
+`make cuda` targets the build machine's GPU by default. Set `GPU_ARCH` to
+build for a different GPU. For example, Pascal needs a compatible toolkit
+such as CUDA 12.4 and `GPU_ARCH=sm_61`. Set `NVCC` and `CUDA_HOME` for a
+nonstandard toolkit location. The build enables OpenBLAS when detected by
+`pkg-config`. Use `OPENBLAS=1` to request it explicitly (recommended for
+hybrid execution) or `OPENBLAS=0` for generic CPU kernels.
+
+Start with `auto`. Use `-v` to see Qwen3 placement, FLUX.2 activation
+size, memory estimates, resident block counts and any fallback.
+
+```bash
+./iris -v -d iris-lite-quality --cuda-mode auto -p "A red apple on a wooden table" \
+  -W 512 -H 512 --seed 123 -o apple.png
+```
+
+| Mode | Behavior |
+|---|---|
+| `auto` | Prefer the device backend on compute capability 8.0 and newer. Use hybrid on older GPUs or when a streamed FLUX.2 pass would exceed available VRAM. |
+| `device` | Try device execution even if the FLUX.2 memory estimate is too high. Keep the normal residency budget and allocation fallback. |
+| `stream` | Stream Qwen3 layers and transformer blocks without retaining them between steps. Shared matrices and activations still use GPU memory. |
+| `hybrid` | Keep the CPU pipeline and offload eligible operations to CUDA in a bounded workspace. |
+| `cpu` | Disable both CUDA paths. |
+
+Set `IRIS_CUDA_MODE` before loading a model to select a mode for the process,
+including C API callers. The CLI flag takes precedence. Hardware support and
+allocation failures can still trigger fallback. Without usable CUDA, Iris
+uses the CPU. The model-aware hybrid selection targets FLUX.2. Z-Image and
+FLUX.3 retain their own device memory checks.
+
+Qwen3, FLUX.2 and the VAE can use different paths in one generation.
+For FLUX.2, Iris counts actual target, reference and padded text rows,
+then estimates the shared weights, INT8 expansion space, activations,
+temporary blocks and 256 MiB of headroom. It checks again when buffers
+need to grow. The first denoising step now includes device weight upload.
+Device and hybrid math differ, so a change of path can change the image
+for a fixed seed. See the [matched CUDA runs](LOW_MEMORY_ROADMAP.md#unified-cuda-selection).
+
+### CUDA device backend
 
 On NVIDIA GPUs with compute capability 8.0 or newer, the device backend runs
 the compact Qwen3 and FLUX.2 projections on the GPU. It stores the weights
@@ -611,9 +648,14 @@ under memory pressure. A subsequent generation reloads the transformer if needed
 
 ### CUDA hybrid offload
 
-`make cuda-offload` defaults to `GPU_ARCH=sm_61` for Pascal and needs a Pascal-compatible toolkit such as CUDA 12.4 for that target. It uses CUDA for large projections in the FLUX.2 pipeline, eligible transformer attention, TAEF2 encoding and decoding, and large original VAE convolutions. Eligible double blocks keep their activations on the GPU within each block.
+Use `--cuda-mode hybrid` with `make cuda`. The legacy hybrid-only target
+`make cuda-offload` remains available for compatibility and defaults to
+`GPU_ARCH=sm_61`. Hybrid execution uses CUDA for large projections in the
+FLUX.2 pipeline, eligible transformer attention, TAEF2 encoding and decoding,
+and large original VAE convolutions. Eligible double blocks keep their
+activations on the GPU within each block.
 
-The hybrid build keeps activations on the GPU across consecutive single blocks by default when the workspace fits. This works with BF16 weights, Quality and Fast. Reference images in ordinary Klein and Quality increase the workspace required. Fast supports text-to-image only. The engine can fall back to one resident block at a time, then to separate CUDA or CPU operations. The verbose log reports completed GPU-resident single-block sequences and peak device workspace.
+Hybrid execution keeps activations on the GPU across consecutive single blocks by default when the workspace fits. This works with BF16 weights, Quality and Fast. Reference images in ordinary Klein and Quality increase the workspace required. Fast supports text-to-image only. The engine can fall back to one resident block at a time, then to separate CUDA or CPU operations. The verbose log reports completed GPU-resident single-block sequences and peak device workspace.
 
 By default, the [workspace grows on demand](docs/block-residency-and-chaining.md#adaptive-workspace-and-smaller-projection-buffers). Above 640 MiB, the engine checks that CUDA reports at least 192 MiB to spare before growing. It caps the workspace at 1,536 MiB and releases enlarged buffers after final decoding. Other applications can affect available VRAM, especially on WSL. To keep the previous hard limit, set `IRIS_CUDA_OFFLOAD_MIB=640`.
 
@@ -622,7 +664,7 @@ On SM 6.1, Klein 4B uses [tuned attention](docs/block-residency-and-chaining.md#
 | Setting | Effect |
 | --- | --- |
 | `IRIS_CUDA_OFFLOAD_MIB` | Overrides automatic growth with a fixed workspace limit of 32–2,048 MiB. Leave unset for adaptive sizing. |
-| `IRIS_CUDA_OFFLOAD=0` | Runs on OpenBLAS alone. Useful for comparing CPU and hybrid runs with the same binary. |
+| `IRIS_CUDA_OFFLOAD=0` | Disables hybrid offload. Use `--cuda-mode cpu` to disable all CUDA execution in the unified build. |
 | `IRIS_CUDA_ATTENTION=0` | Keeps transformer attention on CPU. |
 | `IRIS_CUDA_JOINT_ATTENTION=0` | Uses separate double-block operations and keeps joint attention on CPU. |
 | `IRIS_CUDA_ATTENTION_PACK_QK=0` | Keeps the original interleaved layout for CUDA attention queries and keys. |
@@ -683,6 +725,7 @@ The reference tests use the original BF16 `flux-klein-4b` checkpoint.
 
 ```bash
 make test-compact    # Exercise both compact models
+make test-cuda-policy   # Check selection rules without a GPU or weights
 make test-cuda-compact  # Compare Quality pixels with 4 and 2 GiB loader limits (Linux CUDA)
 make test-cuda-bf16 MODEL_DIR=flux-klein-4b  # Compare original VAE pixels at 6 and 2 GiB
 make test-downloads  # Offline installer checks, no weights or build needed

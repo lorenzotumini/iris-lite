@@ -3,6 +3,9 @@
 #include "iris_taef2.h"
 #include "iris_kernels.h"
 #include "iris_safetensors.h"
+#ifdef IRIS_CUDA_UNIFIED
+#include "iris_dev.h"
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,7 +122,11 @@ void iris_taef2_free(iris_taef2 *net) {
 }
 
 static int run_network(const iris_taef2 *net, const float *input, float *output, int h, int w) {
-#ifdef USE_CUDA_TAEF2
+#ifdef IRIS_CUDA_UNIFIED
+    if (iris_dev_available()) {
+        if (iris_cuda_device_taef2(net, input, output, h, w)) return 1;
+    } else if (iris_cuda_offload_taef2(net, input, output, h, w)) return 1;
+#elif defined(USE_CUDA_TAEF2)
     if (iris_cuda_device_taef2(net, input, output, h, w)) return 1;
 #elif defined(USE_CUDA_OFFLOAD)
     if (iris_cuda_offload_taef2(net, input, output, h, w)) return 1;

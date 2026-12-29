@@ -3,12 +3,32 @@
  * the test actually reuses device buffers, even on a large desktop GPU. */
 #include "iris.h"
 #include "iris_dev.h"
+#include "iris_cuda_offload.h"
 #include <stdio.h>
 #include <string.h>
 
 static size_t limit = SIZE_MAX;
 static int uploads;
 static int bf16;
+static int fail_modulation, hybrid_blocks;
+
+void *__real_iris_dev_alloc(size_t bytes);
+void *__wrap_iris_dev_alloc(size_t bytes) {
+    /* Fail the first double-stream modulation after several successful
+     * uploads. An intact host mapping must still support the hybrid path. */
+    if (fail_modulation && bytes == 6 * 3072 * 3072 * sizeof(uint16_t)) {
+        fail_modulation = 0;
+        return NULL;
+    }
+    return __real_iris_dev_alloc(bytes);
+}
+
+int __real_iris_cuda_offload_single_block(float *, const iris_cuda_single_block_t *);
+int __wrap_iris_cuda_offload_single_block(float *out, const iris_cuda_single_block_t *block) {
+    int ok = __real_iris_cuda_offload_single_block(out, block);
+    if (ok) hybrid_blocks++;
+    return ok;
+}
 
 size_t __real_iris_dev_memory_available(void);
 size_t __wrap_iris_dev_memory_available(void) {
@@ -30,7 +50,7 @@ int __wrap_iris_dev_restage(void *dst, const void *src, size_t bytes) {
 
 static iris_image *generate(const char *dir, size_t budget) {
     limit = budget;
-    uploads = 0;
+    uploads = hybrid_blocks = 0;
     iris_ctx *ctx = iris_load_dir_with_decoder(dir, bf16 ? IRIS_DECODER_ORIGINAL : IRIS_DECODER_TAEF2);
     if (!ctx) {
         fprintf(stderr, "%s\n", iris_get_error());
@@ -55,6 +75,12 @@ static iris_image *generate(const char *dir, size_t budget) {
     return image;
 }
 
+static int same_pixels(const iris_image *a, const iris_image *b) {
+    return a && b && a->width == b->width && a->height == b->height &&
+           a->channels == b->channels &&
+           !memcmp(a->data, b->data, (size_t)a->width * a->height * a->channels);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 || !iris_dev_init() || !iris_dev_compact_available()) {
         fprintf(stderr, "Expected bf16|compact, a model directory and a BF16-capable CUDA GPU\n");
@@ -70,16 +96,27 @@ int main(int argc, char **argv) {
     for (int i = 0; ok && i < 2; i++) {
         int gib = budgets[i];
         iris_image *image = generate(argv[2], (size_t)gib << 30);
-        ok = uploads > previous && image && image->width == reference->width &&
-             image->height == reference->height && image->channels == reference->channels &&
-             !memcmp(image->data, reference->data,
-                     (size_t)image->width * image->height * image->channels);
+        ok = uploads > previous && !hybrid_blocks && same_pixels(image, reference);
         fprintf(stderr, "%d GiB loader limit, %d matrix refreshes, %s\n",
                 gib, uploads, ok ? "matched" : "failed");
         previous = uploads;
         iris_image_free(image);
     }
     iris_image_free(reference);
+    if (ok) {
+        /* Both runs use streamed device Qwen3 and hybrid FLUX. The first
+         * chooses hybrid by budget, the second recovers from a failed upload. */
+        iris_image *planned = generate(argv[2], (size_t)768 << 20);
+        int planned_blocks = hybrid_blocks;
+        fail_modulation = 1;
+        iris_image *retried = generate(argv[2], (size_t)2 << 30);
+        ok = planned_blocks == 80 && hybrid_blocks == 80 && !fail_modulation &&
+             same_pixels(planned, retried);
+        fprintf(stderr, "Hybrid blocks (budget / allocation failure): %d / %d, %s\n",
+                planned_blocks, hybrid_blocks, ok ? "matched" : "failed");
+        iris_image_free(planned);
+        iris_image_free(retried);
+    }
     iris_dev_cleanup();
     return ok ? 0 : 1;
 }
