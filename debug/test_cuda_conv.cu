@@ -23,7 +23,7 @@ static void check(int h, int w, int step, int tile, int pad = 1) {
     float *x = (float *)workspace, *k = x + input.size(), *y = k + weights.size();
     assert(upload_f32(x, input.data(), input.size() * sizeof(float)));
     assert(upload_f32(k, weights.data(), weights.size() * sizeof(float)));
-    assert(vae_conv_device(y, x, k, h, w, taps, taps, y + output.size(), tile, step, pad));
+    assert(vae_conv_device(stream, blas, y, x, k, h, w, taps, taps, y + output.size(), tile, step, pad));
     assert(cudaMemcpyAsync(output.data(), y, output.size() * sizeof(float),
                            cudaMemcpyDeviceToHost, stream) == cudaSuccess);
     assert(cudaStreamSynchronize(stream) == cudaSuccess);

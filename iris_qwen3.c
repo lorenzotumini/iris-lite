@@ -1169,7 +1169,7 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
     /* Run through transformer layers */
 #ifdef QWEN3_DEV
     /* CUDA / ROCm: whole forward pass on the GPU, weights from the mmap */
-    if (iris_dev_available() && model->use_mmap && !model->int8_scratch &&
+    if (model->use_mmap && (model->int8_scratch ? iris_dev_compact_available() : iris_dev_available()) &&
         qwen3_forward_dev(model, seq_len, attention_mask, out_layers, num_out))
         goto concatenate;
 #endif
@@ -1467,16 +1467,17 @@ static void free_layer_weights(qwen3_layer_t *layer) {
 
 /* Device copy of one layer, with q/k/v and gate/up fused into one GEMM each. */
 typedef struct {
-    uint16_t *w_qkv;              /* [q_dim + 2 * kv_dim, hidden] */
-    uint16_t *w_o;                /* [hidden, q_dim] */
-    uint16_t *w_gate_up;          /* [2 * intermediate, hidden] */
-    uint16_t *w_down;             /* [hidden, intermediate] */
+    void *w_qkv;                  /* [q_dim + 2 * kv_dim, hidden] */
+    void *w_o;                    /* [hidden, q_dim] */
+    void *w_gate_up;              /* [2 * intermediate, hidden] */
+    void *w_down;                 /* [hidden, intermediate] */
     float *in_norm, *post_norm;   /* [hidden] */
     float *q_norm, *k_norm;       /* [head_dim] */
 } qwen3_dev_layer_t;
 
 struct qwen3_dev {
     qwen3_dev_layer_t *layers;    /* [num_layers] */
+    uint16_t *weight_scratch;     /* NULL for BF16 checkpoints */
     int streaming;
     int num_loaded;               /* layers [0, num_loaded) are uploaded */
     int seq;                      /* activations sized for seq tokens */
@@ -1509,6 +1510,32 @@ static int qwen3_dev_load_layer(qwen3_model_t *model, qwen3_dev_layer_t *dl, int
     size_t hidden = model->hidden_size, inter = model->intermediate_size;
     size_t q_dim = (size_t)model->num_heads * model->head_dim;
     size_t kv_dim = (size_t)model->num_kv_heads * model->head_dim;
+    if (model->int8_scratch) {
+        const qwen3_layer_t *layer = &model->layers[idx];
+        const qwen3_attention_t *a = &layer->attn;
+        const qwen3_mlp_t *m = &layer->mlp;
+        iris_dev_int8_rows qkv[] = {
+            {a->q_proj.int8, a->q_proj.scales, q_dim},
+            {a->k_proj.int8, a->k_proj.scales, kv_dim},
+            {a->v_proj.int8, a->v_proj.scales, kv_dim}
+        };
+        iris_dev_int8_rows gate_up[] = {
+            {m->gate_proj.int8, m->gate_proj.scales, inter},
+            {m->up_proj.int8, m->up_proj.scales, inter}
+        };
+        iris_dev_int8_rows o = {a->o_proj.int8, a->o_proj.scales, hidden};
+        iris_dev_int8_rows down = {m->down_proj.int8, m->down_proj.scales, hidden};
+        dl->w_qkv = iris_dev_pack_int8(qkv, 3, hidden);
+        dl->w_gate_up = iris_dev_pack_int8(gate_up, 2, hidden);
+        dl->w_o = iris_dev_pack_int8(&o, 1, q_dim);
+        dl->w_down = iris_dev_pack_int8(&down, 1, inter);
+        dl->in_norm = dev_copy(layer->input_layernorm_weight, hidden * sizeof(float));
+        dl->post_norm = dev_copy(layer->post_attention_layernorm_weight, hidden * sizeof(float));
+        dl->q_norm = dev_copy(a->q_norm_weight, model->head_dim * sizeof(float));
+        dl->k_norm = dev_copy(a->k_norm_weight, model->head_dim * sizeof(float));
+        return dl->w_qkv && dl->w_gate_up && dl->w_o && dl->w_down &&
+               dl->in_norm && dl->post_norm && dl->q_norm && dl->k_norm;
+    }
     const char *names[7] = {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
                             "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj",
                             "mlp.down_proj"};
@@ -1524,13 +1551,13 @@ static int qwen3_dev_load_layer(qwen3_model_t *model, qwen3_dev_layer_t *dl, int
     dl->w_qkv = iris_dev_alloc((q_dim + 2 * kv_dim) * hidden * es);
     if (dl->w_qkv) {
         iris_dev_upload(dl->w_qkv, w[0], q_dim * hidden * es);
-        iris_dev_upload(dl->w_qkv + q_dim * hidden, w[1], kv_dim * hidden * es);
-        iris_dev_upload(dl->w_qkv + (q_dim + kv_dim) * hidden, w[2], kv_dim * hidden * es);
+        iris_dev_upload((uint16_t *)dl->w_qkv + q_dim * hidden, w[1], kv_dim * hidden * es);
+        iris_dev_upload((uint16_t *)dl->w_qkv + (q_dim + kv_dim) * hidden, w[2], kv_dim * hidden * es);
     }
     dl->w_gate_up = iris_dev_alloc(2 * inter * hidden * es);
     if (dl->w_gate_up) {
         iris_dev_upload(dl->w_gate_up, w[4], inter * hidden * es);
-        iris_dev_upload(dl->w_gate_up + inter * hidden, w[5], inter * hidden * es);
+        iris_dev_upload((uint16_t *)dl->w_gate_up + inter * hidden, w[5], inter * hidden * es);
     }
     dl->w_o = dev_copy(w[3], hidden * q_dim * sizeof(uint16_t));
     dl->w_down = dev_copy(w[6], hidden * inter * sizeof(uint16_t));
@@ -1581,6 +1608,7 @@ static void qwen3_dev_free(qwen3_model_t *model) {
     if (!d) return;
     for (int i = 0; i < d->num_loaded; i++) qwen3_dev_free_layer(&d->layers[i]);
     free(d->layers);
+    iris_dev_free(d->weight_scratch);
     qwen3_dev_free_activations(d);
     free(d);
     model->dev = NULL;
@@ -1595,11 +1623,22 @@ static int qwen3_dev_prepare(qwen3_model_t *model, int last_layer, int seq) {
         if (!model->dev->layers) return 0;
         size_t hidden = model->hidden_size;
         size_t heads = model->num_heads + model->num_kv_heads;
-        size_t weights = (2 * heads * model->head_dim + 3 * model->intermediate_size)
-                         * hidden * sizeof(uint16_t);
+        size_t inter = model->intermediate_size;
+        size_t elements = (2 * heads * model->head_dim + 3 * inter) * hidden;
+        size_t weights = elements * sizeof(uint16_t);
+        if (model->int8_scratch) {
+            size_t qkv = (heads + model->num_kv_heads) * model->head_dim;
+            size_t rows = qkv + 2 * hidden + 2 * inter;
+            weights = elements + rows * sizeof(float);
+            size_t largest = qkv > 2 * inter ? qkv : 2 * inter;
+            model->dev->weight_scratch = iris_dev_alloc(largest * hidden * sizeof(uint16_t));
+            if (!model->dev->weight_scratch) return 0;
+        }
         model->dev->streaming = !iris_dev_weights_fit(weights * (last_layer + 1));
-        if (model->dev->streaming && iris_verbose)
-            fprintf(stderr, "Qwen3: streaming GPU weights\n");
+        if (iris_verbose)
+            fprintf(stderr, "Qwen3: %s GPU weights (%s)\n",
+                    model->dev->streaming ? "streaming" : "resident",
+                    model->int8_scratch ? "INT8" : "BF16");
     }
     struct qwen3_dev *d = model->dev;
     while (!d->streaming && d->num_loaded <= last_layer) {
@@ -1661,7 +1700,7 @@ static int qwen3_forward_dev(qwen3_model_t *model, int seq_len, const int *atten
 
         /* Self-attention (causal, padding keys masked) */
         iris_dev_rms_norm(d->norm, d->x, dl->in_norm, seq_len, hidden, eps);
-        iris_dev_linear_bf16(d->qkv, d->norm, dl->w_qkv, seq_len, hidden, ldqkv);
+        iris_dev_project_bf16(d->qkv, d->norm, dl->w_qkv, d->weight_scratch, seq_len, hidden, ldqkv);
         iris_dev_head_norm_rope(d->qkv, ldqkv, dl->q_norm, d->rope_cos, d->rope_sin,
                                 seq_len, model->num_heads, hd, eps, 1);
         iris_dev_head_norm_rope(d->qkv + q_dim, ldqkv, dl->k_norm, d->rope_cos, d->rope_sin,
@@ -1669,14 +1708,14 @@ static int qwen3_forward_dev(qwen3_model_t *model, int seq_len, const int *atten
         iris_dev_attention(d->attn, q_dim, d->qkv, d->qkv + q_dim, d->qkv + q_dim + kv_dim,
                            ldqkv, seq_len, seq_len, model->num_heads, model->num_kv_heads, hd,
                            1.0f / sqrtf((float)hd), 1, attention_mask ? d->mask : NULL);
-        iris_dev_linear_f32(d->out, d->attn, dl->w_o, seq_len, q_dim, hidden);
+        iris_dev_project_f32(d->out, d->attn, dl->w_o, d->weight_scratch, seq_len, q_dim, hidden);
         iris_dev_residual(d->x, d->out, NULL, seq_len, hidden);
 
         /* SwiGLU MLP */
         iris_dev_rms_norm(d->norm, d->x, dl->post_norm, seq_len, hidden, eps);
-        iris_dev_linear_bf16(d->gate_up, d->norm, dl->w_gate_up, seq_len, hidden, 2 * inter);
+        iris_dev_project_bf16(d->gate_up, d->norm, dl->w_gate_up, d->weight_scratch, seq_len, hidden, 2 * inter);
         iris_dev_swiglu(d->act, inter, d->gate_up, d->gate_up + inter, 2 * inter, seq_len, inter);
-        iris_dev_linear_f32(d->out, d->act, dl->w_down, seq_len, inter, hidden);
+        iris_dev_project_f32(d->out, d->act, dl->w_down, d->weight_scratch, seq_len, inter, hidden);
         iris_dev_residual(d->x, d->out, NULL, seq_len, hidden);
 
         for (int i = 0; i < num_out; i++)

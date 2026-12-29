@@ -36,6 +36,8 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
   - Transformer page release after sampling (`madvise(MADV_DONTNEED)` on Linux), one-pass VAE scratch, and 32 MiB RGB convolution tiles (peak RSS 7.36 → 5.46 GiB).
   - Mapped shared transformer weights and 512-row tiled FP32 modulation (4-step 512×512 peak RSS 5.46 → **4.47 GiB** saved embedding, **4.50 GiB** fresh prompt; **~4.2 GiB** with TAEF2).
 - **Device CUDA backend (`make cuda`):**
+  - [Compact INT8 desktop runs](#compact-models-on-desktop-cuda) on Ampere and Blackwell. Qwen3 and FLUX.2 keep row-scaled INT8 projections on the device or stream them as needed. Each stage reuses one BF16 projection buffer. The transformer retains a subset of blocks when memory is tight and overlaps uploads for streamed single blocks.
+  - Shared FP32 CUDA TAEF2 encode and decode with full-frame and strip execution. The device build releases the workspace after each call and falls back to CPU if allocation fails. On Linux, a fully resident compact transformer also releases its mapped host pages after upload.
   - Free-VRAM checks before loading weights, layer/block streaming when residency would leave <2 GiB free, direct BF16 uploads, and OOM retry for GPU VAE decode after releasing the transformer.
 
 ### Dropped or superseded
@@ -62,9 +64,12 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Performance roadmap
 
-### Next
+### CUDA and portability milestones
 
-- **Compact weights on the device backend.** The current `make cuda` transformer and Qwen3 paths bypass device execution for compact INT8 weights. Implement and measure compact streaming and residency separately from the hybrid backend. Profile uploads, partial retention, prefetch and host memory cost. Compare first and repeated generations, including high-resolution VAE decode and transformer eviction.
+1. **Desktop INT8 CUDA — complete on the two test cards.** [Quality and Fast checks](#compact-models-on-desktop-cuda) cover GPU TAEF2, high resolutions, repeated prompts, original VAE eviction and constrained VRAM. The exit criteria were checked outputs and first/repeat time, RAM and VRAM measurements on 8 and 16 GiB. Revisit tuning when a real workload shows a bottleneck or regression.
+2. **Next — benchmark and optimize BF16.** Compare against a pinned antirez/iris.c revision with identical prompts, seeds, steps, resolutions and original VAE. Isolate adaptive conditioning, kernel fusion and reduced memory traffic. Check image fidelity when padding or precision changes. Share measured improvements with INT8 where applicable and finish with matched results on both desktop cards.
+3. **Unify CUDA selection.** Compare device and hybrid execution on the same workloads. Choose resident, streamed or hybrid execution in one build using GPU capabilities, model format, resolution, references and free memory. Provide a manual override and log the decision. Verify defaults and fallback on both desktop cards, simulated budgets and the MX330 at release checkpoints.
+4. **Broaden hardware coverage.** Establish CPU results on the shared-memory laptop. Profile its integrated GPU with a small Vulkan or OpenVINO prototype and assess NPU support if available. Prioritize repeatable end-to-end improvements across common hardware. Validate the existing ROCm and Metal targets as machines become available.
 
 ### Research backlog
 
@@ -77,8 +82,92 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 - **Desktop GUI.** Expose the [progressive finish choice](README.md#choose-a-finish-after-the-preview) and retain Quality predictions for on-demand decoding and saving. Consider [pausing native sampling](docs/encoder-and-vae.md#predicted-previews-during-four-step-quality-sampling) too. Keep cached prompts separate for Quality and Fast.
 - **Example gallery.** Show Fast, two-step Quality and four-step Quality side by side. Record the prompt, seed, resolution, decoder and generation time. Include examples where Fast changes the composition.
 - **Iris Lite Small and further quantization.** Revisit for a concrete RAM or speed target. The [Q4_K input trial](docs/quantization.md#small-trial-with-q4_k-single-block-inputs) chained all 20 single blocks, reduced disk size from 6.87 to 6.18 GiB and lowered saved-embedding peak RSS from 4.48 to 3.79 GiB. Overall VRAM stayed at 599 MiB with the original VAE. If resumed, test outputs in the shared workspace, rerun idle timing pairs and compare several seeds against Quality. [Estimates down to 4.93 GiB](docs/quantization.md#iris-lite-small-size-estimates) remain untested.
-- **4 GiB GPUs.** Test compact streaming and partial residency when hardware and device support are available. The 3.79 GiB INT8 transformer alone leaves too little room for the [current 2 GiB reserve](iris_dev.h). Consider full residency only after measuring workspace needs and evaluating smaller weights.
+- **4 GiB GPUs.** Validate the desktop memory-budget experiments on physical 4 GiB hardware when available. The 3.79 GiB INT8 transformer alone leaves too little room for the [current 2 GiB reserve](iris_dev.h). Consider full residency only after measuring workspace needs and evaluating smaller weights.
 - **Platform validation.** Run full-checkpoint FLUX.3 inference and test Metal and ROCm when hardware and weights are available. Record the model, memory budget and fallback behavior.
+
+## Compact models on desktop CUDA
+
+### Test setup
+
+On 2026-12-29, a fresh process called `iris_generate` twice on the same context
+with “A red apple on a wooden table”, 512×512, seed 123, TAEF2, and the
+[compact checkpoints](docs/models.md). Linux, CUDA 13.5, `make cuda OPENBLAS=1`,
+`OMP_NUM_THREADS=4` and `OPENBLAS_NUM_THREADS=4`. First image includes
+device initialization and model loading. Both include fresh prompt encoding
+and decoding and exclude PNG writing. Peak RSS includes mapped pages.
+Per-process VRAM was sampled every 20 ms with `nvidia-smi`. Times are
+medians of three pairs per configuration. Memory figures are maxima with
+GPU TAEF2. Both cards retained the full transformer. Qwen3 streamed on
+the second prompt on the 3070 Ti and stayed resident during encoding on the
+5060 Ti.
+
+| Model | GPU | GPU TAEF2 first / repeat | CPU TAEF2 first / repeat | Peak RSS | Peak VRAM |
+|---|---|---:|---:|---:|---:|
+| Quality, four steps | RTX 3070 Ti | 2.43 / 1.57 s | 4.34 / 3.46 s | 4.80 GiB | 4,682 MiB |
+| Quality, four steps | RTX 5060 Ti | 2.29 / 1.41 s | 4.00 / 3.28 s | 4.80 GiB | 7,300 MiB |
+| Fast, one step | RTX 3070 Ti | 1.73 / 0.83 s | 3.84 / 2.99 s | 4.81 GiB | 4,664 MiB |
+| Fast, one step | RTX 5060 Ti | 1.64 / 0.73 s | 3.76 / 2.78 s | 4.82 GiB | 7,276 MiB |
+
+Each card reproduced its own PNG across the six images per
+configuration. Switching TAEF2 between CPU and GPU changed individual
+channels by at most 1/255. Releasing the fully uploaded transformer's
+mapped host pages reduced peak process RSS from about 7.5 to 4.8 GiB.
+
+Both cards also completed the Fast CLI tram example and repeated 1024×768
+Fast generations. With 4 GiB free, both Fast images on each card matched
+that card's unrestricted 512×512 result. The two runs took 1.55 / 0.96 s
+on the 3070 Ti and 1.50 / 0.86 s on the 5060 Ti.
+
+For comparison, the earlier `make cuda` build at `a715bd6` ran compact
+Qwen3 and FLUX.2 on the CPU and took 62.70 / 63.70 s. Moving those stages
+to BF16 GPU computation changed mean absolute RGB values by 3.39/255
+on the 3070 Ti and 3.91/255 on the 5060 Ti with CPU TAEF2.
+
+### Quality edits and large outputs
+
+The CLI edited the same 512×512 red apple with “Change the apple to a green
+apple, keep the wooden table”, seed 123, four steps and a 1024×1024 target.
+The loader used a 720×720 reference. In two pairs per card, toggling
+`IRIS_CUDA_VAE=0` changed only the TAEF2 placement. Mean absolute RGB
+differences cover the finished image, including the effect of encoding
+the reference on the denoiser.
+
+| GPU | CPU TAEF2 | GPU TAEF2 | Peak VRAM, CPU → GPU | Mean RGB difference |
+|---|---:|---:|---:|---:|
+| RTX 3070 Ti | 14.9–15.6 s | 6.4–6.6 s | 5,010 → 5,794 MiB | 0.094/255 |
+| RTX 5060 Ti | 14.4–15.3 s | 6.1 s | 5,028 → 5,812 MiB | 0.101/255 |
+
+Both cards completed two consecutive 1536×1024 generations. With the
+original VAE at 1024×1024, the 3070 Ti released the transformer and retried
+GPU decode successfully. The 5060 Ti kept the transformer resident.
+
+The rectangular TAEF2 reference checks passed on both cards. On the 5060 Ti
+with 400 MiB free, 1024×768 strips differed from a full frame by at most
+2.15×10⁻⁶ in encoded values and 3.58×10⁻⁷ in decoded floats. At 192 MiB free,
+both operations returned control for CPU fallback. Both ran full-frame
+again after releasing the temporary allocation.
+
+### Streaming under memory pressure
+
+A temporary allocation left the indicated amount of free VRAM after device
+initialization. Each four-step Quality generation matched the corresponding
+card's unrestricted PNG byte for byte. Compute speed and bandwidth are those
+of the desktop GPUs. The table shows first / second image times across
+two runs per budget.
+
+| Free VRAM target | Resident double / single blocks | RTX 3070 Ti | RTX 5060 Ti |
+|---|---|---:|---:|
+| 5,500 MiB | 5 / 14 | 2.49–2.60 / 1.77–1.84 s | 2.36–2.44 / 1.60–1.66 s |
+| 4,096 MiB | 5 / 2 | 2.58–2.80 / 2.06–2.20 s | 2.45–2.66 / 1.90–2.02 s |
+| 3,072 MiB | 2 / 0 | 2.98–3.16 / 2.59–2.67 s | 2.79–2.97 / 2.32–2.47 s |
+| 2,048 MiB | 0 / 0 | 3.22–3.59 / 2.89–3.07 s | 2.94–3.17 / 2.67–2.76 s |
+
+With 4 GiB free on the 5060 Ti, streaming all weights took 3.55 / 3.16 s.
+Retaining five double blocks and two single blocks reduced that to
+3.00 / 2.46 s. Alternating two single-block buffers while reusing the
+existing pinned upload buffers reduced it further to 2.45–2.66 / 1.90–2.02 s.
+`make test-cuda-compact` caps the loader's free-memory query at 4 and 2 GiB
+and checks that matrix uploads reuse buffers and output pixels match.
 
 ## Current MX330 baseline snapshot
 

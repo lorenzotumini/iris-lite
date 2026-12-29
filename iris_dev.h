@@ -7,7 +7,7 @@
  *
  * - Tensors are plain device pointers from iris_dev_alloc(); bf16 values
  *   are stored as uint16_t, matrices are row-major.
- * - Operations are enqueued in order on a single stream: results are
+ * - Compute operations are enqueued in order on a single stream. Results are
  *   visible to later operations, and to the host after iris_dev_download()
  *   or iris_dev_sync().
  * - Weights are uploaded explicitly into buffers owned by the model, so
@@ -35,10 +35,14 @@ int iris_dev_prepare_convolution(void);
 
 /* Leave space for activations and library scratch when choosing residency.
  * Recheck allocations at the actual sequence size. */
-static inline int iris_dev_weights_fit(size_t bytes) {
+static inline size_t iris_dev_weight_budget(void) {
     size_t available = iris_dev_memory_available();
     const size_t reserve = (size_t)2 << 30;
-    return available > reserve && bytes <= available - reserve;
+    return available > reserve ? available - reserve : 0;
+}
+
+static inline int iris_dev_weights_fit(size_t bytes) {
+    return bytes <= iris_dev_weight_budget();
 }
 void iris_dev_cleanup(void);   /* Release the stream and BLAS handle */
 
@@ -54,6 +58,37 @@ void iris_dev_upload_2d(void *dst, size_t dst_stride, const void *src, size_t sr
                         size_t row_bytes, size_t rows);
 void iris_dev_sync(void);
 
+/* Compact projections concatenate row scales followed by signed weights.
+ * The caller owns one BF16 workspace sized for its largest projection. */
+typedef struct {
+    const int8_t *weights;
+    const float *scales;
+    size_t rows;
+} iris_dev_int8_rows;
+
+#ifndef USE_METAL
+int iris_dev_compact_available(void);
+void *iris_dev_pack_int8(const iris_dev_int8_rows *parts, int count, size_t in);
+/* Refresh one previously allocated matrix. Its prior use must be complete. */
+int iris_dev_restage_int8(void *dst, const iris_dev_int8_rows *part, size_t in);
+void iris_dev_expand_int8(uint16_t *dst, const void *packed, int in, int out);
+#endif
+
+static inline const uint16_t *iris_dev_projection(const void *weight, uint16_t *scratch,
+                                                  int in, int out) {
+#ifndef USE_METAL
+    if (scratch) {
+        iris_dev_expand_int8(scratch, weight, in, out);
+        return scratch;
+    }
+#else
+    (void)scratch;
+    (void)in;
+    (void)out;
+#endif
+    return (const uint16_t *)weight;
+}
+
 /* dst[i] = bf16(src[i]) */
 void iris_dev_f32_to_bf16(uint16_t *dst, const float *src, size_t n);
 
@@ -63,6 +98,16 @@ void iris_dev_linear_f32(float *y, const uint16_t *x, const uint16_t *W,
                          int rows, int in, int out);
 void iris_dev_linear_bf16(uint16_t *y, const uint16_t *x, const uint16_t *W,
                           int rows, int in, int out);
+
+static inline void iris_dev_project_bf16(uint16_t *y, const uint16_t *x, const void *weight,
+                                         uint16_t *scratch, int rows, int in, int out) {
+    iris_dev_linear_bf16(y, x, iris_dev_projection(weight, scratch, in, out), rows, in, out);
+}
+
+static inline void iris_dev_project_f32(float *y, const uint16_t *x, const void *weight,
+                                        uint16_t *scratch, int rows, int in, int out) {
+    iris_dev_linear_f32(y, x, iris_dev_projection(weight, scratch, in, out), rows, in, out);
+}
 
 /* out = LayerNorm(x) * (1 + scale) + shift, no affine parameters.
  * shift/scale: [dim], either may be NULL (zero). */

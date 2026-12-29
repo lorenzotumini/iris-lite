@@ -119,7 +119,9 @@ void iris_taef2_free(iris_taef2 *net) {
 }
 
 static int run_network(const iris_taef2 *net, const float *input, float *output, int h, int w) {
-#ifdef USE_CUDA_OFFLOAD
+#ifdef USE_CUDA_TAEF2
+    if (iris_cuda_device_taef2(net, input, output, h, w)) return 1;
+#elif defined(USE_CUDA_OFFLOAD)
     if (iris_cuda_offload_taef2(net, input, output, h, w)) return 1;
 #endif
     size_t stride = (size_t)h * w * (net->encoder ? 1 : 64) * 64;

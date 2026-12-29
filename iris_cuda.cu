@@ -34,6 +34,7 @@ typedef hipDeviceProp_t dev_prop_t;
 #define blasGemmEx hipblasGemmEx
 #define blasGemmStridedBatchedEx hipblasGemmStridedBatchedEx
 #else
+#include "iris_cuda_taef2.cuh"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #define GPU(name) cuda##name
@@ -72,9 +73,11 @@ typedef cudaDeviceProp dev_prop_t;
 #define FA_SMEM (4 * FA_BC * FA_STRIDE * 2)  /* CUDA: 2 stages of K and V tiles */
 
 static int g_ready = 0;
+static int g_compact = 0;
 static int g_flash = 0;      /* flash attention kernel available on this GPU */
 static char g_name[256] = "none";
 static GPU(Stream_t) g_stream;
+static GPU(Stream_t) g_upload_stream;
 static blas_handle_t g_blas;
 
 #ifndef IRIS_HIP
@@ -106,9 +109,10 @@ __global__ void k_flash_attention(uint16_t *out, int ldo, const uint16_t *q, con
                                   const uint16_t *v, int ldi, int seq_q, int seq_k,
                                   float scale_log2, const int *key_mask);
 
-static void check(GPU(Error_t) err, const char *what) {
+static bool check(GPU(Error_t) err, const char *what) {
     if (err != GPU(Success))
         fprintf(stderr, "iris_dev: %s failed: %s\n", what, GPU(GetErrorString)(err));
+    return err == GPU(Success);
 }
 
 /* ========================================================================
@@ -126,6 +130,7 @@ extern "C" int iris_dev_init(void) {
     /* The HIP flash attention kernel uses the RDNA3 (gfx11) WMMA layout. */
     g_flash = strncmp(prop.gcnArchName, "gfx11", 5) == 0;
 #else
+    g_compact = prop.major >= 8;  /* BF16 tensor cores */
     /* mma.sync bf16 / cp.async / ldmatrix, and more than 48 KB of shared memory. */
     g_flash = prop.major >= 8 &&
               cudaFuncSetAttribute(k_flash_attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -145,6 +150,7 @@ extern "C" int iris_dev_init(void) {
 }
 
 extern "C" int iris_dev_available(void) { return g_ready; }
+extern "C" int iris_dev_compact_available(void) { return g_ready && g_compact; }
 extern "C" const char *iris_dev_name(void) { return g_name; }
 
 extern "C" size_t iris_dev_memory_available(void) {
@@ -179,13 +185,21 @@ extern "C" void iris_dev_cleanup(void) {
         check(cudaEventDestroy(g_stage_done[i]), "event destroy");
     }
 #endif
+    if (g_upload_stream) {
+        check(GPU(StreamDestroy)(g_upload_stream), "upload stream destroy");
+        g_upload_stream = NULL;
+    }
     check(GPU(StreamDestroy)(g_stream), "stream destroy");
     g_ready = 0;
 }
 
 extern "C" void *iris_dev_alloc(size_t bytes) {
     void *p = NULL;
-    if (GPU(Malloc)(&p, bytes ? bytes : 1) != GPU(Success)) return NULL;
+    if (GPU(Malloc)(&p, bytes ? bytes : 1) != GPU(Success)) {
+        // Allocation failure is recoverable. A retry may check for kernel errors.
+        GPU(GetLastError)();
+        return NULL;
+    }
     return p;
 }
 
@@ -198,37 +212,49 @@ extern "C" void iris_dev_free(void *p) {
 
 /* Upload rows of row_bytes bytes. CUDA packs whole rows into the staging
  * buffers (a row larger than a staging buffer is split in pieces). */
-extern "C" void iris_dev_upload_2d(void *dst, size_t dst_stride, const void *src,
-                                   size_t src_stride, size_t row_bytes, size_t rows) {
+static bool upload_rows(GPU(Stream_t) stream, void *dst, size_t dst_stride,
+                        const void *src, size_t src_stride, size_t row_bytes, size_t rows) {
 #ifdef IRIS_HIP
-    check(hipMemcpy2DAsync(dst, dst_stride, src, src_stride, row_bytes, rows,
-                           hipMemcpyHostToDevice, g_stream), "upload");
+    bool ok = check(hipMemcpy2DAsync(dst, dst_stride, src, src_stride, row_bytes, rows,
+                                    hipMemcpyHostToDevice, stream), "upload");
 #else
+    bool ok = true;
     size_t piece = row_bytes < STAGE_BYTES ? row_bytes : STAGE_BYTES;
     size_t pieces_per_row = (row_bytes + piece - 1) / piece;
     size_t rows_per_chunk = row_bytes <= STAGE_BYTES ? STAGE_BYTES / row_bytes : 1;
     int buf = 0;
-    for (size_t r0 = 0; r0 < rows; r0 += rows_per_chunk) {
+    for (size_t r0 = 0; ok && r0 < rows; r0 += rows_per_chunk) {
         size_t nr = rows - r0 < rows_per_chunk ? rows - r0 : rows_per_chunk;
         for (size_t p = 0; p < pieces_per_row; p++) {
             size_t off = p * piece, len = row_bytes - off < piece ? row_bytes - off : piece;
             /* Wait until the DMA of the previous use of this buffer is done. */
-            check(GPU(EventSynchronize)(g_stage_done[buf]), "event sync");
+            ok = check(GPU(EventSynchronize)(g_stage_done[buf]), "event sync");
+            if (!ok) break;
             char *stage = (char *)g_stage[buf];
             for (size_t r = 0; r < nr; r++)
                 memcpy(stage + r * len, (const char *)src + (r0 + r) * src_stride + off, len);
-            check(GPU(Memcpy2DAsync)((char *)dst + r0 * dst_stride + off, dst_stride, stage, len,
-                                     len, nr, GPU(MemcpyHostToDevice), g_stream), "upload");
-            check(GPU(EventRecord)(g_stage_done[buf], g_stream), "event record");
+            ok = check(GPU(Memcpy2DAsync)((char *)dst + r0 * dst_stride + off, dst_stride, stage, len,
+                                          len, nr, GPU(MemcpyHostToDevice), stream), "upload") &&
+                 check(GPU(EventRecord)(g_stage_done[buf], stream), "event record");
+            if (!ok) break;
             buf ^= 1;
         }
     }
 #endif
-    check(GPU(StreamSynchronize)(g_stream), "sync");
+    return check(GPU(StreamSynchronize)(stream), "sync") && ok;
+}
+
+extern "C" void iris_dev_upload_2d(void *dst, size_t dst_stride, const void *src,
+                                   size_t src_stride, size_t row_bytes, size_t rows) {
+    upload_rows(g_stream, dst, dst_stride, src, src_stride, row_bytes, rows);
+}
+
+static bool upload_bytes(GPU(Stream_t) stream, void *dst, const void *src, size_t bytes) {
+    return !bytes || upload_rows(stream, dst, bytes, src, bytes, bytes, 1);
 }
 
 extern "C" void iris_dev_upload(void *dst, const void *src, size_t bytes) {
-    if (bytes) iris_dev_upload_2d(dst, bytes, src, bytes, bytes, 1);
+    upload_bytes(g_stream, dst, src, bytes);
 }
 
 extern "C" void iris_dev_download(void *dst, const void *src, size_t bytes) {
@@ -239,6 +265,42 @@ extern "C" void iris_dev_download(void *dst, const void *src, size_t bytes) {
 extern "C" void iris_dev_sync(void) {
     check(GPU(StreamSynchronize)(g_stream), "sync");
 }
+
+#ifndef IRIS_HIP
+extern "C" int iris_verbose;
+
+extern "C" int iris_cuda_device_taef2(const iris_taef2 *net, const float *input, float *output,
+                                      int h, int w) {
+    const char *enabled = getenv("IRIS_CUDA_VAE");
+    if (!g_ready || (enabled && !strcmp(enabled, "0"))) {
+        if (iris_verbose) fprintf(stderr, "TAEF2: %s on CPU (%s)\n",
+                                  net->encoder ? "encode" : "decode",
+                                  g_ready ? "IRIS_CUDA_VAE=0" : "CUDA unavailable");
+        return 0;
+    }
+
+    // Prefer a whole frame when it fits. Retry in strips if memory changes
+    // between the free-memory check and allocation.
+    TaeWorkspace plan(net, h, w, iris_dev_memory_available());
+    float *workspace = (float *)iris_dev_alloc(plan.bytes);
+    if (!workspace && !plan.band) {
+        TaeWorkspace strips(net, h, w, 0);
+        if (strips.band) {
+            plan = strips;
+            workspace = (float *)iris_dev_alloc(plan.bytes);
+        }
+    }
+    int ok = workspace && plan.run(g_stream, g_blas, workspace, net, input, output, h, w);
+    // Wait for pending copies before the CPU fallback reuses the host buffers.
+    iris_dev_free(workspace);
+    if (!ok) cudaGetLastError();
+    if (iris_verbose)
+        fprintf(stderr, "TAEF2: %dx%d %s %s\n", net->encoder ? w : w*8, net->encoder ? h : h*8,
+                net->encoder ? "encode" : "decode",
+                !ok ? "using CPU fallback" : plan.band ? "on GPU in strips" : "on GPU");
+    return ok;
+}
+#endif
 
 /* ========================================================================
  * Kernel Helpers
@@ -278,6 +340,59 @@ static unsigned ew_blocks(size_t n) {
 /* ========================================================================
  * Elementwise Kernels
  * ======================================================================== */
+
+/* Upload into an idle slot while the other slot is in use. The two
+ * synchronous host copies share the existing pinned staging buffers. */
+extern "C" int iris_dev_restage_int8(void *dst, const iris_dev_int8_rows *part, size_t in) {
+    if (!g_upload_stream && GPU(StreamCreate)(&g_upload_stream) != GPU(Success)) {
+        GPU(GetLastError)();
+        g_upload_stream = NULL;
+    }
+    GPU(Stream_t) stream = g_upload_stream ? g_upload_stream : g_stream;
+    size_t scales = part->rows * sizeof(float), weights = part->rows * in;
+    return upload_bytes(stream, dst, part->scales, scales) &&
+           upload_bytes(stream, (char *)dst + scales, part->weights, weights);
+}
+
+extern "C" void *iris_dev_pack_int8(const iris_dev_int8_rows *parts, int count, size_t in) {
+    size_t rows = 0;
+    for (int i = 0; i < count; i++) {
+        if (!parts[i].weights || !parts[i].scales) return NULL;
+        rows += parts[i].rows;
+    }
+    float *base = (float *)iris_dev_alloc(rows * (sizeof(float) + in));
+    if (!base) return NULL;
+    float *scales = base;
+    int8_t *weights = (int8_t *)(scales + rows);
+    for (int i = 0; i < count; i++) {
+        size_t scale_bytes = parts[i].rows * sizeof(float);
+        size_t weight_bytes = parts[i].rows * in;
+        if (!upload_bytes(g_stream, scales, parts[i].scales, scale_bytes) ||
+            !upload_bytes(g_stream, weights, parts[i].weights, weight_bytes)) {
+            iris_dev_free(base);
+            return NULL;
+        }
+        scales += parts[i].rows;
+        weights += parts[i].rows * in;
+    }
+    return base;
+}
+
+/* The next GEMM and all subsequent expansions use the same stream. */
+__global__ void k_expand_int8(uint16_t *dst, const int8_t *weights, const float *scales, int in, int out) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= in) return;
+    for (size_t row = blockIdx.y; row < (size_t)out; row += gridDim.y) {
+        size_t i = row * in + col;
+        dst[i] = f2bf(weights[i] * scales[row]);
+    }
+}
+
+extern "C" void iris_dev_expand_int8(uint16_t *dst, const void *packed, int in, int out) {
+    const float *scales = (const float *)packed;
+    dim3 grid(ew_blocks(in), out < 65535 ? out : 65535);
+    k_expand_int8<<<grid, EW_THREADS, 0, g_stream>>>(dst, (const int8_t *)(scales + out), scales, in, out);
+}
 
 __global__ void k_f32_to_bf16(uint16_t *dst, const float *src, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

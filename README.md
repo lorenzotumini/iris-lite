@@ -512,9 +512,10 @@ compound facial drift across repeated chained edits.
 - Use `--encoder taef2` or `--decoder taef2` to require the corresponding
   weights and report an error if unavailable.
 
-On `make cuda-offload`, TAEF2 keeps activations on the GPU when the
-workspace fits. It uses the CPU when offload is unavailable, when
-`IRIS_CUDA_VAE=0`, and on other builds. Z-Image and FLUX.3 retain
+On `make cuda` and `make cuda-offload`, TAEF2 accelerates both encoding and
+decoding with FP32 CUDA kernels. Both builds can process the largest feature
+maps in strips. They fall back to the CPU if the workspace cannot fit.
+Set `IRIS_CUDA_VAE=0` to run TAEF2 on the CPU. Z-Image and FLUX.3 retain
 their original VAEs. See the [encoder](docs/encoder-and-vae.md#taef2-encoder-integration)
 and [decoder](docs/encoder-and-vae.md#taef2-integration) checks.
 
@@ -588,7 +589,19 @@ For ROCm builds, use `OPENBLAS=1` for OpenBLAS on the CPU, `GPU_ARCH` to overrid
 
 `make cuda` targets the build machine's GPU by default. Override the architecture with `GPU_ARCH` when needed. Use `make cuda OPENBLAS=1` to enable OpenBLAS for CPU-side work. If the toolkit is installed outside the default layout, set `NVCC` and `CUDA_HOME` to point to it.
 
-The device backend keeps weights resident when there is room and streams them when memory is tight. Final VAE decoding can release the transformer and retry on the GPU under memory pressure. A subsequent generation reloads the transformer if needed. Run with `-v` to see streaming and decode retry messages.
+On NVIDIA GPUs with compute capability 8.0 or newer, the device backend runs
+the compact Qwen3 and FLUX.2 projections on the GPU. It stores the weights
+as INT8 with row scales and expands one matrix at a time for BF16 computation.
+Results can differ from FP32 CPU and hybrid runs. TAEF2 uses the same FP32
+CUDA kernels as the hybrid build and releases its workspace after each call.
+
+The device backend checks free VRAM separately for Qwen3 and the transformer.
+When a compact transformer exceeds the weight budget, Iris keeps as many
+blocks resident as the budget permits and streams the rest. Two alternating
+buffers let it upload the next single block during computation. Run with `-v`
+to check the resident block counts, Qwen3 placement and TAEF2 execution.
+The original VAE can release the transformer and retry GPU decoding
+under memory pressure. A subsequent generation reloads the transformer if needed.
 
 ### CUDA hybrid offload
 
@@ -664,6 +677,7 @@ The reference tests use the original BF16 `flux-klein-4b` checkpoint.
 
 ```bash
 make test-compact    # Exercise both compact models
+make test-cuda-compact  # Compare Quality pixels with 4 and 2 GiB loader limits (Linux CUDA)
 make test-downloads  # Offline installer checks, no weights or build needed
 make test-reference-cache  # Check pixel matching, eviction and ownership without weights
 make test        # Compare with original-decoder references

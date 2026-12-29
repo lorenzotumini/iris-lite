@@ -47,6 +47,7 @@ endif
 	@echo "  make clean    - Remove build artifacts"
 	@echo "  make test     - Run inference test"
 	@echo "  make test-compact - Check installed Quality and Fast models"
+	@echo "  make test-cuda-compact - Compare streamed and resident Quality outputs on CUDA"
 	@echo "  make test-cuda-attention - Check long attention on SM 6.1 (no weights needed)"
 	@echo "  make test-cuda-layout - Compare BF16 projection layouts on SM 6.1 (no weights needed)"
 	@echo "  make test-cuda-workspace - Check INT8 chaining under a tight CUDA limit"
@@ -97,7 +98,7 @@ DEV_CFLAGS = $(CFLAGS_BASE) -DIRIS_DEV $(if $(OPENBLAS),-DUSE_BLAS -DUSE_OPENBLA
 DEV_BLAS_LIBS = $(if $(OPENBLAS),-lopenblas)
 
 cuda: clean
-	@$(MAKE) --no-print-directory $(TARGET) DEV_OBJS=iris_cuda.o CFLAGS="$(DEV_CFLAGS)" \
+	@$(MAKE) --no-print-directory $(TARGET) DEV_OBJS=iris_cuda.o CFLAGS="$(DEV_CFLAGS) -DUSE_CUDA_TAEF2" \
 		DEV_CC="$(NVCC) -O3 -arch=$(or $(GPU_ARCH),native) -x cu" \
 		DEV_LDFLAGS="-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ $(DEV_BLAS_LIBS)"
 	@echo ""
@@ -111,7 +112,7 @@ cuda-offload: clean
 		DEV_LDFLAGS="-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ -lopenblas"
 	@echo "Built with OpenBLAS and experimental CUDA offload"
 
-iris_cuda_offload.o: iris_cuda_offload.cu iris_cuda_offload.h iris_taef2.h iris_upscale.h iris.h
+iris_cuda_offload.o: iris_cuda_offload.cu iris_cuda_offload.h iris_cuda_taef2.cuh iris_taef2.h iris_upscale.h iris.h
 	$(DEV_CC) -c -o $@ $<
 
 rocm: clean
@@ -121,7 +122,7 @@ rocm: clean
 	@echo ""
 	@echo "Built with ROCm backend"
 
-iris_cuda.o: iris_cuda.cu iris_dev.h
+iris_cuda.o: iris_cuda.cu iris_dev.h iris_cuda_taef2.cuh iris_taef2.h iris.h
 	$(DEV_CC) -c -o $@ $<
 
 # =============================================================================
@@ -211,6 +212,15 @@ test-cuda-attention test-cuda-layout test-cuda-conv: test-cuda-%: debug/test_cud
 
 QUALITY_DIR ?= iris-lite-quality
 FAST_DIR ?= iris-lite-fast
+.PHONY: test-cuda-compact
+test-cuda-compact:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test" "$$tmp/backend.o"; rmdir "$$tmp"' EXIT; \
+	$(NVCC) -O3 -arch=$(or $(GPU_ARCH),native) -c iris_cuda.cu -o "$$tmp/backend.o"; \
+	$(CC) $(DEV_CFLAGS) -DUSE_CUDA_TAEF2 -I. debug/test_cuda_compact.c $(SRCS) "$$tmp/backend.o" \
+		-Wl,--wrap=iris_dev_memory_available -Wl,--wrap=iris_dev_restage_int8 \
+		-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ $(DEV_BLAS_LIBS) $(LDFLAGS) -o "$$tmp/test"; \
+	"$$tmp/test" "$(QUALITY_DIR)"
+
 test-compact:
 	@python3 debug/test_fast.py "$(FAST_DIR)" "$(QUALITY_DIR)" --binary ./$(TARGET) $(if $(filter 1,$(SHARED)),--shared)
 

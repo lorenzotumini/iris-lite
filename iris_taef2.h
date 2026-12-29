@@ -3,7 +3,7 @@
 
 #include "iris.h"
 
-/* The CPU and hybrid CUDA paths execute the same validated network.
+/* The CPU and CUDA paths execute the same validated network.
  * a, b and skip index three reusable activation buffers. Weights and
  * biases are float offsets in a single upload, with -1 for no bias. */
 typedef enum { TAE_CONV, TAE_NORM, TAE_UP, TAE_DOWN } iris_tae_kind;
@@ -28,6 +28,7 @@ void iris_taef2_free(iris_taef2 *net);
 float *iris_taef2_encode(const iris_taef2 *net, const float *img, int h, int w,
                          int *out_h, int *out_w);
 iris_image *iris_taef2_decode(const iris_taef2 *net, const float *latent, int h, int w);
+int iris_cuda_device_taef2(const iris_taef2 *net, const float *input, float *output, int h, int w);
 int iris_cuda_offload_taef2(const iris_taef2 *net, const float *input, float *output, int h, int w);
 #ifdef __cplusplus
 }

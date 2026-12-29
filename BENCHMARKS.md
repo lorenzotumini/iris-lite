@@ -11,6 +11,7 @@ The original full chronological log is available with `git show 6d860d5:BENCHMAR
 | 2026-02-06 | Upstream Apple Silicon M3 Max baseline & MPS optimizations | [SPEED.md](SPEED.md) | 512×512 in 7.5 s (MPS monolithic batch, Qwen3 GPU, VAE GPU) |
 | 2026-10-31 | Upstream CUDA comparison (`c08d239` vs. `ff97831`, RTX 5060 Ti & 8 GiB Ampere) | [Historical comparisons](docs/historical-comparisons.md#historical-upstream-cuda-comparison-2026-10-31) | Upstream faster when resident; fork streaming & VAE handling crucial for tight VRAM |
 | 2026-11-29 | Integrated device CUDA on 8 GiB Ampere & 16 GiB RTX 5060 Ti (1024×1024) | [Historical comparisons](docs/historical-comparisons.md#device-cuda-integration-on-8-gib-and-16-gib-gpus-2026-11-29) | FLUX.2 1024×1024 in 6.1 s (16 GiB) / 10.7 s (8 GiB streamed, 6.48 GiB VRAM) |
+| 2026-12-29 | Compact INT8 device CUDA, FP32 TAEF2 and partial residency | [Desktop benchmarks](LOW_MEMORY_ROADMAP.md#compact-models-on-desktop-cuda) | Quality 512×512 first / repeat in 2.43 / 1.57 s on RTX 3070 Ti and 2.29 / 1.41 s on RTX 5060 Ti |
 
 ## MX330 2 GiB laptop series (WSL2, FLUX.2 Klein 4B)
 
