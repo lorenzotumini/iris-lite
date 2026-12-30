@@ -232,10 +232,11 @@ test-cuda-compact test-cuda-bf16:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test" "$$tmp/backend.o" "$$tmp/hybrid.o"; rmdir "$$tmp"' EXIT; \
 	$(CUDA_CC) -c iris_cuda.cu -o "$$tmp/backend.o"; \
 	$(CUDA_CC) -c iris_cuda_offload.cu -o "$$tmp/hybrid.o"; \
-	$(CC) $(CUDA_CFLAGS) -I. debug/test_cuda_streaming.c $(SRCS) "$$tmp/backend.o" "$$tmp/hybrid.o" \
+	$(CC) $(CUDA_CFLAGS) -I. -I$(CUDA_HOME)/include debug/test_cuda_streaming.c $(SRCS) "$$tmp/backend.o" "$$tmp/hybrid.o" \
 		-Wl,--wrap=iris_dev_memory_available -Wl,--wrap=iris_dev_restage_int8 -Wl,--wrap=iris_dev_restage \
 		-Wl,--wrap=iris_dev_alloc -Wl,--wrap=iris_cuda_offload_single_block \
 		-Wl,--wrap=iris_dev_upload -Wl,--wrap=safetensors_get_f32 \
+		-Wl,--wrap=cudaMemcpy2DAsync -Wl,--wrap=iris_cuda_device_taef2 \
 		-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ $(DEV_BLAS_LIBS) $(LDFLAGS) -o "$$tmp/test"; \
 	IRIS_CUDA_MODE=auto "$$tmp/test" $(if $(filter test-cuda-bf16,$@),bf16 "$(MODEL_DIR)",compact "$(QUALITY_DIR)")
 

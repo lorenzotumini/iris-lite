@@ -27,6 +27,9 @@ int iris_taef2_has_encoder(const char *path);
 void iris_taef2_free(iris_taef2 *net);
 float *iris_taef2_encode(const iris_taef2 *net, const float *img, int h, int w,
                          int *out_h, int *out_w);
+float *iris_taef2_encode_with_retry(const iris_taef2 *net, const float *img, int h, int w,
+                                    int *out_h, int *out_w,
+                                    int (*release_memory)(void *), void *opaque);
 iris_image *iris_taef2_decode(const iris_taef2 *net, const float *latent, int h, int w);
 iris_image *iris_taef2_decode_with_retry(const iris_taef2 *net, const float *latent, int h, int w,
                                          int (*release_memory)(void *), void *opaque);

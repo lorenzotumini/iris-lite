@@ -57,15 +57,24 @@ extern float *iris_vae_encode(iris_vae_t *vae, const float *img,
                               int batch, int H, int W, int *out_h, int *out_w);
 extern iris_image *iris_vae_decode(iris_vae_t *vae, const float *latent,
                                    int batch, int latent_h, int latent_w);
-extern iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
-                                              int batch, int latent_h, int latent_w,
-                                              int (*release_memory)(void *), void *opaque);
+#if defined(IRIS_DEV) && !defined(USE_METAL)
+extern void iris_vae_set_memory_callbacks(iris_vae_t *vae, void *opaque,
+                                          int (*encode)(void *), int (*decode)(void *));
+static int iris_release_transformers_for_decode(void *opaque);
+#ifdef IRIS_CUDA_UNIFIED
+static int iris_release_for_encode(void *opaque);
+#endif
+#endif
 extern float *iris_image_to_tensor(const iris_image *img);
 
 extern iris_transformer_flux_t *iris_transformer_load_flux(FILE *f);
 extern iris_transformer_flux_t *iris_transformer_load_safetensors_flux(const char *model_dir);
 extern iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char *model_dir);
 extern void iris_transformer_free_flux(iris_transformer_flux_t *tf);
+#ifdef IRIS_CUDA_UNIFIED
+extern void iris_transformer_set_cuda_context_flux(iris_transformer_flux_t *tf, iris_ctx *ctx, iris_decoder decoder);
+extern void iris_transformer_release_device_flux(iris_transformer_flux_t *tf);
+#endif
 extern int iris_transformer_has_dev_flux(const iris_transformer_flux_t *tf);
 extern float *iris_transformer_forward_flux(iris_transformer_flux_t *tf,
                                         const float *img_latent, int img_h, int img_w,
@@ -179,6 +188,7 @@ struct iris_ctx {
     /* Components */
     iris_tokenizer *tokenizer;
     qwen3_encoder_t *qwen3_encoder;
+    int disable_text_cache;
     iris_vae_t *vae;
     iris_encoder encoder;
     iris_decoder decoder;
@@ -797,6 +807,16 @@ iris_ctx *iris_load_dir_with_vae(const char *model_dir, iris_encoder encoder, ir
     }
     /* Text encoder and transformer are loaded on-demand to reduce peak memory. */
 
+    /* Bind retries to the VAE so sampler previews use the same policy as
+     * final decodes, even when the caller has only the VAE pointer. */
+#ifdef IRIS_CUDA_UNIFIED
+    iris_vae_set_memory_callbacks(ctx->vae, ctx,
+                                  ctx->is_flux3 || ctx->is_zimage ? NULL : iris_release_for_encode,
+                                  iris_release_transformers_for_decode);
+#elif defined(IRIS_DEV) && !defined(USE_METAL)
+    iris_vae_set_memory_callbacks(ctx->vae, ctx, NULL, iris_release_transformers_for_decode);
+#endif
+
     /* Initialize RNG */
     iris_rng_seed((uint64_t)time(NULL));
 
@@ -982,16 +1002,23 @@ void iris_set_base_mode(iris_ctx *ctx) {
              "FLUX.2-klein-base-%s", size_label);
 }
 
-/* Free the Qwen3 text encoder (~4-8GB) to make room for the transformer.
- * The encoder and transformer can't coexist in memory on most machines,
- * so this is called after text encoding and before denoising. On Metal,
- * also resets all GPU state (weight caches, pools) to avoid stale data
- * when the transformer loads into the same memory regions. */
+/* A caller can always release both the host encoder and its device cache. */
+void iris_set_text_encoder_cache(iris_ctx *ctx, int enable) {
+    if (!ctx) return;
+    ctx->disable_text_cache = !enable;
+    if (!enable) iris_release_text_encoder(ctx);
+}
+
 void iris_release_text_encoder(iris_ctx *ctx) {
     if (!ctx || !ctx->qwen3_encoder) return;
 
     qwen3_encoder_free(ctx->qwen3_encoder);
     ctx->qwen3_encoder = NULL;
+#ifdef IRIS_CUDA_UNIFIED
+    if (ctx->transformer)
+        iris_transformer_set_cuda_context_flux(ctx->transformer, NULL, ctx->decoder);
+    iris_dev_release_attention();
+#endif
 
 #ifdef USE_METAL
     /* Reset all GPU state to ensure clean slate for transformer.
@@ -1001,9 +1028,32 @@ void iris_release_text_encoder(iris_ctx *ctx) {
 }
 
 #if defined(IRIS_DEV) && !defined(USE_METAL)
+#ifdef IRIS_CUDA_UNIFIED
+static int iris_evict_text_cache(iris_ctx *ctx) {
+    if (!ctx->qwen3_encoder || !qwen3_has_resident_weights(ctx->qwen3_encoder)) return 0;
+    iris_release_text_encoder(ctx);
+    return 1;
+}
+
+static int iris_release_for_encode(void *opaque) {
+    iris_ctx *ctx = opaque;
+    int freed = iris_dev_release_scratch();
+    if (iris_evict_text_cache(ctx)) return 1;
+    if (ctx->in_sampling || !iris_transformer_has_dev_flux(ctx->transformer)) return freed;
+    /* Reference encoding follows prepare_flux(). Keep the prepared transformer
+     * alive so the first denoising step can reload its device weights. */
+    iris_transformer_release_device_flux(ctx->transformer);
+    return 1;
+}
+#endif
+
 static int iris_release_transformers_for_decode(void *opaque) {
     iris_ctx *ctx = opaque;
     int freed = iris_dev_release_scratch();
+#ifdef IRIS_CUDA_UNIFIED
+    if (iris_evict_text_cache(ctx)) return 1;
+#endif
+    /* A preview can give back the text cache, but the sampler still owns FLUX. */
     if (ctx->in_sampling) return freed;
     int had_flux = iris_transformer_has_dev_flux(ctx->transformer);
     int had_other = ctx->flux3_transformer != NULL || ctx->zi_transformer != NULL;
@@ -1028,22 +1078,13 @@ static iris_image *iris_decode_final(iris_ctx *ctx, const float *latent, int h, 
     /* A hybrid denoiser may have run between device encoding and decode. */
     if (iris_dev_available()) iris_cuda_offload_trim();
 #endif
-#if defined(IRIS_DEV) && !defined(USE_METAL)
-    iris_image *image = iris_vae_decode_with_retry(ctx->vae, latent, 1, h, w,
-                                                   iris_release_transformers_for_decode, ctx);
-#else
     iris_image *image = iris_vae_decode(ctx->vae, latent, 1, h, w);
-#endif
 #ifdef USE_CUDA_OFFLOAD
     iris_cuda_offload_trim();
 #endif
     return image;
 }
 
-/* Lazy-load the Flux transformer from safetensors files. Deferred to
- * generation time because the text encoder must be freed first -- both
- * are too large to fit in memory simultaneously. Once loaded, the
- * transformer persists across generations (no reload per image). */
 static int iris_load_transformer_if_needed(iris_ctx *ctx) {
     if (ctx->transformer) return 1;  /* Already loaded */
 
@@ -1059,6 +1100,30 @@ static int iris_load_transformer_if_needed(iris_ctx *ctx) {
         set_error("Failed to load transformer");
         return 0;
     }
+    return 1;
+}
+
+/* The interactive and embeddings paths can have a live encoder too. Only
+ * keep complete device weights. FLUX gets first claim on the available
+ * memory once it knows the real prompt, references and target dimensions. */
+static int prepare_flux(iris_ctx *ctx, int encoded_here) {
+#ifdef IRIS_CUDA_UNIFIED
+    if (ctx->qwen3_encoder) {
+        if (ctx->is_distilled && ctx->use_mmap && !ctx->disable_text_cache &&
+            iris_dev_available() && qwen3_has_resident_weights(ctx->qwen3_encoder)) {
+            iris_dev_release_attention();
+            encoded_here = 0;
+        } else {
+            encoded_here = 1;
+        }
+    }
+#endif
+    if (encoded_here) iris_release_text_encoder(ctx);
+    if (!iris_load_transformer_if_needed(ctx)) return 0;
+#ifdef IRIS_CUDA_UNIFIED
+    iris_transformer_set_cuda_context_flux(ctx->transformer,
+        ctx->qwen3_encoder ? ctx : NULL, ctx->decoder);
+#endif
     return 1;
 }
 
@@ -1150,6 +1215,10 @@ static float *encode_text(iris_ctx *ctx, const char *prompt, int *out_seq_len,
         ctx->is_flux3 ? QWEN3_EXTRACT_FLUX3 :
         ctx->adaptive_context ? QWEN3_EXTRACT_QUALITY : QWEN3_EXTRACT_FLUX);
 
+#ifdef IRIS_CUDA_UNIFIED
+    qwen3_set_stream_once(ctx->qwen3_encoder, ctx->disable_text_cache && ctx->is_distilled &&
+                          !ctx->is_zimage && !ctx->is_flux3);
+#endif
     /* Encode text using Qwen3 */
     if (iris_phase_callback) iris_phase_callback("encoding text", 0);
 
@@ -1699,11 +1768,7 @@ iris_image *iris_generate(iris_ctx *ctx, const char *prompt,
         }
     }
 
-    /* Release text encoder to free ~8GB before loading transformer */
-    iris_release_text_encoder(ctx);
-
-    /* Load transformer now (after text encoder is freed to reduce peak memory) */
-    if (!iris_load_transformer_if_needed(ctx)) {
+    if (!prepare_flux(ctx, 1)) {
         free(text_emb);
         free(text_emb_uncond);
         return NULL;
@@ -1804,7 +1869,7 @@ iris_image *iris_generate_with_embeddings(iris_ctx *ctx,
     }
 
     /* Load transformer if not already loaded */
-    if (!iris_load_transformer_if_needed(ctx)) {
+    if (!prepare_flux(ctx, 0)) {
         return NULL;
     }
 
@@ -1899,7 +1964,7 @@ iris_image *iris_generate_with_embeddings_and_noise(iris_ctx *ctx,
     }
 
     /* Load transformer if not already loaded */
-    if (!iris_load_transformer_if_needed(ctx)) {
+    if (!prepare_flux(ctx, 0)) {
         return NULL;
     }
 
@@ -2148,11 +2213,7 @@ iris_image *iris_img2img(iris_ctx *ctx, const char *prompt,
         }
     }
 
-    /* Release text encoder to free ~8GB before loading transformer */
-    iris_release_text_encoder(ctx);
-
-    /* Load transformer now (after text encoder is freed to reduce peak memory) */
-    if (!iris_load_transformer_if_needed(ctx)) {
+    if (!prepare_flux(ctx, 1)) {
         free(text_emb);
         free(text_emb_uncond);
         if (resized) iris_image_free(resized);
@@ -2332,9 +2393,7 @@ iris_image *iris_multiref(iris_ctx *ctx, const char *prompt,
         }
     }
 
-    iris_release_text_encoder(ctx);
-
-    if (!iris_load_transformer_if_needed(ctx)) {
+    if (!prepare_flux(ctx, 1)) {
         free(text_emb);
         free(text_emb_uncond);
         return NULL;
@@ -2636,7 +2695,7 @@ float *iris_denoise_step(iris_ctx *ctx, const float *z, float t,
     if (!valid_rdm_context(ctx, text_len)) return NULL;
 
     /* Load transformer if not already loaded */
-    if (!iris_load_transformer_if_needed(ctx)) {
+    if (!prepare_flux(ctx, 0)) {
         return NULL;
     }
 
@@ -2708,7 +2767,7 @@ iris_image *iris_img2img_debug_py(iris_ctx *ctx, const iris_params *params) {
             txt_size, text_seq, txt_size / text_seq);
 
     /* Load transformer */
-    if (!iris_load_transformer_if_needed(ctx)) {
+    if (!prepare_flux(ctx, 0)) {
         free(noise);
         free(ref_latent);
         free(text_emb);

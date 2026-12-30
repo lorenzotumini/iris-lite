@@ -146,6 +146,9 @@ struct qwen3_model {
 
     /* Device copy of the layers (CUDA / ROCm), NULL until first used */
     struct qwen3_dev *dev;
+#ifdef IRIS_CUDA_UNIFIED
+    int stream_once;
+#endif
 };
 
 /* Forward declarations for mmap streaming mode */
@@ -1502,17 +1505,20 @@ struct qwen3_dev {
     int *mask;                    /* [seq] */
 };
 
-static void *dev_copy(const void *src, size_t bytes) {
-    void *d = iris_dev_alloc(bytes);
+static void *dev_copy(void *reuse, const void *src, size_t bytes) {
+    void *d = reuse ? reuse : iris_dev_alloc(bytes);
     if (d) iris_dev_upload(d, src, bytes);
     return d;
 }
 
 /* Upload a small tensor (n elements) converted to f32. */
-static float *dev_f32_tensor(qwen3_model_t *model, const char *name, size_t n) {
+static float *dev_f32_tensor(float *reuse, qwen3_model_t *model, const char *name, size_t n) {
     float *host = load_tensor(model->sf_files, model->num_sf_files, name);
-    if (!host) return NULL;
-    float *d = dev_copy(host, n * sizeof(float));
+    if (!host) {
+        iris_dev_free(reuse);
+        return NULL;
+    }
+    float *d = dev_copy(reuse, host, n * sizeof(float));
     free(host);
     return d;
 }
@@ -1536,14 +1542,14 @@ static int qwen3_dev_load_layer(qwen3_model_t *model, qwen3_dev_layer_t *dl, int
         };
         iris_dev_int8_rows o = {a->o_proj.int8, a->o_proj.scales, hidden};
         iris_dev_int8_rows down = {m->down_proj.int8, m->down_proj.scales, hidden};
-        dl->w_qkv = iris_dev_pack_int8(qkv, 3, hidden);
-        dl->w_gate_up = iris_dev_pack_int8(gate_up, 2, hidden);
-        dl->w_o = iris_dev_pack_int8(&o, 1, q_dim);
-        dl->w_down = iris_dev_pack_int8(&down, 1, inter);
-        dl->in_norm = dev_copy(layer->input_layernorm_weight, hidden * sizeof(float));
-        dl->post_norm = dev_copy(layer->post_attention_layernorm_weight, hidden * sizeof(float));
-        dl->q_norm = dev_copy(a->q_norm_weight, model->head_dim * sizeof(float));
-        dl->k_norm = dev_copy(a->k_norm_weight, model->head_dim * sizeof(float));
+        dl->w_qkv = iris_dev_pack_int8(dl->w_qkv, qkv, 3, hidden);
+        dl->w_gate_up = iris_dev_pack_int8(dl->w_gate_up, gate_up, 2, hidden);
+        dl->w_o = iris_dev_pack_int8(dl->w_o, &o, 1, q_dim);
+        dl->w_down = iris_dev_pack_int8(dl->w_down, &down, 1, inter);
+        dl->in_norm = dev_copy(dl->in_norm, layer->input_layernorm_weight, hidden * sizeof(float));
+        dl->post_norm = dev_copy(dl->post_norm, layer->post_attention_layernorm_weight, hidden * sizeof(float));
+        dl->q_norm = dev_copy(dl->q_norm, a->q_norm_weight, model->head_dim * sizeof(float));
+        dl->k_norm = dev_copy(dl->k_norm, a->k_norm_weight, model->head_dim * sizeof(float));
         return dl->w_qkv && dl->w_gate_up && dl->w_o && dl->w_down &&
                dl->in_norm && dl->post_norm && dl->q_norm && dl->k_norm;
     }
@@ -1559,28 +1565,28 @@ static int qwen3_dev_load_layer(qwen3_model_t *model, qwen3_dev_layer_t *dl, int
     }
 
     size_t es = sizeof(uint16_t);
-    dl->w_qkv = iris_dev_alloc((q_dim + 2 * kv_dim) * hidden * es);
+    if (!dl->w_qkv) dl->w_qkv = iris_dev_alloc((q_dim + 2 * kv_dim) * hidden * es);
     if (dl->w_qkv) {
         iris_dev_upload(dl->w_qkv, w[0], q_dim * hidden * es);
         iris_dev_upload((uint16_t *)dl->w_qkv + q_dim * hidden, w[1], kv_dim * hidden * es);
         iris_dev_upload((uint16_t *)dl->w_qkv + (q_dim + kv_dim) * hidden, w[2], kv_dim * hidden * es);
     }
-    dl->w_gate_up = iris_dev_alloc(2 * inter * hidden * es);
+    if (!dl->w_gate_up) dl->w_gate_up = iris_dev_alloc(2 * inter * hidden * es);
     if (dl->w_gate_up) {
         iris_dev_upload(dl->w_gate_up, w[4], inter * hidden * es);
         iris_dev_upload((uint16_t *)dl->w_gate_up + inter * hidden, w[5], inter * hidden * es);
     }
-    dl->w_o = dev_copy(w[3], hidden * q_dim * sizeof(uint16_t));
-    dl->w_down = dev_copy(w[6], hidden * inter * sizeof(uint16_t));
+    dl->w_o = dev_copy(dl->w_o, w[3], hidden * q_dim * sizeof(uint16_t));
+    dl->w_down = dev_copy(dl->w_down, w[6], hidden * inter * sizeof(uint16_t));
 
     snprintf(name, sizeof(name), "%slayers.%d.input_layernorm.weight", model->prefix, idx);
-    dl->in_norm = dev_f32_tensor(model, name, hidden);
+    dl->in_norm = dev_f32_tensor(dl->in_norm, model, name, hidden);
     snprintf(name, sizeof(name), "%slayers.%d.post_attention_layernorm.weight", model->prefix, idx);
-    dl->post_norm = dev_f32_tensor(model, name, hidden);
+    dl->post_norm = dev_f32_tensor(dl->post_norm, model, name, hidden);
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.q_norm.weight", model->prefix, idx);
-    dl->q_norm = dev_f32_tensor(model, name, model->head_dim);
+    dl->q_norm = dev_f32_tensor(dl->q_norm, model, name, model->head_dim);
     snprintf(name, sizeof(name), "%slayers.%d.self_attn.k_norm.weight", model->prefix, idx);
-    dl->k_norm = dev_f32_tensor(model, name, model->head_dim);
+    dl->k_norm = dev_f32_tensor(dl->k_norm, model, name, model->head_dim);
     return dl->w_qkv && dl->w_gate_up && dl->w_o && dl->w_down &&
            dl->in_norm && dl->post_norm && dl->q_norm && dl->k_norm;
 }
@@ -1654,16 +1660,26 @@ static int qwen3_dev_prepare(qwen3_model_t *model, int last_layer, int seq) {
             if (!model->dev->weight_scratch) return 0;
         }
         model->dev->streaming = !iris_dev_weights_fit(weights * (last_layer + 1));
+#ifdef IRIS_CUDA_UNIFIED
+        if (model->stream_once) model->dev->streaming = 1;
+#endif
         if (iris_verbose)
             fprintf(stderr, "Qwen3: %s GPU weights (%s)\n",
                     model->dev->streaming ? "streaming" : "resident",
                     model->int8_scratch ? "INT8" : "BF16");
     }
     struct qwen3_dev *d = model->dev;
+    int previous = d->num_loaded;
     while (!d->streaming && d->num_loaded <= last_layer) {
         int ok = qwen3_dev_load_layer(model, &d->layers[d->num_loaded], d->num_loaded);
         d->num_loaded++;   /* free() handles a partially uploaded layer */
         if (!ok || !iris_dev_ok()) return 0;
+    }
+    /* Retaining the GPU cache should not also pin a prompt's worth of
+     * mapped layers in RSS. Token lookup can fault its few rows back in. */
+    if (d->num_loaded != previous) {
+        for (int i = 0; i < model->num_sf_files; i++)
+            safetensors_drop_pages(model->sf_files[i]);
     }
     if (seq > d->seq) {
         size_t hidden = model->hidden_size, inter = model->intermediate_size;
@@ -1711,12 +1727,30 @@ static int qwen3_forward_dev(qwen3_model_t *model, int seq_len, const int *atten
     if (attention_mask) iris_dev_upload(d->mask, attention_mask, seq_len * sizeof(int));
     if (!iris_dev_ok()) goto fail;
 
+#ifdef IRIS_CUDA_UNIFIED
+    int slots = 2;
+#else
+    int slots = 1;
+#endif
     for (int l = 0; l <= last_layer; l++) {
-        qwen3_dev_layer_t temporary = {0};
-        qwen3_dev_layer_t *dl = d->streaming ? &temporary : &d->layers[l];
-        if (d->streaming && (!qwen3_dev_load_layer(model, dl, l) || !iris_dev_ok())) {
-            qwen3_dev_free_layer(dl);
-            goto fail;
+        int slot = d->streaming ? l % slots : l;
+        qwen3_dev_layer_t *dl = &d->layers[slot];
+        if (d->streaming) {
+            /* Count partial slots too, so cleanup owns every allocation. */
+            if (slot >= d->num_loaded) d->num_loaded = slot + 1;
+            iris_dev_stage_begin(slot);
+            int loaded = qwen3_dev_load_layer(model, dl, l);
+            if (!iris_dev_stage_end()) goto fail;
+            if (!loaded) {
+                if (l != 1 || slots == 1) goto fail;
+                qwen3_dev_free_layer(dl);
+                slots = d->num_loaded = 1;
+                slot = 0;
+                dl = &d->layers[0];
+                iris_dev_stage_begin(slot);
+                loaded = qwen3_dev_load_layer(model, dl, l);
+                if (!iris_dev_stage_end() || !loaded) goto fail;
+            }
         }
 
         /* Self-attention (causal, padding keys masked) */
@@ -1743,13 +1777,14 @@ static int qwen3_forward_dev(qwen3_model_t *model, int seq_len, const int *atten
             if (l == out_layers[i])
                 iris_dev_download(model->layer_outputs[i], d->x,
                                   (size_t)seq_len * hidden * sizeof(float));
-        if (!iris_dev_ok()) {
-            if (d->streaming) qwen3_dev_free_layer(dl);
-            goto fail;
-        }
-        if (d->streaming) qwen3_dev_free_layer(dl);
+        if (d->streaming) iris_dev_stage_used(slot);
+        if (!iris_dev_ok()) goto fail;
         if (iris_text_progress_callback)
             iris_text_progress_callback(l, model->num_layers);
+    }
+    if (d->streaming) {
+        for (int i = 0; i < d->num_loaded; i++) qwen3_dev_free_layer(&d->layers[i]);
+        d->num_loaded = 0;
     }
     return 1;
 fail:
@@ -2183,6 +2218,20 @@ void qwen3_set_extraction_mode(qwen3_encoder_t *enc, int mode) {
     if (!enc || !enc->model) return;
     enc->model->extraction_mode = mode;
 }
+
+#ifdef IRIS_CUDA_UNIFIED
+void qwen3_set_stream_once(qwen3_encoder_t *enc, int enabled) {
+    qwen3_model_t *model = enc->model;
+    if (model->stream_once != enabled) qwen3_dev_free(model);
+    model->stream_once = enabled;
+}
+
+int qwen3_has_resident_weights(const qwen3_encoder_t *enc) {
+    const struct qwen3_dev *d = enc->model->dev;
+    return d && !d->streaming && d->num_loaded > 0 &&
+           d->cuda_mode_gen == iris_cuda_mode_generation();
+}
+#endif
 
 void qwen3_encoder_free(qwen3_encoder_t *enc) {
     if (!enc) return;

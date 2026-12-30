@@ -640,13 +640,19 @@ as INT8 with row scales and expands one matrix at a time for BF16 computation.
 Results can differ from FP32 CPU and hybrid runs. TAEF2 uses the same FP32
 CUDA kernels as the hybrid build and releases its workspace after each call.
 
-The device backend checks free VRAM separately for Qwen3 and the transformer.
-When a BF16 or compact FLUX.2 transformer exceeds the weight budget, Iris keeps as many
-blocks resident as the budget permits and streams the rest. Two alternating
-buffers let it upload the next single block during computation. Run with `-v`
-to check the resident block counts, Qwen3 placement and TAEF2 execution.
-The original VAE can release the transformer and retry GPU decoding
-under memory pressure. A subsequent generation reloads the transformer if needed.
+For distilled FLUX.2, the one-shot CLI streams Qwen3 layers. Interactive
+sessions and the C API keep Qwen3 across prompts when the full denoiser and
+decoder budget also fit. Call `iris_set_text_encoder_cache(ctx, 0)` for a
+one-shot library workload or `iris_release_text_encoder(ctx)` to free the
+current encoder without changing future caching. The interactive cache of
+completed prompt embeddings works independently.
+
+Each streamed Qwen3 layer or FLUX.2 single block uses one of two alternating
+slots, with a single-slot fallback. Streamed double blocks reuse one pair of
+text and image buffers. The TAEF2 budget scales with output resolution. The
+original VAE retains a 2 GiB minimum reserve for block placement. If GPU
+decode needs more memory, Iris can evict Qwen3 first and then the transformer.
+Use `-v` to see placement and fallback decisions.
 
 ### CUDA hybrid offload
 
@@ -728,7 +734,7 @@ The reference tests use the original BF16 `flux-klein-4b` checkpoint.
 ```bash
 make test-compact    # Exercise both compact models
 make test-cuda-policy   # Check selection rules without a GPU or weights
-make test-cuda-compact  # Compare Quality pixels with 4 and 2 GiB loader limits (Linux CUDA)
+make test-cuda-compact  # Compare Quality pixels at 3,072 and 1,280 MiB loader limits (Linux CUDA)
 make test-cuda-bf16 MODEL_DIR=flux-klein-4b  # Compare original VAE pixels at 6 and 2 GiB
 make test-downloads  # Offline installer checks, no weights or build needed
 make test-reference-cache  # Check pixel matching, eviction and ownership without weights

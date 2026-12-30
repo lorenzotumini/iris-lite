@@ -34,8 +34,14 @@ int main(void) {
     assert(iris_cuda_prefer_hybrid(IRIS_CUDA_AUTO, 0, shared, small));
     assert(!iris_cuda_prefer_hybrid(IRIS_CUDA_STREAM, 0, shared, small));
     assert(iris_cuda_weight_budget(IRIS_CUDA_STREAM, 8192 * mib, small) == 0);
-    assert(iris_cuda_weight_budget(IRIS_CUDA_AUTO, 1024 * mib, small) == 0);
-    assert(iris_cuda_weight_budget(IRIS_CUDA_AUTO, 4096 * mib, small) == 2048 * mib);
+    size_t tiny = iris_cuda_flux_cache_reserve(prompt, 234 * mib, 1024, 1);
+    size_t original = iris_cuda_flux_cache_reserve(prompt, 234 * mib, 1024, 0);
+    assert(tiny == small && original == 2048 * mib);
+    assert(iris_cuda_flux_cache_reserve(edit, 234 * mib, 4096, 1) > large);
+    assert(iris_cuda_weight_budget(IRIS_CUDA_AUTO, small - 1, tiny) == 0);
+    assert(iris_cuda_weight_budget(IRIS_CUDA_AUTO, 3072 * mib, tiny) > 2400 * mib);
+    assert(iris_cuda_weight_budget(IRIS_CUDA_AUTO, 4096 * mib, original) == 2048 * mib);
+    assert(iris_cuda_weight_budget(IRIS_CUDA_AUTO, 4096 * mib, 0) == 2048 * mib);
     assert(iris_cuda_weight_budget(IRIS_CUDA_AUTO, 4096 * mib, 2304 * mib) == 1792 * mib);
     puts("CUDA placement policy checks passed");
     return 0;

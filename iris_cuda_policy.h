@@ -67,9 +67,25 @@ static inline size_t iris_cuda_flux_activations(size_t seq, size_t in_elems,
 
 /* A streamed double block needs both streams. The same space accommodates
  * the two alternating single blocks. Leave room for CUDA library scratch
- * and allocator rounding, and keep the usual 2 GiB floor for residency. */
+ * and allocator rounding. */
 static inline size_t iris_cuda_flux_reserve(size_t activations, size_t block) {
     return activations + block + ((size_t)256 << 20);
+}
+
+/* The denoiser releases streamed slots before decode, but keeps its
+ * activations. TAEF2 needs three 64-channel FP32 planes at output size,
+ * plus space for weights and im2col. Large decodes can run in strips.
+ * Keep the conservative 2 GiB floor for the original VAE. */
+static inline size_t iris_cuda_flux_cache_reserve(size_t activations, size_t block,
+                                                  size_t image_rows, int tiny) {
+    size_t reserve = iris_cuda_flux_reserve(activations, block);
+    size_t floor = (size_t)2 << 30;
+    if (tiny) {
+        size_t decode = image_rows * 16 * 16 * 3 * 64 * sizeof(float) + ((size_t)32 << 20);
+        size_t need = iris_cuda_flux_reserve(activations, decode);
+        if (need < floor) floor = need;
+    }
+    return reserve > floor ? reserve : floor;
 }
 
 static inline int iris_cuda_prefer_hybrid(iris_cuda_mode_t mode, size_t free_bytes,
@@ -86,7 +102,8 @@ static inline int iris_cuda_should_evict_flux(iris_cuda_mode_t mode, int residen
 static inline size_t iris_cuda_weight_budget(iris_cuda_mode_t mode, size_t free_bytes,
                                               size_t reserve) {
     if (mode == IRIS_CUDA_STREAM) return 0;
-    if (reserve < ((size_t)2 << 30)) reserve = (size_t)2 << 30;
+    /* Other models have no activation estimate yet. */
+    if (!reserve) reserve = (size_t)2 << 30;
     return free_bytes > reserve ? free_bytes - reserve : 0;
 }
 

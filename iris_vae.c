@@ -76,6 +76,10 @@ typedef struct iris_vae {
     char *tiny_encoder_path;
     char *original_path;
     struct iris_vae *original;
+    /* The owning context outlives this VAE. Standalone VAEs have no callbacks. */
+    void *memory_owner;
+    int (*release_for_encode)(void *);
+    int (*release_for_decode)(void *);
 
     /* Configuration */
     int z_channels;         /* 32 (Flux) or 16 (Z-Image) */
@@ -137,6 +141,13 @@ typedef struct iris_vae {
     /* Device copy of the decoder (CUDA / ROCm), NULL until first used */
     struct vae_dev *dev;
 } iris_vae_t;
+
+void iris_vae_set_memory_callbacks(iris_vae_t *vae, void *opaque,
+                                   int (*encode)(void *), int (*decode)(void *)) {
+    vae->memory_owner = opaque;
+    vae->release_for_encode = encode;
+    vae->release_for_decode = decode;
+}
 
 /* Forward declarations */
 void iris_vae_free(iris_vae_t *vae);
@@ -486,11 +497,15 @@ static float *vae_finish_latent(iris_vae_t *vae, const float *moments, int batch
 float *iris_vae_encode(iris_vae_t *vae, const float *img,
                        int batch, int H, int W,
                        int *out_h, int *out_w) {
+    /* A tiny decoder can delegate encoding to the original VAE below. */
+    int (*release_memory)(void *) = vae->release_for_encode;
+    void *opaque = vae->memory_owner;
     if (vae->tiny_encoder_path) {
         if (!vae->tiny_encoder)
             vae->tiny_encoder = iris_taef2_load(vae->tiny_encoder_path, 1);
         if (!vae->tiny_encoder || batch != 1) return NULL;
-        return iris_taef2_encode(vae->tiny_encoder, img, H, W, out_h, out_w);
+        return iris_taef2_encode_with_retry(vae->tiny_encoder, img, H, W, out_h, out_w,
+                                            release_memory, opaque);
     }
     if (vae->tiny) {
         if (!vae->original) {
@@ -513,9 +528,19 @@ float *iris_vae_encode(iris_vae_t *vae, const float *img,
 #ifdef VAE_DEV
     if (iris_dev_available() && batch == 1) {
         float *latent = vae_encode_dev(vae, img, H, W, out_h, out_w);
+        /* Allocation failures are recoverable. Don't evict cached models
+         * for a failed transfer or kernel. */
+        for (int retry = 0; !latent && retry < 2 && iris_dev_ok() &&
+                            release_memory && release_memory(opaque); retry++)
+            latent = vae_encode_dev(vae, img, H, W, out_h, out_w);
         if (latent) {
             if (iris_dev_memory_available() != SIZE_MAX && vae->dev)
                 vdev_free_buffers(vae->dev);
+#ifdef IRIS_CUDA_UNIFIED
+            /* A 1024² reference can leave 1 GiB of VAE attention scores
+             * competing with FLUX and the next prompt's streamed Qwen3. */
+            iris_dev_release_attention();
+#endif
             return latent;
         }
         vdev_free(vae);
@@ -1487,7 +1512,8 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
 #ifdef VAE_DEV
     if (iris_dev_available() && batch == 1) {
         iris_image *gpu_result = vae_decode_dev(vae, latent, latent_h, latent_w);
-        if (!gpu_result && release_memory && release_memory(opaque))
+        /* Retry after releasing the encoder, then the transformer. */
+        for (int retry = 0; !gpu_result && retry < 2 && release_memory && release_memory(opaque); retry++)
             gpu_result = vae_decode_dev(vae, latent, latent_h, latent_w);
         if (gpu_result) {
             if (iris_dev_memory_available() != SIZE_MAX && vae->dev)
@@ -1646,7 +1672,8 @@ iris_image *iris_vae_decode_with_retry(iris_vae_t *vae, const float *latent,
 
 iris_image *iris_vae_decode(iris_vae_t *vae, const float *latent,
                             int batch, int latent_h, int latent_w) {
-    return iris_vae_decode_with_retry(vae, latent, batch, latent_h, latent_w, NULL, NULL);
+    return iris_vae_decode_with_retry(vae, latent, batch, latent_h, latent_w,
+                                      vae->release_for_decode, vae->memory_owner);
 }
 
 

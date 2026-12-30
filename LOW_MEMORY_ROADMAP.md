@@ -38,8 +38,8 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
   - Mapped shared transformer weights and 512-row tiled FP32 modulation (4-step 512×512 peak RSS 5.46 → **4.47 GiB** saved embedding, **4.50 GiB** fresh prompt; **~4.2 GiB** with TAEF2).
 - **Device CUDA backend (`make cuda`):**
   - [Compact INT8 desktop runs](#compact-models-on-desktop-cuda) on Ampere and Blackwell. Qwen3 and FLUX.2 keep row-scaled INT8 projections on the device or stream them as needed. Each stage reuses one BF16 projection buffer. The transformer retains a subset of blocks when memory is tight and overlaps uploads for streamed single blocks.
-  - Shared FP32 CUDA TAEF2 encode and decode with full-frame and strip execution. The device build releases the workspace after each call and falls back to CPU if allocation fails. On Linux, a fully resident compact transformer also releases its mapped host pages after upload.
-  - Free-VRAM checks before loading weights, layer/block streaming when residency would leave <2 GiB free, direct BF16 uploads, and OOM retry for GPU VAE decode after releasing the transformer.
+  - Shared FP32 CUDA TAEF2 encode and decode with full-frame and strip execution. The device build releases the workspace after each call and falls back to CPU if allocation fails. On Linux, fully resident INT8 and BF16 transformers and Qwen3 release mapped host pages after upload.
+  - [Decoder-aware block placement and prompt reuse](#cuda-streaming-and-prompt-reuse), direct BF16 uploads, and GPU decode retries after releasing the encoder and then the transformer.
 
 ### Dropped or superseded
 
@@ -167,8 +167,9 @@ With 4 GiB free on the 5060 Ti, streaming all weights took 3.55 / 3.16 s.
 Retaining five double blocks and two single blocks reduced that to
 3.00 / 2.46 s. Alternating two single-block buffers while reusing the
 existing pinned upload buffers reduced it further to 2.45–2.66 / 1.90–2.02 s.
-`make test-cuda-compact` caps the loader's free-memory query at 4 and 2 GiB
-and checks that matrix uploads reuse buffers and output pixels match.
+The current `make test-cuda-compact` caps the loader's free-memory query at
+3,072 and 1,280 MiB so both limits still exercise streaming with TAEF2.
+It checks buffer reuse and pixel equality.
 
 ## BF16 on desktop CUDA
 
@@ -239,8 +240,10 @@ GPU's compute capability, then checks memory separately for Qwen3 and the
 FLUX.2 transformer. The transformer waits until the prompt, image and
 reference row counts are known. The estimate includes shared matrices,
 any INT8 expansion space, activations, temporary blocks and 256 MiB of
-headroom. Block caching reserves the larger of 2 GiB and the estimated
-activation, streaming and scratch needs. If streaming would exceed free
+headroom. Block caching accounts for decoder workspace and the largest
+set of streamed weights needed at once. The original VAE keeps the 2 GiB
+minimum. TAEF2 can use a smaller reserve and decode large images in
+strips. If streaming would exceed free
 memory, automatic mode uses the hybrid FLUX.2 path. A failed device upload
 or allocation can also switch the denoiser to hybrid for the rest of the
 sampling run. The next generation can try device execution again.
@@ -283,6 +286,8 @@ default when memory permits. Use the override to compare one-shot workloads.
 
 ### Memory pressure and recovery
 
+These measurements predate the decoder-aware reserve below.
+
 A temporary GPU allocation on the 5060 Ti reduced free VRAM after
 initialization. This exercises memory pressure with desktop compute and
 bandwidth. With Quality at 512, 4 GiB free kept five double blocks and two
@@ -304,6 +309,49 @@ single blocks through hybrid CUDA with identical pixels. With no visible
 GPU, a 64×64 Fast run with saved embeddings matched forced CPU output.
 The SM 7.5 compilation check and the simulated budgets do not validate
 the physical MX330.
+
+### CUDA streaming and prompt reuse
+
+Compared with `73711a6` on Linux, using a unified build for SM 8.6 and
+12.0, four OpenBLAS threads, Quality INT8, TAEF2, 512×512, seed 123 and
+four steps. Each run used one context and three different prompts. The
+table gives mean wall seconds for the second and third `iris_generate`
+calls, including fresh encoding and decoding. The 3 and 2 GiB runs
+subtracted a fixed offset from reported free memory after initialization
+so subsequent allocations still counted against the budget.
+
+| Card | Free VRAM at start | Before | After | Resident double / single after |
+|---|---|---:|---:|---:|
+| RTX 3070 Ti | Unrestricted | 1.69 | 1.30 | 5 / 20 |
+| RTX 3070 Ti | 3 GiB | 2.88 | 1.47 | 5 / 6 |
+| RTX 3070 Ti | 2 GiB | 3.24 | 1.67 | 3 / 1 |
+| RTX 5060 Ti | Unrestricted | 1.44 | 0.87 | 5 / 20 |
+| RTX 5060 Ti | 3 GiB | 2.60 | 1.36 | 5 / 6 |
+| RTX 5060 Ti | 2 GiB | 2.89 | 1.56 | 3 / 1 |
+
+All 18 outputs matched the unrestricted baseline RGB bytes on the same
+card. Separate temporary allocations on the 5060 Ti left 3 and 2 GiB
+actually free and reproduced those placements and pixels. Bandwidth and
+compute remain those of the desktop GPU. The one-shot CLI also matched
+the previous build's PNGs on both GPUs for Quality, Fast and original
+Klein 4B BF16.
+
+- CUDA expands aligned INT8 matrices eight weights per thread, with scalar
+  handling for other layouts. Two 2 MiB pinned buffers feed device uploads.
+  Events protect each reusable layer or block until compute finishes with
+  it. Double blocks share a single pair of text and image buffers.
+- Distilled one-shot CLI runs stream Qwen3. The interactive CLI and C API
+  can retain the encoder across fresh prompts when both models fit. The
+  5060 Ti retained Quality's encoder, while the 3070 Ti streamed repeat
+  prompts. The denoiser takes priority under pressure.
+- A separate resident BF16 check on the 5060 Ti used one 4×4 latent
+  denoising step with 128 text rows. Releasing mapped pages immediately
+  after upload reduced Linux process RSS after the step from 8.46 to
+  1.12 GiB. Peak RSS during loading was 8.46 and 7.96 GiB respectively.
+  The output matched exactly and a subsequent CPU step succeeded.
+- Keep padded keys on the device path. Trimming trailing masked keys in
+  a 128-row test changed the 5060 Ti result by 2.006/255 mean absolute RGB
+  with no measurable encoding gain.
 
 ## Current MX330 baseline snapshot
 

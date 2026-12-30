@@ -71,6 +71,20 @@ void iris_dev_upload_2d(void *dst, size_t dst_stride, const void *src, size_t sr
                         size_t row_bytes, size_t rows);
 void iris_dev_sync(void);
 
+/* Stream a layer into slot 0 or 1. Within begin/end, host data may be
+ * released after each upload. End orders the copies before compute, and
+ * used protects this slot until its last queued kernel has read it.
+ * Always pair begin/end, including on a failed or partial load. */
+#ifdef IRIS_CUDA_UNIFIED
+void iris_dev_stage_begin(int slot);
+int iris_dev_stage_end(void);
+void iris_dev_stage_used(int slot);
+#else
+static inline void iris_dev_stage_begin(int slot) { (void)slot; }
+static inline int iris_dev_stage_end(void) { return iris_dev_ok(); }
+static inline void iris_dev_stage_used(int slot) { (void)slot; }
+#endif
+
 /* Compact projections concatenate row scales followed by signed weights.
  * The caller owns one BF16 workspace sized for its largest projection. */
 typedef struct {
@@ -81,9 +95,11 @@ typedef struct {
 
 #ifndef USE_METAL
 int iris_dev_compact_available(void);
-void *iris_dev_pack_int8(const iris_dev_int8_rows *parts, int count, size_t in);
-/* Refresh an idle slot while the other slot is in use. The copy completes
- * before returning and can overlap compute when a second stream is available. */
+void iris_dev_release_attention(void);
+/* Reuse must be NULL or an allocation with the same layout. Consumes
+ * reuse even on failure. */
+void *iris_dev_pack_int8(void *reuse, const iris_dev_int8_rows *parts, int count, size_t in);
+/* Refresh an idle matrix from a new host mapping. */
 int iris_dev_restage(void *dst, const void *src, size_t bytes);
 int iris_dev_restage_int8(void *dst, const iris_dev_int8_rows *part, size_t in);
 void iris_dev_expand_int8(uint16_t *dst, const void *packed, int in, int out);

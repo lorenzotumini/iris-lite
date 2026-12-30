@@ -143,6 +143,10 @@ qwen3_encoder_t *qwen3_encoder_load(const char *model_dir, int use_mmap);
  * transformers version it was trained with.
  */
 void qwen3_set_extraction_mode(qwen3_encoder_t *enc, int mode);
+#ifdef IRIS_CUDA_UNIFIED
+void qwen3_set_stream_once(qwen3_encoder_t *enc, int enabled);
+int qwen3_has_resident_weights(const qwen3_encoder_t *enc);
+#endif
 
 /*
  * Free encoder resources.

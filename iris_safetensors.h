@@ -59,6 +59,9 @@ safetensors_file_t *safetensors_open(const char *path);
 /* Close and free resources */
 void safetensors_close(safetensors_file_t *sf);
 
+/* Discard resident pages on Linux without invalidating read-only views. */
+void safetensors_drop_pages(const safetensors_file_t *sf);
+
 /* Find a tensor by name, returns NULL if not found */
 const safetensor_t *safetensors_find(const safetensors_file_t *sf, const char *name);
 

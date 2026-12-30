@@ -127,9 +127,10 @@ static int run_network_with_retry(const iris_taef2 *net, const float *input, flo
     if (iris_dev_available()) {
         if (iris_cuda_device_taef2(net, input, output, h, w)) return 1;
         const char *enabled = getenv("IRIS_CUDA_VAE");
-        if ((!enabled || strcmp(enabled, "0") != 0) && release_memory && release_memory(opaque) &&
-            iris_cuda_device_taef2(net, input, output, h, w))
-            return 1;
+        if ((!enabled || strcmp(enabled, "0") != 0) && release_memory) {
+            for (int retry = 0; retry < 2 && release_memory(opaque); retry++)
+                if (iris_cuda_device_taef2(net, input, output, h, w)) return 1;
+        }
     } else if (iris_cuda_offload_taef2(net, input, output, h, w)) return 1;
 #elif defined(USE_CUDA_TAEF2)
     if (iris_cuda_device_taef2(net, input, output, h, w)) return 1;
@@ -182,8 +183,9 @@ static int run_network_with_retry(const iris_taef2 *net, const float *input, flo
     return 1;
 }
 
-float *iris_taef2_encode(const iris_taef2 *net, const float *img, int h, int w,
-                         int *out_h, int *out_w) {
+float *iris_taef2_encode_with_retry(const iris_taef2 *net, const float *img, int h, int w,
+                                    int *out_h, int *out_w,
+                                    int (*release_memory)(void *), void *opaque) {
     if (!img || h <= 0 || w <= 0 || h % 16 || w % 16 ||
         h > IRIS_VAE_MAX_DIM || w > IRIS_VAE_MAX_DIM) return NULL;
     size_t pixels = (size_t)h * w;
@@ -193,7 +195,7 @@ float *iris_taef2_encode(const iris_taef2 *net, const float *img, int h, int w,
     float *packed = NULL;
     if (!rgb || !z) goto done;
     for (size_t i = 0; i < pixels * 3; i++) rgb[i] = img[i] * 0.5f + 0.5f;
-    if (!run_network_with_retry(net, rgb, z, h, w, NULL, NULL)) goto done;
+    if (!run_network_with_retry(net, rgb, z, h, w, release_memory, opaque)) goto done;
     packed = malloc(latent_bytes);
     if (packed) {
         iris_patchify(packed, z, 1, 32, h/8, w/8, 2);
@@ -204,6 +206,11 @@ done:
     free(z);
     free(rgb);
     return packed;
+}
+
+float *iris_taef2_encode(const iris_taef2 *net, const float *img, int h, int w,
+                         int *out_h, int *out_w) {
+    return iris_taef2_encode_with_retry(net, img, h, w, out_h, out_w, NULL, NULL);
 }
 
 iris_image *iris_taef2_decode_with_retry(const iris_taef2 *net, const float *latent, int h, int w,

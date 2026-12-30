@@ -144,11 +144,16 @@ const char *iris_decoder_name(const iris_ctx *ctx);
 void iris_free(iris_ctx *ctx);
 
 /*
- * Release the text encoder to free ~8GB of memory.
+ * Release the text encoder and any cached GPU weights.
  * Call this after encoding if you don't need to encode more prompts.
  * The encoder will be reloaded automatically if needed for a new prompt.
  */
 void iris_release_text_encoder(iris_ctx *ctx);
+
+/* Unified CUDA keeps a resident distilled FLUX.2 encoder between prompts
+ * when it fits alongside the denoiser. Disable for a one-shot workload to
+ * stream layers and release any existing encoder cache. Enabled by default. */
+void iris_set_text_encoder_cache(iris_ctx *ctx, int enable);
 
 /*
  * Enable mmap mode for text encoder (--mmap).

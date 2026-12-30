@@ -303,6 +303,14 @@ safetensors_file_t *safetensors_open(const char *path) {
     return sf;
 }
 
+void safetensors_drop_pages(const safetensors_file_t *sf) {
+#ifdef __linux__
+    if (sf && sf->data) madvise(sf->data, sf->file_size, MADV_DONTNEED);
+#else
+    (void)sf;
+#endif
+}
+
 void safetensors_close(safetensors_file_t *sf) {
     if (!sf) return;
     if (sf->data) munmap(sf->data, sf->file_size);

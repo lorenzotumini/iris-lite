@@ -745,6 +745,9 @@ int main(int argc, char *argv[]) {
         return rc;
     }
 
+    /* The noninteractive CLI encodes a distilled prompt just once. */
+    iris_set_text_encoder_cache(ctx, 0);
+
     /* Set up progress callbacks (for normal and verbose modes) */
     if (output_level >= OUTPUT_NORMAL) {
         cli_setup_progress();

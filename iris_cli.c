@@ -553,7 +553,9 @@ static float *cached_prompt(const char *prompt, int *seq_len) {
     embedding = iris_encode_text(state.ctx, prompt, seq_len);
     if (embedding) {
         emb_cache_store(prompt, embedding, *seq_len * dim);
+#ifndef IRIS_CUDA_UNIFIED
         iris_release_text_encoder(state.ctx);
+#endif
     }
     return embedding;
 }
