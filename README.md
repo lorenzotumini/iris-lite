@@ -592,12 +592,15 @@ For ROCm builds, use `OPENBLAS=1` for OpenBLAS on the CPU, `GPU_ARCH` to overrid
 
 ### CUDA execution modes
 
-`make cuda` targets the build machine's GPU by default. Set `GPU_ARCH` to
-build for a different GPU. For example, Pascal needs a compatible toolkit
-such as CUDA 12.4 and `GPU_ARCH=sm_61`. Set `NVCC` and `CUDA_HOME` for a
-nonstandard toolkit location. The build enables OpenBLAS when detected via
-`pkg-config` or a compiler link check. Use `OPENBLAS=1` to request it
-explicitly (recommended for hybrid execution) or `OPENBLAS=0` for generic CPU kernels.
+`make cuda` targets the build machine's GPU by default. Use `make cuda-portable`
+(or `GPU_ARCH=portable`) to build a multi-architecture binary covering all
+consumer SMs supported by the installed CUDA toolkit (`sm_61` on CUDA 12 plus
+`sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_120`, and PTX fallback). Set `GPU_ARCH`
+to target specific architectures (for example `GPU_ARCH=sm_61` on CUDA 12.4 or
+`GPU_ARCH="sm_86 sm_120"`). Set `NVCC` and `CUDA_HOME` for a nonstandard
+toolkit location. The build enables OpenBLAS when detected via `pkg-config` or
+a compiler link check. Use `OPENBLAS=1` to request it explicitly (recommended
+for hybrid execution) or `OPENBLAS=0` for generic CPU kernels.
 
 Start with `auto`. Use `-v` to see Qwen3 placement, FLUX.2 activation
 size, memory estimates, resident block counts and any fallback.
@@ -639,7 +642,7 @@ as INT8 with row scales and expands one matrix at a time for BF16 computation.
 Results can differ from FP32 CPU and hybrid runs. TAEF2 uses the same FP32
 CUDA kernels as the hybrid build and releases its workspace after each call.
 
-For distilled FLUX.2, the one-shot CLI streams Qwen3 layers. Interactive
+For FLUX.2, the one-shot CLI streams distilled Qwen3 layers. Interactive
 sessions and the C API keep Qwen3 across prompts when the full denoiser and
 decoder budget also fit. Call `iris_set_text_encoder_cache(ctx, 0)` for a
 one-shot library workload or `iris_release_text_encoder(ctx)` to free the

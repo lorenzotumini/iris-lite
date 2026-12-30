@@ -150,9 +150,9 @@ void iris_free(iris_ctx *ctx);
  */
 void iris_release_text_encoder(iris_ctx *ctx);
 
-/* Unified CUDA keeps a resident distilled FLUX.2 encoder between prompts
- * when it fits alongside the denoiser. Disable for a one-shot workload to
- * stream layers and release any existing encoder cache. Enabled by default. */
+/* Unified CUDA keeps a resident FLUX.2 text encoder between prompts when it
+ * fits alongside the denoiser. Disable for a one-shot workload (distilled
+ * models then stream layers) and release any existing encoder cache. Enabled by default. */
 void iris_set_text_encoder_cache(iris_ctx *ctx, int enable);
 
 /*

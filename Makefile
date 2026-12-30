@@ -22,7 +22,7 @@ LIB = libiris.a
 # Debug build flags
 DEBUG_CFLAGS = -Wall -Wextra -g -O0 -DDEBUG -fsanitize=address
 
-.PHONY: all clean debug lib install info test pngtest help generic blas mps cuda cuda-offload rocm
+.PHONY: all clean debug lib install info test pngtest help generic blas mps cuda cuda-portable cuda-offload rocm
 .NOTPARALLEL: mps
 
 # Default: show available targets
@@ -35,6 +35,7 @@ help:
 	@echo "  make generic  - Pure C, no dependencies (slow)"
 	@echo "  make blas     - With BLAS acceleration (~30x faster)"
 	@echo "  make cuda     - NVIDIA GPU (automatic device, streamed or hybrid execution)"
+	@echo "  make cuda-portable - Multi-architecture NVIDIA GPU build (supported consumer SMs)"
 	@echo "  make cuda-offload - Legacy hybrid-only build (OpenBLAS)"
 	@echo "  make rocm     - AMD GPU (ROCm/HIP)"
 ifeq ($(UNAME_S),Darwin)
@@ -100,7 +101,18 @@ DETECT_OPENBLAS = $(shell (pkg-config --exists openblas 2>/dev/null || printf '#
 DEV_CFLAGS = $(CFLAGS_BASE) -DIRIS_DEV $(if $(filter-out 0,$(OPENBLAS)),-DUSE_BLAS -DUSE_OPENBLAS -I/usr/include/openblas)
 DEV_BLAS_LIBS = $(if $(filter-out 0,$(OPENBLAS)),-lopenblas)
 CUDA_CFLAGS = $(DEV_CFLAGS) -DIRIS_CUDA_UNIFIED -DUSE_CUDA_OFFLOAD -DUSE_CUDA_TAEF2
-CUDA_CC = $(NVCC) -O3 -arch=$(or $(GPU_ARCH),native) -DIRIS_CUDA_UNIFIED
+CUDA_PORTABLE_FLAGS = $(shell supported="$$($(NVCC) --list-gpu-arch 2>/dev/null)"; \
+	flags=""; last=""; \
+	for sm in 61 75 80 86 89 120; do \
+		if printf '%s\n' "$$supported" | grep -qx "compute_$$sm"; then \
+			flags="$$flags -gencode arch=compute_$$sm,code=sm_$$sm"; last="$$sm"; \
+		fi; \
+	done; \
+	if [ -n "$$last" ]; then flags="$$flags -gencode arch=compute_$$last,code=compute_$$last"; \
+	else flags="-arch=native"; fi; \
+	printf '%s' "$$flags")
+CUDA_ARCH_FLAGS = $(if $(filter portable,$(GPU_ARCH)),$(CUDA_PORTABLE_FLAGS),$(if $(filter sm_%,$(GPU_ARCH)),$(foreach a,$(GPU_ARCH),-gencode arch=compute_$(patsubst sm_%,%,$(a)),code=$(a)),-arch=$(or $(GPU_ARCH),native)))
+CUDA_CC = $(NVCC) -O3 $(CUDA_ARCH_FLAGS) -DIRIS_CUDA_UNIFIED
 
 cuda: OPENBLAS ?= $(DETECT_OPENBLAS)
 cuda: clean
@@ -110,6 +122,9 @@ cuda: clean
 	@echo ""
 	@echo "Built with unified CUDA backend$(if $(DEV_BLAS_LIBS), and OpenBLAS)"
 	$(if $(DEV_BLAS_LIBS),,@echo "Note: OpenBLAS not detected; CPU and hybrid fallbacks use generic C kernels (install OpenBLAS or pass OPENBLAS=1)")
+
+cuda-portable:
+	@$(MAKE) --no-print-directory cuda GPU_ARCH=portable
 
 # Keep the inference pipeline on CPU and offload large projections.
 cuda-offload: clean
@@ -212,12 +227,12 @@ test-quick:
 .PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions test-schedules test-upscale test-cuda-attention test-cuda-workspace test-cuda-layout test-cuda-conv
 test-cuda-workspace:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
-	$(NVCC) -O3 -arch=$(or $(GPU_ARCH),sm_61) debug/test_cuda_workspace.cu -L$(CUDA_HOME)/lib64 -lcublas -o "$$tmp/test"; \
+	$(NVCC) -O3 -arch=$(or $(GPU_ARCH),native) debug/test_cuda_workspace.cu -L$(CUDA_HOME)/lib64 -lcublas -o "$$tmp/test"; \
 	IRIS_CUDA_OFFLOAD_MIB=64 "$$tmp/test"
 
 test-cuda-attention test-cuda-layout test-cuda-conv: test-cuda-%: debug/test_cuda_%.cu
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
-	$(NVCC) -O3 -arch=$(or $(GPU_ARCH),sm_61) $< -L$(CUDA_HOME)/lib64 -lcublas -o "$$tmp/test"; \
+	$(NVCC) -O3 -arch=$(or $(GPU_ARCH),native) $< -L$(CUDA_HOME)/lib64 -lcublas -o "$$tmp/test"; \
 	IRIS_CUDA_OFFLOAD_MIB=640 "$$tmp/test"
 
 QUALITY_DIR ?= iris-lite-quality

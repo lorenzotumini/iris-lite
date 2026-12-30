@@ -231,7 +231,7 @@ int iris_cuda_offload_available(void) {
         cudaGetLastError();
         return 0;
     }
-    if (properties.major == 6 && properties.minor == 1) {
+    if (properties.major >= 6) {
         const char *bf16 = getenv("IRIS_CUDA_TRANSPOSED_BF16");
         const char *fused = getenv("IRIS_CUDA_TRANSPOSED_FUSED");
         const char *output = getenv("IRIS_CUDA_TRANSPOSED_OUTPUT");
@@ -513,7 +513,7 @@ static const int max_cached_items = 76;
 static const int max_tuned_tokens = max_cached_items * softmax_threads;
 
 static bool long_attention_shape(int seq, int heads) {
-    return long_attention_enabled && heads == 24 && seq >= 2048 && seq <= max_tuned_tokens;
+    return long_attention_enabled && heads >= 1 && seq >= 2048 && seq <= max_tuned_tokens;
 }
 
 static int attention_tile(int seq, int heads, size_t fixed_bytes, bool resident = true) {
@@ -557,7 +557,7 @@ static float *device_attention(float *result, float *dq, float *dk, const float 
     const int hidden = heads * dim;
     const long long head_stride = (long long)seq * dim;
     const bool cached_softmax = long_attention_shape(seq, heads);
-    const bool pack_qk = pack_attention_qk_enabled && heads == 24 && seq >= 512 && seq <= max_tuned_tokens;
+    const bool pack_qk = pack_attention_qk_enabled && heads >= 1 && seq >= 512 && seq <= max_tuned_tokens;
     const int qk_leading = pack_qk ? dim : hidden;
     const long long qk_stride = pack_qk ? head_stride : dim;
     if (pack_qk) {

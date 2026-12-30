@@ -1,4 +1,4 @@
-/* Exercise long attention without model weights on a Pascal SM 6.1 GPU. */
+/* Exercise long attention without model weights on a CUDA GPU (SM 6.0+). */
 #undef NDEBUG
 #include <cassert>
 #include <cmath>
@@ -13,17 +13,19 @@ int iris_x2_run(const iris_x2_ops *, float *, const float *, int, int, float *) 
 
 int main() {
     if (!iris_cuda_offload_available() || !pack_attention_qk_enabled || !long_attention_enabled) {
-        fprintf(stderr, "Requires SM 6.1 with both attention optimizations enabled.\n");
+        fprintf(stderr, "Requires SM 6.0+ with both attention optimizations enabled.\n");
         return 1;
     }
-    constexpr int heads = 24, dim = 128, hidden = heads * dim;
+    for (int heads : {24, 32}) {
+    const int dim = 128, hidden = heads * dim;
     const float scale = 1.f / sqrtf(dim);
-    std::mt19937 rng(1735);
+    std::mt19937 rng(1735 + heads);
     std::normal_distribution<float> normal;
-    for (int seq : {4097, 4608, 4609, 7168, 7169, 9728, 9729}) {
+    for (int seq : (heads == 24 ? std::vector<int>{4097, 4608, 4609, 7168, 7169, 9728, 9729}
+                                : std::vector<int>{2048, 4097})) {
         const size_t row = (size_t)seq * heads * sizeof(float);
         const bool tuned = seq <= 9728;
-        if (tuned) {
+        if (tuned && seq > 4096) {
             assert(attention_tile(seq, heads, workspace_limit - 128 * row) == 128);
             assert(attention_tile(seq, heads, workspace_limit - 128 * row + 1) == 64);
             assert(attention_tile(seq, heads, workspace_limit - 64 * row) == 64);
@@ -50,7 +52,8 @@ int main() {
             assert(std::isfinite(out[i]) && std::isfinite(ref[i]));
             error = fmaxf(error, fabsf(out[i] - ref[i]));
         }
-        printf("%d tokens, max absolute error %.8g\n", seq, error);
+        printf("%d heads, %d tokens, max absolute error %.8g\n", heads, seq, error);
         assert(error <= 2e-6f);
+    }
     }
 }

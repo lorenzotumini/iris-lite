@@ -1109,7 +1109,7 @@ static int iris_load_transformer_if_needed(iris_ctx *ctx) {
 static int prepare_flux(iris_ctx *ctx, int encoded_here) {
 #ifdef IRIS_CUDA_UNIFIED
     if (ctx->qwen3_encoder) {
-        if (ctx->is_distilled && ctx->use_mmap && !ctx->disable_text_cache &&
+        if (ctx->use_mmap && !ctx->disable_text_cache &&
             iris_dev_available() && qwen3_has_resident_weights(ctx->qwen3_encoder)) {
             iris_dev_release_attention();
             encoded_here = 0;
