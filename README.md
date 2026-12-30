@@ -612,7 +612,7 @@ size, memory estimates, resident block counts and any fallback.
 
 | Mode | Behavior |
 |---|---|
-| `auto` | Prefer the device backend on compute capability 8.0 and newer. Use hybrid on older GPUs or when a streamed FLUX.2 pass would exceed available VRAM. |
+| `auto` | Prefer the device backend on compute capability 7.0 and newer (IEEE FP16 on SM 7.x, BF16 on SM 8.0+). Use hybrid on Pascal (SM 6.x) or when a streamed FLUX.2 pass would exceed available VRAM. |
 | `device` | Try device execution even if the FLUX.2 memory estimate is too high. Keep the normal residency budget and allocation fallback. |
 | `stream` | Stream Qwen3 layers and transformer blocks without retaining them between steps. Shared matrices and activations still use GPU memory. |
 | `hybrid` | Keep the CPU pipeline and offload eligible operations to CUDA in a bounded workspace. |
@@ -636,11 +636,18 @@ for a fixed seed. See the [matched CUDA runs](LOW_MEMORY_ROADMAP.md#unified-cuda
 
 ### CUDA device backend
 
-On NVIDIA GPUs with compute capability 8.0 or newer, the device backend runs
-the compact Qwen3 and FLUX.2 projections on the GPU. It stores the weights
-as INT8 with row scales and expands one matrix at a time for BF16 computation.
-Results can differ from FP32 CPU and hybrid runs. TAEF2 uses the same FP32
-CUDA kernels as the hybrid build and releases its workspace after each call.
+On NVIDIA GPUs with compute capability 7.0 or newer, the device backend runs
+Qwen3, FLUX.2, Z-Image, FLUX.3 and the original VAE on the GPU. Compute
+capability 8.0+ (Ampere and newer) uses BF16 inputs with FP32 accumulation and
+FlashAttention. Compute capability 7.x (Volta and Turing, such as RTX 20-series,
+GTX 16-series and MX450/550) uses IEEE FP16 inputs (clamped to ±65,504) with
+FP32 accumulation and tiled cuBLAS attention; uploaded BF16 weights are
+converted in place on the GPU and INT8 weights expand directly to FP16.
+Set `IRIS_CUDA_FP16=1` to exercise the FP16 device path on newer GPUs. Compact
+checkpoints store weights as INT8 with row scales and expand one matrix at a
+time. Results can differ slightly between BF16, FP16, and FP32 CPU/hybrid runs.
+TAEF2 uses the same FP32 CUDA kernels as the hybrid build and releases its
+workspace after each call.
 
 For FLUX.2, the one-shot CLI streams distilled Qwen3 layers. Interactive
 sessions and the C API keep Qwen3 across prompts when the full denoiser and
@@ -669,23 +676,24 @@ Hybrid execution keeps activations on the GPU across consecutive single blocks b
 
 By default, the [workspace grows on demand](docs/block-residency-and-chaining.md#adaptive-workspace-and-smaller-projection-buffers). Above 640 MiB, the engine checks that CUDA reports at least 192 MiB to spare before growing. It caps the workspace at 1,536 MiB and releases enlarged buffers after final decoding. Other applications can affect available VRAM, especially on WSL. To keep the previous hard limit, set `IRIS_CUDA_OFFLOAD_MIB=640`.
 
-On SM 6.1, Klein 4B uses [tuned attention](docs/block-residency-and-chaining.md#attention-above-4096-tokens) for up to 9,728 combined image, text and reference tokens. Larger sequences use the original tiled attention when it fits. Automatic mode prefers smaller INT8 projection buffers above 1 GiB. The engine can also [decode TAEF2 in strips](docs/encoder-and-vae.md#taef2-decoding-in-strips).
+On compute capability 6.0+, Klein 4B and 9B use [tuned attention](docs/block-residency-and-chaining.md#attention-above-4096-tokens) for up to 9,728 combined image, text and reference tokens. Larger sequences use the original tiled attention when it fits. Automatic mode prefers smaller INT8 projection buffers above 1 GiB. The engine can also [decode TAEF2 in strips](docs/encoder-and-vae.md#taef2-decoding-in-strips).
 
 | Setting | Effect |
 | --- | --- |
+| `IRIS_CUDA_FP16=1` | Forces the SM 7.x IEEE FP16 device path (FP32 accumulation, tiled cuBLAS attention) on SM 8.0+ GPUs for testing. |
 | `IRIS_CUDA_OFFLOAD_MIB` | Overrides automatic growth with a fixed workspace limit of 32–2,048 MiB. Leave unset for adaptive sizing. |
 | `IRIS_CUDA_OFFLOAD=0` | Disables hybrid offload. Use `--cuda-mode cpu` to disable all CUDA execution in the unified build. |
 | `IRIS_CUDA_ATTENTION=0` | Keeps transformer attention on CPU. |
 | `IRIS_CUDA_JOINT_ATTENTION=0` | Uses separate double-block operations and keeps joint attention on CPU. |
 | `IRIS_CUDA_ATTENTION_PACK_QK=0` | Keeps the original interleaved layout for CUDA attention queries and keys. |
-| `IRIS_CUDA_LONG_ATTENTION=0` | Uses the original query tiles and softmax for long sequences on compute capability 6.1. |
+| `IRIS_CUDA_LONG_ATTENTION=0` | Uses the original query tiles and softmax for long sequences on compute capability 6.0+. |
 | `IRIS_CUDA_SINGLE_CHAIN=0` | Uses one resident single block at a time when eligible. |
 | `IRIS_CUDA_SINGLE_BLOCK=0` | Uses separate operations for single blocks. |
-| `IRIS_CUDA_TRANSPOSED_BF16=0` | Keeps the original weight layout for both BF16 single-block projections. On compute capability 6.1, Klein 4B transposes weights while converting them to FP32 by default at 768 or more combined image, text and reference tokens. |
+| `IRIS_CUDA_TRANSPOSED_BF16=0` | Keeps the original weight layout for both BF16 single-block projections. On compute capability 6.0+, Klein 4B transposes weights while converting them to FP32 by default at 768 or more combined image, text and reference tokens. |
 | `IRIS_CUDA_TRANSPOSED_FUSED=0` | Uses the original INT8 weight layout for the fused QKV/MLP input projection. |
 | `IRIS_CUDA_TRANSPOSED_OUTPUT=0` | Uses the original INT8 weight layout for the single-block output projection. |
-| `IRIS_CUDA_TRANSPOSED_DOUBLE_MLP=0` | Disables weight transposition for double-block INT8 MLPs. The default uses it on compute capability 6.1 for Klein 4B streams with at least 512 rows. |
-| `IRIS_CUDA_INT8_PANELS=0` | Uses one matrix multiplication per projection while still overlapping uploads and transposes. By default, eligible SM 6.1 projections start multiplying groups of output channels as weights arrive. |
+| `IRIS_CUDA_TRANSPOSED_DOUBLE_MLP=0` | Disables weight transposition for double-block INT8 MLPs. The default uses it on compute capability 6.0+ for Klein 4B streams with at least 512 rows. |
+| `IRIS_CUDA_INT8_PANELS=0` | Uses one matrix multiplication per projection while still overlapping uploads and transposes. By default, eligible SM 6.0+ projections start multiplying groups of output channels as weights arrive. |
 | `IRIS_CUDA_OVERLAP_UPLOADS=0` | Serializes INT8 uploads and transposes and disables panel multiplication. The default uses a second CUDA stream within the existing workspace. |
 | `IRIS_CUDA_VAE=0` | Keeps VAE decoding on CPU. |
 

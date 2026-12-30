@@ -3947,6 +3947,7 @@ static uint16_t *dev_rows_flux(uint16_t *reuse, const uint16_t *const *parts, co
         iris_dev_upload(out + off, parts[i], counts[i] * sizeof(uint16_t));
         off += counts[i];
     }
+    iris_dev_convert_bf16(out, total);
     return out;
 }
 
@@ -4138,6 +4139,10 @@ static int dev_load_single_flux(iris_transformer_flux_t *tf, int i, dev_single_f
             ok = ok && in && out &&
                  iris_dev_restage(s->w_in, in, ni * sizeof(*in)) &&
                  iris_dev_restage(s->w_out, out, no * sizeof(*out));
+            if (ok) {
+                iris_dev_convert_bf16(s->w_in, ni);
+                iris_dev_convert_bf16(s->w_out, no);
+            }
         } else
 #endif
         {

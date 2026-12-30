@@ -6,7 +6,16 @@ int main(void) {
     unsetenv("IRIS_CUDA_MODE");
     assert(iris_cuda_mode() == IRIS_CUDA_AUTO);
     assert(!iris_cuda_use_device(IRIS_CUDA_AUTO, 6));
-    assert(!iris_cuda_use_device(IRIS_CUDA_DEVICE, 7));
+    assert(!iris_cuda_use_device(IRIS_CUDA_DEVICE, 6));
+    assert(iris_cuda_use_device(IRIS_CUDA_AUTO, 7));
+    assert(iris_cuda_use_device(IRIS_CUDA_DEVICE, 7));
+    assert(iris_cuda_use_device(IRIS_CUDA_STREAM, 7));
+    assert(!iris_cuda_use_device(IRIS_CUDA_HYBRID, 7));
+    assert(!iris_cuda_use_device(IRIS_CUDA_CPU, 7));
+    assert(!iris_cuda_use_fp16(6));
+    assert(iris_cuda_use_fp16(7));
+    assert(!iris_cuda_use_fp16(8));
+    assert(!iris_cuda_use_fp16(12));
     assert(iris_cuda_use_device(IRIS_CUDA_AUTO, 8));
     assert(iris_cuda_use_device(IRIS_CUDA_STREAM, 12));
     assert(!iris_cuda_use_device(IRIS_CUDA_HYBRID, 12));

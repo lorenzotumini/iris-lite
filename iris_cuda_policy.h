@@ -52,8 +52,14 @@ static inline unsigned int iris_cuda_mode_generation(void) {
 #endif
 
 static inline int iris_cuda_use_device(iris_cuda_mode_t mode, int major) {
-    return major >= 8 && (mode == IRIS_CUDA_AUTO || mode == IRIS_CUDA_DEVICE ||
+    return major >= 7 && (mode == IRIS_CUDA_AUTO || mode == IRIS_CUDA_DEVICE ||
                           mode == IRIS_CUDA_STREAM);
+}
+
+/* Volta/Turing (SM 7.x) lack native BF16 tensor cores, so the device
+ * backend uses IEEE FP16 inputs with FP32 accumulation instead. */
+static inline int iris_cuda_use_fp16(int major) {
+    return major == 7;
 }
 
 /* Match dev_ensure_flux: FP32 x/out, BF16 norm/h/cat, two FP32 RoPE

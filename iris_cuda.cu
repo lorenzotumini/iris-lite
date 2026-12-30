@@ -36,6 +36,7 @@ typedef hipDeviceProp_t dev_prop_t;
 #else
 #include "iris_cuda_taef2.cuh"
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <cublas_v2.h>
 #define GPU(name) cuda##name
 typedef cublasHandle_t blas_handle_t;
@@ -76,6 +77,7 @@ extern "C" int iris_verbose;
 
 static int g_ready = 0;
 static int g_compact = 0;
+static int g_fp16 = 0;       /* SM 7.x (Volta/Turing): IEEE FP16 inputs, FP32 accumulation */
 static int g_flash = 0;      /* flash attention kernel available on this GPU */
 static int g_error = 0;      /* sticky error from void compute / scratch ops */
 static int g_atexit = 0;
@@ -159,6 +161,9 @@ extern "C" int iris_dev_init(void) {
         return 0;
     }
     snprintf(g_name, sizeof(g_name), "%s", prop.name);
+    g_fp16 = 0;
+    g_compact = 0;
+    g_flash = 0;
 #ifdef IRIS_HIP
     /* The HIP flash attention kernel uses the RDNA3 (gfx11) WMMA layout. */
     g_flash = strncmp(prop.gcnArchName, "gfx11", 5) == 0;
@@ -166,7 +171,7 @@ extern "C" int iris_dev_init(void) {
 #else
 #ifdef IRIS_CUDA_UNIFIED
     /* A hybrid-only run needs neither device staging buffers nor a second
-     * cuBLAS handle. Never send BF16 GEMMs to pre-Ampere hardware. */
+     * cuBLAS handle. Keep pre-Volta (SM 6.x) on the FP32 hybrid path. */
     if (mode == IRIS_CUDA_HYBRID) return 0;
     g_dev_tried = 1;
     if (!iris_cuda_use_device(mode, prop.major)) return 0;
@@ -179,17 +184,25 @@ extern "C" int iris_dev_init(void) {
         cudaGetLastError();
         return 0;
     }
-    g_compact = prop.major >= 8;  /* BF16 tensor cores */
+    const char *force_fp16 = getenv("IRIS_CUDA_FP16");
+#ifdef IRIS_CUDA_UNIFIED
+    g_fp16 = iris_cuda_use_fp16(prop.major) || (force_fp16 && !strcmp(force_fp16, "1"));
+#else
+    g_fp16 = (prop.major == 7) || (force_fp16 && !strcmp(force_fp16, "1"));
+#endif
+    g_compact = prop.major >= 7;  /* FP16 (SM 7.x) or BF16 (SM 8.0+) device GEMMs */
     /* mma.sync bf16 / cp.async / ldmatrix, and more than 48 KB of shared memory. */
-    g_flash = prop.major >= 8 && attr.ptxVersion >= 80 &&
+    g_flash = !g_fp16 && prop.major >= 8 && attr.ptxVersion >= 80 &&
               cudaFuncSetAttribute(k_flash_attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                    FA_SMEM) == cudaSuccess;
     if (!g_flash) {
         cudaGetLastError();
-        if (prop.major >= 8 && attr.ptxVersion < 80 && iris_verbose)
+        if (!g_fp16 && prop.major >= 8 && attr.ptxVersion < 80 && iris_verbose)
             fprintf(stderr, "CUDA: FlashAttention disabled (PTX %d.%d < 8.0; rebuild with GPU_ARCH=sm_%d%d)\n",
                     attr.ptxVersion / 10, attr.ptxVersion % 10, prop.major, prop.minor);
     }
+    if (g_fp16 && iris_verbose)
+        fprintf(stderr, "CUDA: %s using FP16 device backend (FP32 accumulation)\n", prop.name);
 #endif
     if (GPU(StreamCreate)(&g_stream) != GPU(Success)) {
         GPU(GetLastError)();
@@ -241,6 +254,7 @@ extern "C" int iris_dev_available(void) {
     return g_ready;
 }
 extern "C" int iris_dev_compact_available(void) { return iris_dev_available() && g_compact; }
+extern "C" int iris_dev_uses_fp16(void) { return iris_dev_available() && g_fp16; }
 extern "C" const char *iris_dev_name(void) {
 #ifdef IRIS_CUDA_UNIFIED
     if (iris_cuda_mode() == IRIS_CUDA_CPU) return "disabled";
@@ -296,6 +310,9 @@ extern "C" void iris_dev_cleanup(void) {
     g_init_requested = 0;
     g_dev_tried = 0;
 #endif
+    g_fp16 = 0;
+    g_compact = 0;
+    g_flash = 0;
     if (!g_stream) return;
     iris_dev_release_scratch();
 #ifdef IRIS_CUDA_UNIFIED
@@ -487,6 +504,48 @@ __device__ __forceinline__ uint16_t f2bf(float f) {
     return (uint16_t)(u >> 16);
 }
 
+#ifndef IRIS_HIP
+__device__ __forceinline__ float h2f(uint16_t v) {
+    return __half2float(__ushort_as_half(v));
+}
+
+/* Clamp to finite IEEE FP16 range so extreme values cannot become Inf,
+ * while preserving NaN so genuine numerical bugs stay visible. */
+__device__ __forceinline__ uint16_t f2h(float f) {
+    if (f > 65504.0f) f = 65504.0f;
+    else if (f < -65504.0f) f = -65504.0f;
+    return __half_as_ushort(__float2half_rn(f));
+}
+#endif
+
+template <bool FP16>
+__device__ __forceinline__ float d16_to_f(uint16_t v) {
+#ifndef IRIS_HIP
+    if (FP16) return h2f(v);
+#endif
+    return bf2f(v);
+}
+
+template <bool FP16>
+__device__ __forceinline__ uint16_t f_to_d16(float f) {
+#ifndef IRIS_HIP
+    if (FP16) return f2h(f);
+#endif
+    return f2bf(f);
+}
+
+template <bool FP16>
+__device__ __forceinline__ uint32_t pack_d16x2(float lo, float hi) {
+    return (uint32_t)f_to_d16<FP16>(lo) | ((uint32_t)f_to_d16<FP16>(hi) << 16);
+}
+
+static blas_dtype_t dev_dtype16(void) {
+#ifndef IRIS_HIP
+    if (g_fp16) return CUDA_R_16F;
+#endif
+    return BLAS_R_16BF;
+}
+
 /* Sum (or max) over the block; blockDim.x must be a power of two. */
 __device__ float block_reduce(float v, float *sh, int is_max) {
     sh[threadIdx.x] = v;
@@ -585,12 +644,34 @@ extern "C" void *iris_dev_pack_int8(void *reuse, const iris_dev_int8_rows *parts
 }
 
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
-    return (uint32_t)f2bf(lo) | ((uint32_t)f2bf(hi) << 16);
+    return pack_d16x2<false>(lo, hi);
+}
+
+#ifndef IRIS_HIP
+__global__ void k_bf16_to_fp16(uint16_t *p, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] = f2h(bf2f(p[i]));
+}
+#endif
+
+extern "C" void iris_dev_convert_bf16(uint16_t *p, size_t n) {
+#ifndef IRIS_HIP
+    if (!g_fp16 || !n) return;
+    GPU(Stream_t) stream = g_stream;
+#ifdef IRIS_CUDA_UNIFIED
+    if (g_staging) stream = g_upload_stream;
+#endif
+    k_bf16_to_fp16<<<ew_blocks(n), EW_THREADS, 0, stream>>>(p, n);
+#else
+    (void)p;
+    (void)n;
+#endif
 }
 
 #ifndef IRIS_HIP
 /* One aligned load and store per eight signed weights. Use the same
- * multiplication and BF16 rounding as the scalar kernel. */
+ * multiplication and 16-bit rounding as the scalar kernel. */
+template <bool FP16>
 __global__ void k_expand_int8x8(uint4 *dst, const int2 *weights, const float *scales,
                                 int groups, int out) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -600,19 +681,20 @@ __global__ void k_expand_int8x8(uint4 *dst, const int2 *weights, const float *sc
         int2 w = weights[i];
         const int8_t *v = (const int8_t *)&w;
         float f = scales[row];
-        dst[i] = make_uint4(pack_bf16x2(v[0]*f, v[1]*f), pack_bf16x2(v[2]*f, v[3]*f),
-                            pack_bf16x2(v[4]*f, v[5]*f), pack_bf16x2(v[6]*f, v[7]*f));
+        dst[i] = make_uint4(pack_d16x2<FP16>(v[0]*f, v[1]*f), pack_d16x2<FP16>(v[2]*f, v[3]*f),
+                            pack_d16x2<FP16>(v[4]*f, v[5]*f), pack_d16x2<FP16>(v[6]*f, v[7]*f));
     }
 }
 #endif
 
 /* The next GEMM and all subsequent expansions use the same stream. */
+template <bool FP16>
 __global__ void k_expand_int8(uint16_t *dst, const int8_t *weights, const float *scales, int in, int out) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
     if (col >= in) return;
     for (size_t row = blockIdx.y; row < (size_t)out; row += gridDim.y) {
         size_t i = row * in + col;
-        dst[i] = f2bf(weights[i] * scales[row]);
+        dst[i] = f_to_d16<FP16>(weights[i] * scales[row]);
     }
 }
 
@@ -620,20 +702,32 @@ extern "C" void iris_dev_expand_int8(uint16_t *dst, const void *packed, int in, 
     const float *scales = (const float *)packed;
 #ifndef IRIS_HIP
     const void *weights = scales + out;
+    if (g_fp16) {
+        if (in % 8 == 0 && (uintptr_t)weights % 8 == 0 && (uintptr_t)dst % 16 == 0) {
+            dim3 grid(ew_blocks(in / 8), out < 65535 ? out : 65535);
+            k_expand_int8x8<true><<<grid, EW_THREADS, 0, g_stream>>>(
+                (uint4 *)dst, (const int2 *)weights, scales, in / 8, out);
+            return;
+        }
+        dim3 grid(ew_blocks(in), out < 65535 ? out : 65535);
+        k_expand_int8<true><<<grid, EW_THREADS, 0, g_stream>>>(dst, (const int8_t *)weights, scales, in, out);
+        return;
+    }
     if (in % 8 == 0 && (uintptr_t)weights % 8 == 0 && (uintptr_t)dst % 16 == 0) {
         dim3 grid(ew_blocks(in / 8), out < 65535 ? out : 65535);
-        k_expand_int8x8<<<grid, EW_THREADS, 0, g_stream>>>(
+        k_expand_int8x8<false><<<grid, EW_THREADS, 0, g_stream>>>(
             (uint4 *)dst, (const int2 *)weights, scales, in / 8, out);
         return;
     }
 #endif
     dim3 grid(ew_blocks(in), out < 65535 ? out : 65535);
-    k_expand_int8<<<grid, EW_THREADS, 0, g_stream>>>(dst, (const int8_t *)(scales + out), scales, in, out);
+    k_expand_int8<false><<<grid, EW_THREADS, 0, g_stream>>>(dst, (const int8_t *)(scales + out), scales, in, out);
 }
 
+template <bool FP16>
 __global__ void k_f32_to_bf16(uint16_t *dst, const float *src, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = f2bf(src[i]);
+    if (i < n) dst[i] = f_to_d16<FP16>(src[i]);
 }
 
 /* dst[i] = sum of the bf16 partial results src[p * n + i], p < parts. */
@@ -660,13 +754,14 @@ __global__ void k_fill_rows(float *out, const float *row, int dim, size_t n) {
     if (i < n) out[i] = row[i % dim];
 }
 
+template <bool FP16>
 __global__ void k_swiglu(uint16_t *out, int ldo, const uint16_t *gate,
                          const uint16_t *up, int ldi, int cols, size_t n) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     size_t r = i / cols, c = i % cols;
-    float g = bf2f(gate[r * ldi + c]);
-    out[r * ldo + c] = f2bf(g / (1.0f + expf(-g)) * bf2f(up[r * ldi + c]));
+    float g = d16_to_f<FP16>(gate[r * ldi + c]);
+    out[r * ldo + c] = f_to_d16<FP16>(g / (1.0f + expf(-g)) * d16_to_f<FP16>(up[r * ldi + c]));
 }
 
 __global__ void k_residual(float *x, const float *a, const float *gate,
@@ -677,7 +772,14 @@ __global__ void k_residual(float *x, const float *a, const float *gate,
 }
 
 extern "C" void iris_dev_f32_to_bf16(uint16_t *dst, const float *src, size_t n) {
-    if (n) k_f32_to_bf16<<<ew_blocks(n), EW_THREADS, 0, g_stream>>>(dst, src, n);
+    if (!n) return;
+#ifndef IRIS_HIP
+    if (g_fp16) {
+        k_f32_to_bf16<true><<<ew_blocks(n), EW_THREADS, 0, g_stream>>>(dst, src, n);
+        return;
+    }
+#endif
+    k_f32_to_bf16<false><<<ew_blocks(n), EW_THREADS, 0, g_stream>>>(dst, src, n);
 }
 
 extern "C" void iris_dev_silu(float *x, size_t n) {
@@ -696,7 +798,14 @@ extern "C" void iris_dev_fill_rows(float *out, const float *row, int rows, int d
 extern "C" void iris_dev_swiglu(uint16_t *out, int ldo, const uint16_t *gate,
                                 const uint16_t *up, int ldi, int rows, int cols) {
     size_t n = (size_t)rows * cols;
-    if (n) k_swiglu<<<ew_blocks(n), EW_THREADS, 0, g_stream>>>(out, ldo, gate, up, ldi, cols, n);
+    if (!n) return;
+#ifndef IRIS_HIP
+    if (g_fp16) {
+        k_swiglu<true><<<ew_blocks(n), EW_THREADS, 0, g_stream>>>(out, ldo, gate, up, ldi, cols, n);
+        return;
+    }
+#endif
+    k_swiglu<false><<<ew_blocks(n), EW_THREADS, 0, g_stream>>>(out, ldo, gate, up, ldi, cols, n);
 }
 
 extern "C" void iris_dev_residual(float *x, const float *a, const float *gate,
@@ -709,6 +818,7 @@ extern "C" void iris_dev_residual(float *x, const float *a, const float *gate,
  * Normalization Kernels
  * ======================================================================== */
 
+template <bool FP16>
 __global__ void k_layer_norm_mod(uint16_t *out, const float *x, const float *shift,
                                  const float *scale, int dim, float eps) {
     __shared__ float sh[ROW_THREADS];
@@ -728,10 +838,11 @@ __global__ void k_layer_norm_mod(uint16_t *out, const float *x, const float *shi
         float n = (xr[i] - mean) * inv;
         if (scale) n *= 1.0f + scale[i];
         if (shift) n += shift[i];
-        o[i] = f2bf(n);
+        o[i] = f_to_d16<FP16>(n);
     }
 }
 
+template <bool FP16>
 __global__ void k_rms_norm(uint16_t *out, const float *x, const float *w,
                            const float *scale, int dim, float eps) {
     __shared__ float sh[ROW_THREADS];
@@ -744,7 +855,7 @@ __global__ void k_rms_norm(uint16_t *out, const float *x, const float *w,
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
         float v = xr[i] * inv * w[i];
         if (scale) v *= 1.0f + scale[i];
-        o[i] = f2bf(v);
+        o[i] = f_to_d16<FP16>(v);
     }
 }
 
@@ -763,6 +874,7 @@ __global__ void k_rms_norm_residual(float *x, const float *a, const float *w,
 }
 
 /* One block per (row, head), one thread per rotated pair. */
+template <bool FP16>
 __global__ void k_head_norm_rope(uint16_t *x, int ld, const float *w,
                                  const float *rope_cos, const float *rope_sin,
                                  int head_dim, float eps, int split_half) {
@@ -773,30 +885,50 @@ __global__ void k_head_norm_rope(uint16_t *x, int ld, const float *w,
     int i0 = split_half ? i : 2 * i;
     int i1 = split_half ? i + half : 2 * i + 1;
 
-    float a = bf2f(v[i0]), b = bf2f(v[i1]);
+    float a = d16_to_f<FP16>(v[i0]), b = d16_to_f<FP16>(v[i1]);
     float inv = rsqrtf(block_reduce(a * a + b * b, sh, 0) / head_dim + eps);
     a *= inv * w[i0];
     b *= inv * w[i1];
     float c = rope_cos[(size_t)s * half + i], sn = rope_sin[(size_t)s * half + i];
-    v[i0] = f2bf(a * c - b * sn);
-    v[i1] = f2bf(b * c + a * sn);
+    v[i0] = f_to_d16<FP16>(a * c - b * sn);
+    v[i1] = f_to_d16<FP16>(b * c + a * sn);
 }
 
 extern "C" void iris_dev_layer_norm_mod(uint16_t *out, const float *x,
                                         const float *shift, const float *scale,
                                         int rows, int dim, float eps) {
-    if (rows > 0)
-        k_layer_norm_mod<<<rows, ROW_THREADS, 0, g_stream>>>(out, x, shift, scale, dim, eps);
+    if (rows <= 0) return;
+#ifndef IRIS_HIP
+    if (g_fp16) {
+        k_layer_norm_mod<true><<<rows, ROW_THREADS, 0, g_stream>>>(out, x, shift, scale, dim, eps);
+        return;
+    }
+#endif
+    k_layer_norm_mod<false><<<rows, ROW_THREADS, 0, g_stream>>>(out, x, shift, scale, dim, eps);
 }
 
 extern "C" void iris_dev_rms_norm(uint16_t *out, const float *x, const float *w,
                                   int rows, int dim, float eps) {
-    if (rows > 0) k_rms_norm<<<rows, ROW_THREADS, 0, g_stream>>>(out, x, w, NULL, dim, eps);
+    if (rows <= 0) return;
+#ifndef IRIS_HIP
+    if (g_fp16) {
+        k_rms_norm<true><<<rows, ROW_THREADS, 0, g_stream>>>(out, x, w, NULL, dim, eps);
+        return;
+    }
+#endif
+    k_rms_norm<false><<<rows, ROW_THREADS, 0, g_stream>>>(out, x, w, NULL, dim, eps);
 }
 
 extern "C" void iris_dev_rms_norm_mod(uint16_t *out, const float *x, const float *w,
                                       const float *scale, int rows, int dim, float eps) {
-    if (rows > 0) k_rms_norm<<<rows, ROW_THREADS, 0, g_stream>>>(out, x, w, scale, dim, eps);
+    if (rows <= 0) return;
+#ifndef IRIS_HIP
+    if (g_fp16) {
+        k_rms_norm<true><<<rows, ROW_THREADS, 0, g_stream>>>(out, x, w, scale, dim, eps);
+        return;
+    }
+#endif
+    k_rms_norm<false><<<rows, ROW_THREADS, 0, g_stream>>>(out, x, w, scale, dim, eps);
 }
 
 extern "C" void iris_dev_rms_norm_residual(float *x, const float *a, const float *w,
@@ -811,7 +943,14 @@ extern "C" void iris_dev_head_norm_rope(uint16_t *x, int ld, const float *w,
                                         int split_half) {
     if (seq <= 0) return;
     int threads = head_dim / 2;   /* power of two for block_reduce */
-    k_head_norm_rope<<<dim3(seq, heads), threads, threads * sizeof(float), g_stream>>>(
+#ifndef IRIS_HIP
+    if (g_fp16) {
+        k_head_norm_rope<true><<<dim3(seq, heads), threads, threads * sizeof(float), g_stream>>>(
+            x, ld, w, rope_cos, rope_sin, head_dim, eps, split_half);
+        return;
+    }
+#endif
+    k_head_norm_rope<false><<<dim3(seq, heads), threads, threads * sizeof(float), g_stream>>>(
         x, ld, w, rope_cos, rope_sin, head_dim, eps, split_half);
 }
 
@@ -826,13 +965,14 @@ extern "C" void iris_dev_head_norm_rope(uint16_t *x, int ld, const float *w,
 static void linear(void *y, blas_dtype_t y_type, const uint16_t *x, const uint16_t *W,
                    int rows, int in, int out, int split) {
     const float one = 1.0f, zero = 0.0f;
+    blas_dtype_t dt = dev_dtype16();
     int k = in / split;
     blas_status_t st = split == 1 ?
         blasGemmEx(g_blas, BLAS_OP_T, BLAS_OP_N, out, rows, in, &one,
-                   W, BLAS_R_16BF, in, x, BLAS_R_16BF, in, &zero,
+                   W, dt, in, x, dt, in, &zero,
                    y, y_type, out, BLAS_COMPUTE_32F, BLAS_GEMM_DEFAULT) :
         blasGemmStridedBatchedEx(g_blas, BLAS_OP_T, BLAS_OP_N, out, rows, k, &one,
-                   W, BLAS_R_16BF, in, k, x, BLAS_R_16BF, in, k, &zero,
+                   W, dt, in, k, x, dt, in, k, &zero,
                    y, y_type, out, (long long)rows * out, split,
                    BLAS_COMPUTE_32F, BLAS_GEMM_DEFAULT);
     if (st != BLAS_SUCCESS) {
@@ -867,15 +1007,16 @@ extern "C" void iris_dev_linear_f32(float *y, const uint16_t *x, const uint16_t 
 
 extern "C" void iris_dev_linear_bf16(uint16_t *y, const uint16_t *x, const uint16_t *W,
                                      int rows, int in, int out) {
-    linear(y, BLAS_R_16BF, x, W, rows, in, out, 1);
+    linear(y, dev_dtype16(), x, W, rows, in, out, 1);
 }
 
 /* ========================================================================
  * Attention
  * ======================================================================== */
 
-/* Softmax over each row of scores S [rows, seq_k] (f32) into P (bf16).
+/* Softmax over each row of scores S [rows, seq_k] (f32) into P (16-bit).
  * Row r is query q0 + r % nq of its head. */
+template <bool FP16>
 __global__ void k_softmax(uint16_t *P, const float *S, int nq, int seq_k, int q0,
                           int causal, const int *key_mask) {
     __shared__ float sh[ROW_THREADS];
@@ -896,7 +1037,7 @@ __global__ void k_softmax(uint16_t *P, const float *S, int nq, int seq_k, int q0
     float inv = sum > 0 ? 1.0f / sum : 0.0f;
     for (int j = threadIdx.x; j < seq_k; j += blockDim.x) {
         int valid = j < limit && (!key_mask || key_mask[j]);
-        p[j] = f2bf(valid ? expf(s[j] - m) * inv : 0.0f);
+        p[j] = f_to_d16<FP16>(valid ? expf(s[j] - m) * inv : 0.0f);
     }
 }
 
@@ -1277,6 +1418,7 @@ extern "C" void iris_dev_attention(uint16_t *out, int ldo,
     uint16_t *P = (uint16_t *)(S + (size_t)heads * nq_max * seq_k);
     int hpk = heads / kv_heads;   /* query heads per kv head */
     const float one = 1.0f, zero = 0.0f;
+    blas_dtype_t dt = dev_dtype16();
 
     for (int q0 = 0; q0 < seq_q; q0 += nq_max) {
         int nq = seq_q - q0 < nq_max ? seq_q - q0 : nq_max;
@@ -1289,20 +1431,26 @@ extern "C" void iris_dev_attention(uint16_t *out, int ldo,
         for (int g = 0; g < groups; g++) {
             int h0 = g * hpk;
             if (blasGemmStridedBatchedEx(g_blas, BLAS_OP_T, BLAS_OP_N, seq_k, nq, head_dim, &scale,
-                k + (size_t)g * head_dim, BLAS_R_16BF, ldi, kv_stride,
-                q + (size_t)q0 * ldi + (size_t)h0 * head_dim, BLAS_R_16BF, ldi, head_dim,
+                k + (size_t)g * head_dim, dt, ldi, kv_stride,
+                q + (size_t)q0 * ldi + (size_t)h0 * head_dim, dt, ldi, head_dim,
                 &zero, S + (size_t)h0 * s_stride, BLAS_R_32F, seq_k, s_stride,
                 batch, BLAS_COMPUTE_32F, BLAS_GEMM_DEFAULT) != BLAS_SUCCESS)
                 g_error = 1;
         }
-        k_softmax<<<heads * nq, ROW_THREADS, 0, g_stream>>>(P, S, nq, seq_k, q0,
-                                                            causal, key_mask);
+#ifndef IRIS_HIP
+        if (g_fp16)
+            k_softmax<true><<<heads * nq, ROW_THREADS, 0, g_stream>>>(P, S, nq, seq_k, q0,
+                                                                      causal, key_mask);
+        else
+#endif
+            k_softmax<false><<<heads * nq, ROW_THREADS, 0, g_stream>>>(P, S, nq, seq_k, q0,
+                                                                       causal, key_mask);
         for (int g = 0; g < groups; g++) {
             int h0 = g * hpk;
             if (blasGemmStridedBatchedEx(g_blas, BLAS_OP_N, BLAS_OP_N, head_dim, nq, seq_k, &one,
-                v + (size_t)g * head_dim, BLAS_R_16BF, ldi, kv_stride,
-                P + (size_t)h0 * s_stride, BLAS_R_16BF, seq_k, s_stride,
-                &zero, out + (size_t)q0 * ldo + (size_t)h0 * head_dim, BLAS_R_16BF, ldo,
+                v + (size_t)g * head_dim, dt, ldi, kv_stride,
+                P + (size_t)h0 * s_stride, dt, seq_k, s_stride,
+                &zero, out + (size_t)q0 * ldo + (size_t)h0 * head_dim, dt, ldo,
                 head_dim, batch, BLAS_COMPUTE_32F, BLAS_GEMM_DEFAULT) != BLAS_SUCCESS)
                 g_error = 1;
         }
@@ -1328,7 +1476,7 @@ extern "C" void iris_dev_add_bias(float *y, const float *bias, int rows, int col
 /* Each thread converts V consecutive channels of one tap, V = 1 or 8
  * (cin % 8 == 0: 16-byte loads and stores). n counts the groups of V and
  * fits an int, the scratch being bounded. */
-template <int V>
+template <int V, bool FP16>
 __global__ void k_im2col(uint16_t *cols, const float *in, int h, int w, int cin, int k,
                          int stride, int pad, int ow, int p0, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1347,10 +1495,11 @@ __global__ void k_im2col(uint16_t *cols, const float *in, int h, int w, int cin,
             a = ((const float4 *)src)[0];
             b = ((const float4 *)src)[1];
         }
-        *(uint4 *)(cols + (size_t)i * 8) = make_uint4(pack_bf16x2(a.x, a.y), pack_bf16x2(a.z, a.w),
-                                                      pack_bf16x2(b.x, b.y), pack_bf16x2(b.z, b.w));
+        *(uint4 *)(cols + (size_t)i * 8) = make_uint4(
+            pack_d16x2<FP16>(a.x, a.y), pack_d16x2<FP16>(a.z, a.w),
+            pack_d16x2<FP16>(b.x, b.y), pack_d16x2<FP16>(b.z, b.w));
     } else {
-        cols[i] = inside ? f2bf(src[0]) : 0;
+        cols[i] = inside ? f_to_d16<FP16>(src[0]) : 0;
     }
 }
 
@@ -1385,14 +1534,28 @@ extern "C" void iris_dev_conv2d(float *out, const float *in, const uint16_t *w, 
         int np = ohw - p0 < chunk ? ohw - p0 : chunk;
         if (cin % 8 == 0) {
             int n = np * row_len / 8;
-            k_im2col<8><<<ew_blocks(n), EW_THREADS, 0, g_stream>>>(g_conv_scratch, in, h, width,
-                                                                   cin, k, stride, pad_before,
-                                                                   ow, p0, n);
+#ifndef IRIS_HIP
+            if (g_fp16)
+                k_im2col<8, true><<<ew_blocks(n), EW_THREADS, 0, g_stream>>>(g_conv_scratch, in, h, width,
+                                                                             cin, k, stride, pad_before,
+                                                                             ow, p0, n);
+            else
+#endif
+                k_im2col<8, false><<<ew_blocks(n), EW_THREADS, 0, g_stream>>>(g_conv_scratch, in, h, width,
+                                                                              cin, k, stride, pad_before,
+                                                                              ow, p0, n);
         } else {
             int n = np * row_len;
-            k_im2col<1><<<ew_blocks(n), EW_THREADS, 0, g_stream>>>(g_conv_scratch, in, h, width,
-                                                                   cin, k, stride, pad_before,
-                                                                   ow, p0, n);
+#ifndef IRIS_HIP
+            if (g_fp16)
+                k_im2col<1, true><<<ew_blocks(n), EW_THREADS, 0, g_stream>>>(g_conv_scratch, in, h, width,
+                                                                             cin, k, stride, pad_before,
+                                                                             ow, p0, n);
+            else
+#endif
+                k_im2col<1, false><<<ew_blocks(n), EW_THREADS, 0, g_stream>>>(g_conv_scratch, in, h, width,
+                                                                              cin, k, stride, pad_before,
+                                                                              ow, p0, n);
         }
         iris_dev_linear_f32(out + (size_t)p0 * cout, g_conv_scratch, w, np, row_len, cout);
     }

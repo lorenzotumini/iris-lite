@@ -31,6 +31,7 @@ extern "C" {
  * independently and does not require the device backend. */
 int iris_dev_init(void);
 int iris_dev_available(void);
+int iris_dev_uses_fp16(void);
 const char *iris_dev_name(void);
 const char *iris_dev_backend_name(void);
 /* Available device memory; SIZE_MAX means no discrete memory budget. */
@@ -120,8 +121,11 @@ static inline const uint16_t *iris_dev_projection(const void *weight, uint16_t *
     return (const uint16_t *)weight;
 }
 
-/* dst[i] = bf16(src[i]) */
+/* dst[i] = bf16(src[i]) (or fp16 on SM 7.x) */
 void iris_dev_f32_to_bf16(uint16_t *dst, const float *src, size_t n);
+/* Convert n uploaded bf16 weights in-place to the device's 16-bit format
+ * (no-op on bf16 backends; converts to IEEE fp16 on SM 7.x). */
+void iris_dev_convert_bf16(uint16_t *p, size_t n);
 
 /* y[rows, out] = x[rows, in] @ W[out, in]^T: bf16 inputs, f32 accumulation,
  * f32 or bf16 output. All matrices contiguous. */

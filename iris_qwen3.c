@@ -1570,14 +1570,18 @@ static int qwen3_dev_load_layer(qwen3_model_t *model, qwen3_dev_layer_t *dl, int
         iris_dev_upload(dl->w_qkv, w[0], q_dim * hidden * es);
         iris_dev_upload((uint16_t *)dl->w_qkv + q_dim * hidden, w[1], kv_dim * hidden * es);
         iris_dev_upload((uint16_t *)dl->w_qkv + (q_dim + kv_dim) * hidden, w[2], kv_dim * hidden * es);
+        iris_dev_convert_bf16(dl->w_qkv, (q_dim + 2 * kv_dim) * hidden);
     }
     if (!dl->w_gate_up) dl->w_gate_up = iris_dev_alloc(2 * inter * hidden * es);
     if (dl->w_gate_up) {
         iris_dev_upload(dl->w_gate_up, w[4], inter * hidden * es);
         iris_dev_upload((uint16_t *)dl->w_gate_up + inter * hidden, w[5], inter * hidden * es);
+        iris_dev_convert_bf16(dl->w_gate_up, 2 * inter * hidden);
     }
     dl->w_o = dev_copy(dl->w_o, w[3], hidden * q_dim * sizeof(uint16_t));
+    if (dl->w_o) iris_dev_convert_bf16(dl->w_o, hidden * q_dim);
     dl->w_down = dev_copy(dl->w_down, w[6], hidden * inter * sizeof(uint16_t));
+    if (dl->w_down) iris_dev_convert_bf16(dl->w_down, hidden * inter);
 
     snprintf(name, sizeof(name), "%slayers.%d.input_layernorm.weight", model->prefix, idx);
     dl->in_norm = dev_f32_tensor(dl->in_norm, model, name, hidden);

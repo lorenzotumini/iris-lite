@@ -143,6 +143,36 @@ static int same_pixels(const iris_image *a, const iris_image *b) {
            !memcmp(a->data, b->data, (size_t)a->width * a->height * a->channels);
 }
 
+static uint16_t f32_to_bf16_ref(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    return (uint16_t)((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+}
+
+static uint16_t f32_to_f16_ref(float f) {
+    if (f > 65504.0f) f = 65504.0f;
+    else if (f < -65504.0f) f = -65504.0f;
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    uint16_t sign = (uint16_t)((u >> 16) & 0x8000);
+    uint32_t abs_u = u & 0x7fffffff;
+    int exp = (int)(abs_u >> 23) - 127;
+    uint32_t mant = abs_u & 0x7fffff;
+    if (exp >= -14) {
+        uint32_t half_exp = (uint32_t)(exp + 15) << 10;
+        uint32_t rounded = (mant + 0xfff + ((mant >> 13) & 1)) >> 13;
+        return (uint16_t)(sign | (half_exp + rounded));
+    }
+    if (exp < -25) return sign;
+    uint32_t sig = mant | 0x800000;
+    int shift = -1 - exp;
+    uint32_t half = 1u << (shift - 1);
+    uint32_t rem = sig & ((1u << shift) - 1);
+    uint32_t res = sig >> shift;
+    if (rem > half || (rem == half && (res & 1))) res++;
+    return (uint16_t)(sign | res);
+}
+
 /* Aligned vector path, unaligned row scales, a scalar tail and a
  * misaligned destination. Compare all bits including rounding ties. */
 static int test_expansion(int in, int out, int offset) {
@@ -159,14 +189,43 @@ static int test_expansion(int in, int out, int offset) {
         iris_dev_download(got, d + offset, in*out * sizeof(*got));
         ok = iris_dev_ok();
     }
+    int fp16 = iris_dev_uses_fp16();
     for (int i = 0; ok && i < in*out; i++) {
         float f = w[i] * scales[i / in];
-        uint32_t bits;
-        memcpy(&bits, &f, sizeof(bits));
-        ok = got[i] == (bits + 0x7fff + ((bits >> 16) & 1)) >> 16;
+        uint16_t want = fp16 ? f32_to_f16_ref(f) : f32_to_bf16_ref(f);
+        ok = got[i] == want;
     }
     iris_dev_free(d);
     iris_dev_free(packed);
+    return ok;
+}
+
+static int test_convert_bf16(void) {
+    const float vals[] = {0.0f, -0.0f, 1.0f, -3.25f, 1e-5f, 65504.0f, 100000.0f, -1e9f};
+    const size_t n = sizeof(vals) / sizeof(*vals);
+    uint16_t src[sizeof(vals) / sizeof(*vals)];
+    uint16_t got[sizeof(vals) / sizeof(*vals)];
+    for (size_t i = 0; i < n; i++) src[i] = f32_to_bf16_ref(vals[i]);
+    uint16_t *d = iris_dev_alloc(n * sizeof(*d));
+    int ok = d != NULL;
+    if (ok) {
+        iris_dev_stage_begin(0);
+        iris_dev_upload(d, src, n * sizeof(*d));
+        iris_dev_convert_bf16(d, n);
+        ok = iris_dev_stage_end();
+        iris_dev_download(got, d, n * sizeof(*d));
+        iris_dev_stage_used(0);
+        ok = ok && iris_dev_ok();
+    }
+    int fp16 = iris_dev_uses_fp16();
+    for (size_t i = 0; ok && i < n; i++) {
+        uint32_t bf_bits = (uint32_t)src[i] << 16;
+        float bf_val;
+        memcpy(&bf_val, &bf_bits, sizeof(bf_val));
+        uint16_t want = fp16 ? f32_to_f16_ref(bf_val) : src[i];
+        ok = got[i] == want;
+    }
+    iris_dev_free(d);
     return ok;
 }
 
@@ -366,12 +425,16 @@ static int test_vae_eviction(const char *dir) {
 
 int main(int argc, char **argv) {
     if (argc != 3 || !iris_dev_init() || !iris_dev_compact_available()) {
-        fprintf(stderr, "Expected bf16|compact, a model directory and a BF16-capable CUDA GPU\n");
+        fprintf(stderr, "Expected bf16|compact, a model directory and a device-capable CUDA GPU (SM 7.0+)\n");
         return 2;
     }
     bf16 = !strcmp(argv[1], "bf16");
     if (!test_packed_upload_error()) {
         fprintf(stderr, "Packed INT8 upload error was not propagated\n");
+        return 1;
+    }
+    if (!test_convert_bf16()) {
+        fprintf(stderr, "BF16-to-device conversion mismatch\n");
         return 1;
     }
     if (!test_expansion(3072, 4, 0) || !test_expansion(256, 3, 0) ||

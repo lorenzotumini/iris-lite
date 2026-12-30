@@ -493,6 +493,13 @@ void iris_dev_f32_to_bf16(uint16_t *dst, const float *src, size_t n) {
     }
 }
 
+int iris_dev_uses_fp16(void) { return 0; }
+
+void iris_dev_convert_bf16(uint16_t *p, size_t n) {
+    (void)p;
+    (void)n;
+}
+
 void iris_dev_silu(float *x, size_t n) {
     if (!n) return;
     @autoreleasepool {

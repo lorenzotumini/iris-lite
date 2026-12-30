@@ -1013,7 +1013,10 @@ static uint16_t *vdev_bf16_rows(const float *const *parts, const size_t *counts,
     for (int i = 0; i < nparts; i++)
         for (size_t j = 0; j < counts[i]; j++) tmp[off++] = f32_to_bf16_host(parts[i][j]);
     uint16_t *d = iris_dev_alloc(total * sizeof(uint16_t));
-    if (d) iris_dev_upload(d, tmp, total * sizeof(uint16_t));
+    if (d) {
+        iris_dev_upload(d, tmp, total * sizeof(uint16_t));
+        iris_dev_convert_bf16(d, total);
+    }
     free(tmp);
     return d;
 }

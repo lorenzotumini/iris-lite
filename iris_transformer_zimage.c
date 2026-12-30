@@ -1783,6 +1783,7 @@ static uint16_t *zi_dev_rows(const float *const *parts, const size_t *counts, in
         }
         off += counts[i];
     }
+    iris_dev_convert_bf16(out, total);
     free(tmp);
     return out;
 }
@@ -1798,9 +1799,11 @@ static uint16_t *zi_dev_upload_rows(const float *const *parts,
         return zi_dev_rows(parts, counts, n);
     }
     uint16_t *out = iris_dev_alloc(count * n * sizeof(uint16_t));
-    if (out)
+    if (out) {
         for (int i = 0; i < n; i++)
             iris_dev_upload(out + i * count, bf16[i], count * sizeof(uint16_t));
+        iris_dev_convert_bf16(out, count * n);
+    }
     return out;
 }
 

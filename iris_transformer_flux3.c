@@ -492,7 +492,10 @@ static f3_vec_layout_t vec_layout(const iris_transformer_flux3_t *tf) {
 
 static uint16_t *dev_bf16(const uint16_t *src, size_t n) {
     uint16_t *d = iris_dev_alloc(n * sizeof(uint16_t));
-    if (d) iris_dev_upload(d, src, n * sizeof(uint16_t));
+    if (d) {
+        iris_dev_upload(d, src, n * sizeof(uint16_t));
+        iris_dev_convert_bf16(d, n);
+    }
     return d;
 }
 
@@ -513,6 +516,7 @@ static int dev_load_block(iris_transformer_flux3_t *tf, f3_dev_block_t *db, cons
         iris_dev_upload(db->w_in + dd, b->to_k, dd * es);
         iris_dev_upload(db->w_in + 2 * dd, b->to_v, dd * es);
         iris_dev_upload(db->w_in + 3 * dd, b->ff_in, 2 * mlp * dim * es);
+        iris_dev_convert_bf16(db->w_in, (3 * dim + 2 * mlp) * dim);
     }
 
     /* w_out: each row is the to_out row followed by the ff_out row. */
@@ -520,6 +524,7 @@ static int dev_load_block(iris_transformer_flux3_t *tf, f3_dev_block_t *db, cons
     if (db->w_out) {
         iris_dev_upload_2d(db->w_out, (dim + mlp) * es, b->to_out, dim * es, dim * es, dim);
         iris_dev_upload_2d(db->w_out + dim, (dim + mlp) * es, b->ff_out, mlp * es, mlp * es, dim);
+        iris_dev_convert_bf16(db->w_out, dim * (dim + mlp));
     }
 
     db->norm_q = dev_f32(b->norm_q, tf->head_dim);

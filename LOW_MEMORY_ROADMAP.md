@@ -16,10 +16,10 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 - **[Automatic CUDA selection](#unified-cuda-selection) (`make cuda`).** The same binary supports resident and streamed device execution, hybrid offload and CPU fallback. Use `--cuda-mode` to override the default and `-v` to check the actual path for each stage.
 - **Hybrid CUDA execution (`--cuda-mode hybrid`, FLUX.2 Klein 4B):**
   - Within-block residency for double blocks and across-block chaining for single blocks (`IRIS_CUDA_SINGLE_CHAIN`) across txt2img, img2img, and multi-ref.
-  - Both BF16 single-block projections and resident BF16 double-block MLPs transpose weights during FP32 conversion on SM 6.1 at 768 or more rows. They reuse the existing workspace.
-  - Fused INT8 SwiGLU epilogue and transposed INT8 weights on Pascal SM 6.1 for both single-block projections and the double-block MLPs. Transposition starts at 512 rows, counted separately for each double-block stream.
+  - Both BF16 single-block projections and resident BF16 double-block MLPs transpose weights during FP32 conversion on SM 6.0+ at 768 or more rows. They reuse the existing workspace.
+  - Fused INT8 SwiGLU epilogue and transposed INT8 weights on SM 6.0+ for both single-block projections and the double-block MLPs. Transposition starts at 512 rows, counted separately for each double-block stream.
   - Overlapped uploads, transposes and matrix multiplication for those INT8 projections. Each group of output channels uses the existing pinned and device buffers.
-  - Tiled GPU attention and joint attention with head-major Q/K packing and long-sequence tuning on SM 6.1 [through 9,728 tokens](docs/block-residency-and-chaining.md#larger-images-and-integration), including text and references.
+  - Tiled GPU attention and joint attention with head-major Q/K packing and long-sequence tuning on SM 6.0+ (both 24-head 4B and 32-head 9B) [through 9,728 tokens](docs/block-residency-and-chaining.md#larger-images-and-integration), including text and references.
   - [Adaptive workspace](docs/block-residency-and-chaining.md#adaptive-workspace-and-smaller-projection-buffers) up to 1,536 MiB, with smaller INT8 projection buffers and [TAEF2 encode/decode strips](docs/encoder-and-vae.md#taef2-decoding-in-strips). Fast completed native 1536×1536 with saved text in 83.42 s at 1,459 MiB sampled VRAM.
   - Shared forward pass (`flux_forward_internal`) and unified single-block runner (`iris_cuda_offload_single_block`).
   - [Shared 3×3 convolution](docs/mx330-baseline-and-setup.md#packing-3x3-neighborhoods-on-cuda) for x2plus, TAEF2 and the original VAE. Packing all nine neighbors per CUDA thread cut x2plus wall time by 42% at both 512 and 768 with identical PNGs and unchanged peak VRAM.
@@ -36,10 +36,10 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 - **Host RAM reductions:**
   - Transformer page release after sampling (`madvise(MADV_DONTNEED)` on Linux), one-pass VAE scratch, and 32 MiB RGB convolution tiles (peak RSS 7.36 → 5.46 GiB).
   - Mapped shared transformer weights and 512-row tiled FP32 modulation (4-step 512×512 peak RSS 5.46 → **4.47 GiB** saved embedding, **4.50 GiB** fresh prompt; **~4.2 GiB** with TAEF2).
-- **Device CUDA backend (`make cuda`):**
-  - [Compact INT8 desktop runs](#compact-models-on-desktop-cuda) on Ampere and Blackwell. Qwen3 and FLUX.2 keep row-scaled INT8 projections on the device or stream them as needed. Each stage reuses one BF16 projection buffer. The transformer retains a subset of blocks when memory is tight and overlaps uploads for streamed single blocks.
+- **Device CUDA backend (`make cuda`, `make cuda-portable`):**
+  - [Compact INT8 desktop runs](#compact-models-on-desktop-cuda) on Volta/Turing (SM 7.x in IEEE FP16 with FP32 accumulation) and Ampere/Ada/Blackwell (SM 8.0+ in BF16 with FlashAttention). Qwen3 and FLUX.2 keep row-scaled INT8 projections on the device or stream them as needed. Each stage reuses one 16-bit projection buffer. The transformer retains a subset of blocks when memory is tight and overlaps uploads for streamed single blocks.
   - Shared FP32 CUDA TAEF2 encode and decode with full-frame and strip execution. The device build releases the workspace after each call and falls back to CPU if allocation fails. On Linux, fully resident INT8 and BF16 transformers and Qwen3 release mapped host pages after upload.
-  - [Decoder-aware block placement and prompt reuse](#cuda-streaming-and-prompt-reuse), direct BF16 uploads, and GPU decode retries after releasing the encoder and then the transformer.
+  - [Decoder-aware block placement and prompt reuse](#cuda-streaming-and-prompt-reuse), direct BF16 uploads (with in-place BF16→FP16 conversion on SM 7.x), and GPU decode retries after releasing the encoder and then the transformer.
 
 ### Dropped or superseded
 
@@ -70,7 +70,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 1. **Desktop INT8 CUDA — complete on the two test cards.** [Quality and Fast checks](#compact-models-on-desktop-cuda) cover GPU TAEF2, high resolutions, repeated prompts, original VAE eviction and constrained VRAM. The exit criteria were checked outputs and first/repeat time, RAM and VRAM measurements on 8 and 16 GiB. Revisit tuning when a real workload shows a bottleneck or regression.
 2. **BF16 desktop comparison — complete for distilled Klein 4B.** [Original VAE measurements](#bf16-on-desktop-cuda) show faster partial residency on 8 GiB and similar resident performance on 16 GiB. Keep 512 text rows by default. Adaptive padding changes the image and remains opt-in.
 3. **Unified CUDA — desktop checks complete.** [Matched runs](#unified-cuda-selection) cover both desktop GPUs, constrained memory, changing resolutions and allocation failures. At the next MX330 release checkpoint, build for SM 6.1 with the laptop's CUDA 12 toolkit. Compare automatic mode with the existing hybrid-only build on Quality, Fast and a reference edit before retiring `make cuda-offload`.
-4. **Next — Turing hybrid validation & pre-Ampere residency.** Hybrid offload optimizations (`transposed_*`, `int8_panels`, `long_attention`, `pack_attention_qk` in `iris_cuda_offload.cu`) are now enabled for all `SM 6.0+` GPUs and arbitrary head counts (verified exact and 13–17.5% faster in `--cuda-mode hybrid` on RTX 3070 Ti / 5060 Ti), and `make cuda-portable` builds multi-arch `-gencode` binaries across all supported consumer SMs. Validate hybrid performance on physical Turing (SM 7.5) hardware when available, and evaluate whether 6–11 GiB pre-Ampere GPUs warrant an FP32 device-resident path in `iris_cuda.cu`.
+4. **Volta/Turing FP16 device backend & portable multi-arch builds — complete on desktop `compute_75` checks.** Hybrid offload optimizations (`transposed_*`, `int8_panels`, `long_attention`, `pack_attention_qk` in `iris_cuda_offload.cu`) are enabled for all `SM 6.0+` GPUs and arbitrary head counts; `make cuda-portable` builds multi-arch `-gencode` binaries across all supported consumer SMs; and `SM 7.x` GPUs now run the full device backend (`iris_cuda.cu`) in IEEE FP16 (`CUDA_R_16F` + `CUBLAS_COMPUTE_32F`) with in-place BF16→FP16 conversion and direct INT8→FP16 expansion (verified via `GPU_ARCH=compute_75` + `IRIS_CUDA_FP16=1`). Physical Turing (SM 7.5) hardware timing remains to be benchmarked when available.
 5. **Next — partial residency & 2-slot streaming for Z-Image and FLUX.3.** Both `iris_transformer_zimage.c` and `iris_transformer_flux3.c` still use all-or-nothing `iris_dev_weights_fit()`. Port the FLUX.2 partial-residency budget and event-ordered `iris_dev_stage_*` 2-slot overlap to both models to make Z-Image 6B and FLUX.3 practical on 6–8 GiB GPUs.
 6. **Next — broaden non-CUDA hardware coverage.** Establish CPU results on the shared-memory laptop. Profile its integrated GPU with a small Vulkan or OpenVINO prototype and assess NPU support if available. Prioritize repeatable end-to-end improvements across common hardware. Validate the existing ROCm and Metal targets as machines become available.
 
@@ -355,6 +355,36 @@ Klein 4B BF16.
   a 128-row test changed the 5060 Ti result by 2.006/255 mean absolute RGB
   with no measurable encoding gain.
 
+### SM 7.x (Volta / Turing) FP16 device backend
+
+GPUs with compute capability 7.x (GTX 1650/1660, RTX 2060–2080 Ti,
+MX450/550, Volta) lack native BF16 tensor cores, so `iris_cuda.cu` runs
+them in IEEE FP16 (`CUDA_R_16F` inputs with `CUBLAS_COMPUTE_32F` FP32
+accumulation and tiled cuBLAS attention, clamping casts to ±65,504 while
+preserving NaN). Uploaded BF16 weights convert in place on the active
+upload/compute stream (`iris_dev_convert_bf16`) with zero extra VRAM, and
+INT8 weights expand directly to FP16. Pascal (`SM 6.x`) stays on the
+tuned FP32 hybrid path (`iris_cuda_offload.cu`), whose layout, panel, and
+attention optimizations are enabled for all `SM 6.0+` GPUs and arbitrary
+head counts (covering both 24-head 4B and 32-head 9B).
+
+- **Dynamic range & `compute_75` PTX verification (RTX 3070 Ti & RTX 5060 Ti):**
+  Across Qwen3, FLUX.2 Quality, Fast, img2img, and the original VAE, peak
+  activation magnitude stayed below 16,360 (well within FP16's 65,504
+  limit; zero overflows or NaN/Inf across >100B casts, and clamped vs
+  unclamped outputs matched bit-for-bit).
+- **Fidelity vs FP32 hybrid:** Compiled strictly with `-arch=compute_75`
+  Turing PTX and run with `IRIS_CUDA_FP16=1`, Qwen3 embedding MAE dropped
+  from 0.036–0.041 (BF16) to 0.0037–0.0054 (FP16), and 512×512 RGB MAE vs
+  FP32 dropped from 3.59–4.34/255 (BF16) to 1.68–2.36/255 (FP16) on
+  Quality (TAEF2 and original VAE).
+- **Streaming & parity:** `IRIS_CUDA_FP16=1 make test-cuda-compact`
+  passed on both the RTX 5060 Ti (native) and RTX 3070 Ti
+  (`GPU_ARCH=compute_75`), matching bit-exact INT8→FP16 expansion, staged
+  BF16→FP16 conversion, partial-residency/streaming outputs, Qwen3
+  caching, original VAE retries, and hybrid fallback. Physical SM 7.5
+  hardware throughput remains to be benchmarked.
+
 ## Current MX330 baseline snapshot
 
 End-to-end 512×512, 4 OpenBLAS threads, GeForce MX330 (2 GiB VRAM, WSL2).
@@ -408,16 +438,16 @@ and shares the same block schedules with a 48-row text path.
 | Single blocks — within-block residency | Default | Default | Scratch | Yes | Yes | [Log](docs/block-residency-and-chaining.md#within-block-activation-residency--single-blocks) |
 | Single blocks — across-block chaining | Default | Default | [Scratch, inputs only](docs/quantization.md#small-trial-with-q4_k-single-block-inputs) | Yes | Yes | `IRIS_CUDA_SINGLE_CHAIN=0` disables · [Log](docs/block-residency-and-chaining.md#across-block-chaining--single-blocks--cuda-event-profiling) |
 | Single blocks — fused INT8 SwiGLU | N/A | Default | N/A | Yes | Yes | `IRIS_CUDA_SINGLE_BLOCK=0` selects CPU SwiGLU · [Log](docs/block-residency-and-chaining.md#chained-int8-single-block-swiglu) |
-| Transposed BF16 single & double MLPs | Default (SM 6.1, ≥768 rows) | — | — | Yes | Yes | [Integration](docs/block-residency-and-chaining.md#bf16-layout-integration) · `IRIS_CUDA_TRANSPOSED_BF16=0` disables |
-| Transposed INT8 fused input & output | — | Default (SM 6.1, ≥512 tok) | — | Yes | Yes | [Input](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights) · [Output](docs/block-residency-and-chaining.md#transposed-int8-single-block-output-weights) |
-| Transposed INT8 double-block MLPs | — | Default (SM 6.1, ≥512 rows per stream) | — | Yes | Yes | [Measurements](docs/block-residency-and-chaining.md#transposed-int8-double-block-mlp-weights) · `IRIS_CUDA_TRANSPOSED_DOUBLE_MLP=0` disables |
+| Transposed BF16 single & double MLPs | Default (SM 6.0+, ≥768 rows) | — | — | Yes | Yes | [Integration](docs/block-residency-and-chaining.md#bf16-layout-integration) · `IRIS_CUDA_TRANSPOSED_BF16=0` disables |
+| Transposed INT8 fused input & output | — | Default (SM 6.0+, ≥512 tok) | — | Yes | Yes | [Input](docs/block-residency-and-chaining.md#transposed-int8-fused-input-weights) · [Output](docs/block-residency-and-chaining.md#transposed-int8-single-block-output-weights) |
+| Transposed INT8 double-block MLPs | — | Default (SM 6.0+, ≥512 rows per stream) | — | Yes | Yes | [Measurements](docs/block-residency-and-chaining.md#transposed-int8-double-block-mlp-weights) · `IRIS_CUDA_TRANSPOSED_DOUBLE_MLP=0` disables |
 | Overlapped INT8 uploads and transposes | — | Default for transposed projections | — | Yes | Yes | [Measurements](docs/block-residency-and-chaining.md#int8-weight-streaming-and-double-buffering) · `IRIS_CUDA_OVERLAP_UPLOADS=0` restores serial uploads |
 | Overlapped INT8 uploads and matrix multiplication | — | Default with overlapped transposed uploads | — | Yes | Yes | [Panel integration](docs/block-residency-and-chaining.md#int8-panel-integration) · `IRIS_CUDA_INT8_PANELS=0` restores a full matrix multiplication |
 | Double blocks — within-block residency | Default | Default | No | Yes | Yes | Enabled when workspace fits · [Log](docs/block-residency-and-chaining.md#within-block-activation-residency--double-blocks) |
 | Double blocks — across-block chaining | Scratch | Scratch | — | Scratch | Scratch (INT8) | ~0.24–0.44 s 4-step est. · [Log](docs/block-residency-and-chaining.md#across-block-chaining--double-blocks) |
 | Double-to-single transition | Host handoff | Host handoff | — | Yes | Yes | Host concatenates text and image states |
 | Mapped shared weights & tiled AdaLN | Default (mmap) | Default (mmap) | Untested | Yes | Yes | 512-row tiles · [Log](docs/block-residency-and-chaining.md#host-ram-during-denoising) |
-| Tiled GPU attention & joint attention | Default | Default (FP32) | FP32 (scratch) | Yes | Yes | Packed Q/K + long-seq on SM 6.1 · [Log](docs/block-residency-and-chaining.md#pascal-fp32-attention-tuning) |
+| Tiled GPU attention & joint attention | Default | Default (FP32) | FP32 (scratch) | Yes | Yes | Packed Q/K + long-seq on SM 6.0+ · [Log](docs/block-residency-and-chaining.md#pascal-fp32-attention-tuning) |
 | Transformer INT8 quantization (100 mats) | Baseline | Compact (Quality/Fast) | Scratch single-in | Yes | Yes | [Quality/Fast](docs/models.md) · [Experiments](docs/quantization.md) |
 | Qwen3 padding skip & mapped lookup | Default | Default | Same | Yes | Yes | [Log](docs/encoder-and-vae.md#mapped-token-lookup-and-packed-flux2-encoder) |
 | Qwen3 INT8 weights (FP32 activations) | Optional | Compact (Quality/Fast) | Independent | Yes | Yes | [Log](docs/encoder-and-vae.md#int8-qwen3-weights) |
