@@ -20,8 +20,7 @@ models shipped by Iris Lite:
   different compositions than Quality.
 
 Run `./download_model.sh lite` to install both models in **10.66 GiB**
-using [hard links](docs/models.md#install-alongside-quality) and add
-the 10.7 MB TAEF2 image encoder and decoder to the shared cache.
+using hard links and add the 10.7 MB TAEF2 image encoder and decoder to the shared cache.
 For larger output, [enlarge a selected image 2×](#upscaling) with Lanczos
 or install the optional 67 MB x2plus model.
 
