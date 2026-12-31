@@ -9,6 +9,7 @@ This document covers Qwen3 prompt encoding, text conditioning, reference encodin
   - [Portrait and multi-reference coverage](#portrait-and-multi-reference-coverage)
 - [Mapped token lookup and packed FLUX.2 encoder](#mapped-token-lookup-and-packed-flux2-encoder)
 - [INT8 Qwen3 weights](#int8-qwen3-weights)
+  - [CPU VNNI for Qwen3](#cpu-vnni-for-qwen3)
 - [Q6_K gate and up weights in Qwen3](#q6_k-gate-and-up-weights-in-qwen3)
 - [Qwen3 projection profile (MLP chaining dropped)](#qwen3-projection-profile-mlp-chaining-dropped)
 - [Tiled FP32 VAE decode](#tiled-fp32-vae-decode)
@@ -337,6 +338,46 @@ The CPU and hybrid INT8 bookshop embeddings differed by 0.00033% relative
 L2. Dedicated device and Metal BF16 projection paths use CPU projection
 fallback for compact Qwen3. Native device and Metal builds received syntax
 checks only.
+
+### CPU VNNI for Qwen3
+
+On 2026-12-31 a scratch build reused the [CPU kernel](../iris_cpu_int8.c)
+for all seven projections in each of 27 Qwen3 layers. A link-time wrapper
+around `iris_linear_int8_cpu` selected FP32 or grouped INT8 activations
+with the same compact weights and existing tile. The shipped encoder
+still uses FP32 activations on CPU.
+
+We ran fresh `--save-embeddings` processes with warm weights, AC power and
+four OpenBLAS threads on the i7-1065G7. Each time is one wall-clock
+observation including startup and export. We reversed the order between
+Fast and Quality and again between the portrait and tram. These timings
+apply to fresh prompts only.
+
+| Prompt | Tokens / rows | FP32 | VNNI | Relative L2 error | Mean cosine at layers 9 / 18 / 27 |
+|---|---:|---:|---:|---:|---:|
+| Fast portrait | 43 / 48 | 2.84 s | 0.81 s | 0.41% | 0.9997 / 0.9990 / 0.9985 |
+| Fast tram | 17 / 48 | 2.67 s | 0.75 s | 0.67% | 0.9989 / 0.9912 / 0.9835 |
+| Quality portrait | 43 / 128 | 4.72 s | 1.48 s | 1.10% | 0.9991 / 0.9868 / 0.9792 |
+| Quality tram | 17 / 128 | 4.86 s | 1.49 s | 1.22% | 0.9990 / 0.9870 / 0.9795 |
+| Quality tram edit | 28 / 128 | 4.80 s | 1.56 s | 1.62% | 0.9993 / 0.9770 / 0.9683 |
+
+The first token's layer 9 norm changed from 16,786 to 16,724.
+Across the three layers, mean cosine on real tokens exceeded 0.9996
+for every pair. Padding rows averaged 0.9764–0.9927 and one edit
+padding row fell to 0.337 at layer 18. These rows still condition
+the denoiser. On the Quality portrait, using VNNI only for attention
+projections, only for gate and up, or only for the full MLP gave
+mean cosines of 0.9973, 0.9946 and 0.9929 in 4.08, 3.75 and 2.90 s
+respectively. All seven projections gave 0.9884 in 1.48 s.
+
+We held the [integrated denoiser](mx330-baseline-and-setup.md#double-block-vnni-integration),
+seeds, reference and TAEF2 fixed. Changing Qwen3 alone gave mean absolute
+RGB differences of 2.01/255 for the 512×512 Fast portrait, 10.78/255 for
+the 256×256 Fast tram and 1.25/255 for the two-step Quality edit. The
+portrait and red tram edit stayed visually close. The yellow tram's
+windows and overhead wires shifted. Check four-step Quality generation
+and longer contexts before changing defaults. Local images, probe source
+and encoding logs are in `misc/cpu-merged-Ze3Qsx` (ignored by Git).
 
 ### Prompt encoding on the MX330
 

@@ -119,7 +119,7 @@ The laptop rows show single-process runs with fresh prompts, warm model files an
 
 **Shipped.** Quality and Fast share the [CPU INT8 kernel](iris_cpu_int8.c) for [single-block projections](docs/mx330-baseline-and-setup.md#cpu-int8-integration) and [double-block MLP and attention projections](docs/mx330-baseline-and-setup.md#double-block-vnni-integration) on image and text rows. Supported x86-64 OpenBLAS builds use AVX-512 VNNI and temporarily quantize activations in groups of 64, which can change the image. `make blas-portable` keeps a conservative baseline. Unsupported CPUs, shapes and workspace limits use the [FP32 fallback](iris_kernels.c), also selectable with `IRIS_CPU_VNNI=0`. [oneDNN comparison](docs/mx330-baseline-and-setup.md#onednn-and-custom-vnni-projections)
 
-1. **Text encoding.** Check [Qwen3 activation outliers](docs/encoder-and-vae.md#activation-precision) and fidelity at all three extracted layers before changing CPU defaults. Keep the existing checkpoints and sampling code.
+1. **Text encoding.** Validate [grouped VNNI in Qwen3](docs/encoder-and-vae.md#cpu-vnni-for-qwen3) on four-step Quality generation and longer contexts. Check padding rows separately because they still condition the denoiser. Keep the existing checkpoints and sampling code.
 2. **Extend CPU support.** Evaluate 256-bit AVX-VNNI, AVX2 and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
 
 ### Research backlog
