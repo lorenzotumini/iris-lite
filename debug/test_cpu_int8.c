@@ -71,6 +71,9 @@ int main(void) {
     check(37, 128, 160, 3, 16384); /* multiple row chunks, partial last tile */
     check(9, 3072, 64, 4, 3072*256*4);
     check(17, 12288, 96, 4, 12288*256*4);
+    /* Double-block text streams, using the shared Klein 4B tile. */
+    check(48, 9216, 96, 4, 12288*256*4);
+    check(128, 3072, 128, 4, 12288*256*4);
     puts("CPU INT8 fallback and AVX-512 VNNI projections passed");
     return 0;
 }

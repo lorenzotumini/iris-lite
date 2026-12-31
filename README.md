@@ -725,16 +725,17 @@ trials, and historical intermediate recipes, see
 ### CPU INT8 projections
 
 On x86-64 OpenBLAS builds with a supported GCC or Clang, Iris checks for
-AVX-512 VNNI at runtime. On compatible CPUs, Quality and Fast use integer
-dot products for the two projections in each single block. Iris temporarily
-quantizes activations in groups of 64. The checkpoint stays unchanged.
-This can change the image for a given seed. Double blocks and Qwen3 still
-use FP32 CPU math.
+AVX-512 VNNI at runtime. When running on a compatible CPU, Quality and
+Fast use integer dot products for both single-block projections and for
+double-block MLP and attention projections on the image and text streams.
+Iris temporarily quantizes activations in groups of 64. The checkpoint
+stays unchanged, though the image can change for a given seed. Attention
+scores, softmax and Qwen3 still use FP32 CPU math.
 
-Run with `-v` to see the VNNI projection count. Set `IRIS_CPU_VNNI=0`
+Run with `-v` to see VNNI counts for double and single blocks. Set `IRIS_CPU_VNNI=0`
 to use the original FP32 path, which also runs automatically when VNNI
 is unavailable. Use `--blas-threads` to set the CPU thread count.
-See the [laptop checks](docs/mx330-baseline-and-setup.md#cpu-int8-integration).
+See the [laptop checks](docs/mx330-baseline-and-setup.md#double-block-vnni-integration).
 
 `make blas` optimizes for the build machine. For distribution, use
 `make blas-portable` with a BLAS library compatible with the target CPUs.

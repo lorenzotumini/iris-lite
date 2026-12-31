@@ -63,7 +63,7 @@ The laptop rows show single-process runs with fresh prompts, warm model files an
 
 | Hardware | Build / automatic mode | Quality (4 steps) | Fast (1 step) | Peak RSS | Peak VRAM | Details |
 |---|---|---:|---:|---:|---:|---|
-| **i7-1065G7** (WSL2, 4 BLAS threads) | CPU AVX-512 VNNI | 149.81 s | 31.71 s | 4.54–4.58 GiB | — | [Integration under load](docs/mx330-baseline-and-setup.md#cpu-int8-integration) |
+| **i7-1065G7** (WSL2, 4 BLAS threads) | CPU AVX-512 VNNI | 80.02 s | 23.11 s | 4.54–4.58 GiB | — | [Double-block integration](docs/mx330-baseline-and-setup.md#double-block-vnni-integration) |
 | **i7-1065G7** (WSL2, 4 BLAS threads) | CPU OpenBLAS (FP32 fallback) | 191.23 s | 62.09–67.14 s | 4.54–4.58 GiB | — | [Quality](docs/mx330-baseline-and-setup.md#four-step-quality-on-the-laptop-cpu) · [Fast](docs/mx330-baseline-and-setup.md#avx-512-vnni-projections) |
 | **MX330 2 GiB** (WSL2, 4 BLAS threads) | Hybrid (FP32/INT8) | 31.87 s | 10.46 s | 4.16 GiB | 345–363 MiB | [Unified CUDA](docs/mx330-baseline-and-setup.md#unified-cuda-on-the-mx330) |
 | **RTX 3070 Ti 8 GiB** (Linux) | Device BF16 (resident) | 2.43 / 1.57 s (1st/rpt) | 1.73 / 0.83 s | ~4.80 GiB | ~4.55–4.57 GiB | [Desktop CUDA](docs/desktop-cuda.md#compact-models-on-desktop-cuda) |
@@ -73,7 +73,7 @@ The laptop rows show single-process runs with fresh prompts, warm model files an
 
 | Target | Primary speed limit | Primary memory / usability limit | Where time goes (512×512, compact INT8, TAEF2) |
 | --- | --- | --- | --- |
-| **CPU-only** (i7-1065G7) | Double blocks, single-block projections and attention | Host RAM. VNNI reuses the FP32 tile workspace. | Double blocks took 44% of Quality denoising in the [VNNI trial](docs/mx330-baseline-and-setup.md#four-step-quality-on-the-laptop-cpu). |
+| **CPU-only** (i7-1065G7) | Single-block projections and attention | Host RAM. VNNI reuses the FP32 tile workspace. | Single blocks took 80% of Quality denoising in the [integration check](docs/mx330-baseline-and-setup.md#double-block-vnni-integration). |
 | **MX330 2 GiB** (hybrid CUDA, WSL2) | Matrix multiplication and tiled FP32 attention | Mapped weights contribute to peak RSS. Larger images and [multiple references](docs/encoder-and-vae.md#portrait-and-multi-reference-coverage) need more VRAM. | Chaining and overlapped INT8 uploads reduce transfer overhead. [Block profiles](docs/block-residency-and-chaining.md) |
 | **Desktop CUDA 8–16 GiB** (device BF16) | **Resident: launch/decode overhead & GPU compute** (repeat 512×512 runs take 0.73–1.57 s). **Constrained/streaming: PCIe weight uploads** when blocks don't fit in VRAM | **VRAM** — full resident compact INT8 uses ~4.55–4.57 GiB on 8 GiB and ~7.11–7.13 GiB on 16 GiB; Z-Image 6B and FLUX.3 still lack partial residency / 2-slot streaming | First run pays upload + CUDA/workspace setup (~0.9 s above repeat on both 3070 Ti and 5060 Ti). Under tight VRAM, decoder-aware reserves and OOM eviction retries keep runs alive. |
 
@@ -112,14 +112,14 @@ The laptop rows show single-process runs with fresh prompts, warm model files an
 
 1. **Port partial residency & 2-slot streaming to Z-Image 6B and FLUX.3:** Replace all-or-nothing `iris_dev_weights_fit()` in `iris_transformer_zimage.c` and `iris_transformer_flux3.c` using the FLUX.2 budget and `iris_dev_stage_*` overlap pattern.
 2. **Desktop GUI integration:** Expose the [progressive finish choice](README.md#choose-a-finish-after-the-preview) and clean predicted previews, keep cached prompt embeddings separate for Quality and Fast, add a mid-generation cancel hook, and serialize inference on one worker thread (progress callbacks and `iris_get_error()` are process-global).
-3. **Portable CPU inference.** Integrate the [double-block VNNI trial](docs/mx330-baseline-and-setup.md#double-block-vnni-projections) for compact FLUX.2. See the [CPU plan](#portable-cpu-inference).
+3. **Portable CPU inference.** Evaluate Qwen3 projections separately from the denoiser. See the [CPU plan](#portable-cpu-inference).
 4. **Broaden hardware validation.** Benchmark physical `SM 7.5` (Turing) and 4 GiB GPUs. Evaluate integrated GPUs with Vulkan or OpenVINO and investigate NPU support where available. Validate ROCm, Metal and full-checkpoint FLUX.3 as hardware and weights become available.
 
 ### Portable CPU inference
 
-**Shipped.** The [CPU INT8 kernel](iris_cpu_int8.c) accelerates both single-block projections for Quality and Fast on supported x86-64 OpenBLAS builds. It uses AVX-512 VNNI and temporarily quantizes activations in groups of 64, which can change the image. `make blas-portable` keeps a conservative baseline. Unsupported CPUs, shapes and workspace limits use the [FP32 fallback](iris_kernels.c), also selectable with `IRIS_CPU_VNNI=0`. [Integration checks](docs/mx330-baseline-and-setup.md#cpu-int8-integration) · [oneDNN comparison](docs/mx330-baseline-and-setup.md#onednn-and-custom-vnni-projections)
+**Shipped.** Quality and Fast share the [CPU INT8 kernel](iris_cpu_int8.c) for [single-block projections](docs/mx330-baseline-and-setup.md#cpu-int8-integration) and [double-block MLP and attention projections](docs/mx330-baseline-and-setup.md#double-block-vnni-integration) on image and text rows. Supported x86-64 OpenBLAS builds use AVX-512 VNNI and temporarily quantize activations in groups of 64, which can change the image. `make blas-portable` keeps a conservative baseline. Unsupported CPUs, shapes and workspace limits use the [FP32 fallback](iris_kernels.c), also selectable with `IRIS_CPU_VNNI=0`. [oneDNN comparison](docs/mx330-baseline-and-setup.md#onednn-and-custom-vnni-projections)
 
-1. **Expand coverage.** The [double-block trial](docs/mx330-baseline-and-setup.md#double-block-vnni-projections) accelerated both MLP and attention projections on image and text rows. Route both through the shared CPU kernel, then verify another scene and an edit. Evaluate Qwen3 separately. Keep the existing checkpoints and sampling code.
+1. **Text encoding.** Check [Qwen3 activation outliers](docs/encoder-and-vae.md#activation-precision) and fidelity at all three extracted layers before changing CPU defaults. Keep the existing checkpoints and sampling code.
 2. **Extend CPU support.** Evaluate 256-bit AVX-VNNI, AVX2 and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
 
 ### Research backlog

@@ -12,6 +12,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [oneDNN and custom VNNI projections](#onednn-and-custom-vnni-projections)
 - [CPU INT8 integration](#cpu-int8-integration)
 - [Double-block VNNI projections](#double-block-vnni-projections)
+- [Double-block VNNI integration](#double-block-vnni-integration)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -534,6 +535,47 @@ respectively. This covers one portrait per model. The results support
 integrating both projection families for both streams and checking
 another scene and an edit. Scripts, logs and images are in
 `misc/cpu-double-3Ji5zo` locally (ignored by Git).
+
+## Double-block VNNI integration
+
+The [FLUX.2 transformer](../iris_transformer_flux.c) now routes compact
+CPU projections through one function. Each double block has four
+attention projections and three MLP projections per stream. Five blocks
+over two streams give 70 VNNI calls per step, in addition to the 40
+single-block calls. The verbose profile reports both counts. Attention
+scores and softmax still use FP32. The CPU kernel and the 12 MiB
+transformer scratch allocation are unchanged.
+
+The same dispatch covers reference images. Hybrid CUDA gets the first
+attempt and retains its FP32 fallback. Unsupported CPU configurations
+and `IRIS_CPU_VNNI=0` also use the existing FP32 implementation.
+`make test-cpu-int8` checks both short text lengths with the shared
+tile, including the 9,216-channel MLP output projection.
+
+On 2026-12-31 both integrated portraits reproduced the double-block
+prototype PNGs byte for byte. We reused the same 512×512 prompt, seed
+5101, warm files, fresh encoding, four OpenBLAS threads and TAEF2.
+
+| Model | VNNI calls (double / single) | Double blocks | Single blocks | Wall | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Fast | 70 / 40 | 2.86 s | 12.32 s | 23.11 s | 4.54 GiB |
+| Quality | 280 / 160 | 13.57 s | 55.75 s | 80.02 s | 4.58 GiB |
+
+These are single observations on AC power. Median Windows CPU use was
+66% and 73% respectively. WSL recorded no swap I/O on Fast and wrote
+1,108 pages on Quality. Use the paired Fast trial above for the
+before-and-after comparison.
+
+At 256×256, Fast generated a yellow tram in snow (seed 294). Quality
+turned the same single-block reference red in two steps (seed 295,
+140 double-block and 80 single-block calls). Compared with single-block
+VNNI alone, the mean absolute RGB differences were 2.04 and 0.28 out
+of 255 respectively. Both edits kept the tram and street layout.
+
+At 64×64 with saved tram embeddings, disabling VNNI reproduced the
+original CPU PNG byte for byte. Forced hybrid CUDA reported no CPU
+VNNI calls. All three FLUX.2 reference tests passed in the CUDA build.
+Local comparison images are in `misc/cpu-merged-Ze3Qsx` (ignored by Git).
 
 ## FP32 matrix operations
 
