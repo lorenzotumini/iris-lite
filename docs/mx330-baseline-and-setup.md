@@ -4,6 +4,8 @@ This document records the laptop test environment, standalone microbenchmarks, n
 
 - [Hardware and software environment](#hardware-and-software-environment)
 - [Unified CUDA on the MX330](#unified-cuda-on-the-mx330)
+- [Fast on the laptop CPU](#fast-on-the-laptop-cpu)
+  - [Projection and attention probes](#projection-and-attention-probes)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -109,6 +111,91 @@ After removing the separate target, we repeated the Fast tea scene
 with `IRIS_CUDA_MODE=cpu` in the environment and `--cuda-mode hybrid`
 on the command line. The CLI selected hybrid, used CUDA for Qwen3,
 FLUX.2 and TAEF2, and reproduced the legacy PNG byte for byte.
+
+## Fast on the laptop CPU
+
+On 2026-12-31 we ran the shipped Fast checkpoint on the i7-1065G7
+(four cores, eight logical CPUs) in Ubuntu WSL2. The `make blas`
+binary at `c919ccf` linked OpenBLAS 0.3.26 (SkylakeX) and had no CUDA
+dependency. Each process encoded the [tea prompt](#rdm-prompt-and-resolution-checks)
+from scratch (38 tokens, 48 rows), ran one step with 1,072 transformer
+rows and decoded with TAEF2. The prompt, seed and dimensions match the
+[MX330 run](#unified-cuda-on-the-mx330).
+
+```sh
+make blas
+threads=4
+OPENBLAS_NUM_THREADS=$threads ./iris -v --blas-threads "$threads" \
+  -d ~/models/iris-lite-fast --seed 731 -W 512 -H 512 \
+  -p "Exactly two blue cups to the left of one red teapot on a bare white table, soft studio photograph, no other objects." \
+  -o tea.png
+```
+
+We warmed the text and transformer files before each run and reversed
+the order for the second pair. The table follows execution order.
+The projection and attention columns cover only the 20 single blocks
+and are included in denoising. Projection time includes unpacking,
+the output concatenation and both matrix multiplications.
+
+| BLAS threads | Wall | Text | Denoising | Projections | Attention | Decode | Involuntary context switches |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 53.88 s | 3.5 s | 44.28 s | 31.52 s | 2.46 s | 5.6 s | 4,358 |
+| 8 | 62.90 s | 3.0 s | 51.43 s | 35.76 s | 5.62 s | 8.0 s | 1,478,542 |
+| 8 | 91.43 s | 6.8 s | 75.26 s | 55.99 s | 7.49 s | 8.9 s | 2,198,548 |
+| 4 | 69.32 s | 5.1 s | 57.82 s | 40.55 s | 3.33 s | 5.8 s | 8,748 |
+
+All four PNGs matched byte for byte. Compared with the archived MX330
+image, mean absolute RGB error was 1.44/255. Both backends showed two
+blue cups and a red teapot missing its spout. Peak RSS stayed at
+4.54 GiB. The laptop ran on AC with no WSL swap I/O and at least
+5,755 MiB available on Windows. Median Windows CPU usage including WSL
+was 55–59% with four threads and 100% with eight. Both repeats slowed
+down. These runs cannot separate thermal effects from scheduling or
+background activity. Use four threads as the comparison point for
+this laptop. The CPU build leaves the thread count to OpenBLAS unless
+the caller specifies it.
+
+At four threads the two projections accounted for 58–59% of wall
+time. The input projection alone took 21.85–27.89 s. Double blocks
+took 9.36–12.89 s in total. Prioritize sustained projection throughput
+and check the cost of switching between BLAS and head-parallel attention
+before changing defaults.
+
+### Projection and attention probes
+
+The scratch harness used the same compiler flags and OpenBLAS library.
+It read the Fast transformer's first single-block INT8 matrices and
+supplied deterministic synthetic FP32 activations. Each call processed
+1,072 rows. The input projection maps 3,072 columns to 27,648 and the
+output projection maps 12,288 to 3,072. Timings use
+`CLOCK_MONOTONIC_RAW` and exclude allocation, warm-up and output checks.
+
+| Output rows per tile | BLAS threads | Input projection | Output projection | Largest tile |
+|---:|---:|---:|---:|---:|
+| 128 | 4 | 1,082 ms | 471 ms | 6 MiB |
+| 256 (current) | 4 | 1,082 ms | 466 ms | 12 MiB |
+| 512 | 4 | 1,048 ms | 431 ms | 24 MiB |
+| 1,024 | 4 | 970 ms | 448 ms | 48 MiB |
+| 256 | 8 | 786 ms | 330 ms | 12 MiB |
+
+These are medians of three calls per configuration with varied order.
+The instrumented copy of `iris_linear_int8_cpu` matched the production
+function exactly on these inputs. At 256 rows and four threads, only
+37 ms and 19 ms respectively fell outside `cblas_sgemm`, including
+weight expansion and loop overhead. A larger tile saves some calls but
+costs extra memory. The eight-thread result varied considerably on a
+second sweep starting OpenBLAS at eight threads. At 256 rows the output
+projection ranged from 329 to 1,184 ms over five calls.
+
+For self-attention, the harness varied the worker count in `mha_forward`
+with 24 heads of width 128 and synthetic Q, K and V. With eight workers,
+reducing BLAS threads from four to one took the median from 130.5 to
+117.3 ms over five calls each. A single worker with four BLAS threads
+took 213.4 ms. With single-threaded BLAS, relative L2 error against
+the eight-worker, four-thread reference was 1.48 × 10⁻⁷. The tests
+omit the cost of switching threads between
+operations in a real block. Scripts and logs are in
+`~/iris-lite-laptop/cpu-fast.DBTMSO`.
 
 ## FP32 matrix operations
 
