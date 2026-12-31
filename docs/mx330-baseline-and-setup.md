@@ -7,6 +7,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Fast on the laptop CPU](#fast-on-the-laptop-cpu)
   - [Projection and attention probes](#projection-and-attention-probes)
   - [CPU thread scheduling](#cpu-thread-scheduling)
+  - [AVX-512 VNNI projections](#avx-512-vnni-projections)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -254,6 +255,73 @@ precision. Keep four BLAS threads as the laptop baseline and leave
 the engine unchanged. The trial nearly saturated the CPU without a
 repeatable end-to-end benefit. Scratch sources, timings and images
 are in `~/iris-lite-laptop/cpu-schedule.10F3fv`.
+
+### AVX-512 VNNI projections
+
+On 2026-12-31 we tested native integer dot products on the i7-1065G7
+with a scratch build of `e09c118`. Fast already stores both single-block
+projection matrices in INT8. The CPU baseline expands them to FP32 for
+OpenBLAS. The trial kept the same checkpoint and temporarily quantized
+each token's activations, using the maximum absolute value divided by
+127 as the scale for each group of adjacent input channels.
+
+Four OpenMP workers packed weights in panels of 32 output channels.
+The kernel processed eight tokens at once, added 128 to the signed
+activations for `vpdpbusd` and subtracted 128 times the sum of the signed
+weights from each INT32 dot product. It applied the activation and weight
+scales in FP32. We checked 80 outputs per matrix and group size against
+scalar integer dot products. OpenMP was confined to the experiment.
+
+We captured both sets of activations from Fast single blocks 0, 9 and
+19 using the saved tea embedding and seed 731. Each matrix processed
+1,072 rows. Times are medians of 12 calls per cell, four per block
+after warm-up with alternating order. They include quantization,
+packing and rescaling, excluding allocation and checks. Error ranges
+are relative L2 differences in projection outputs against four-thread
+OpenBLAS on the same captured inputs.
+
+| Activation scaling | Fused input | Output | Fused input error | Output error | Scratch per call, input / output |
+|---|---:|---:|---:|---:|---:|
+| FP32 baseline | 997 ms | 452 ms | — | — | 3 / 12 MiB |
+| One scale per token | 201 ms | 104 ms | 1.08–1.67% | 2.17–3.64% | 3.52 / 14.07 MiB |
+| Groups of 256 | 196 ms | 103 ms | 0.60–0.85% | 0.83–1.24% | 3.57 / 14.28 MiB |
+| Groups of 64 | 211 ms | 110 ms | 0.43–0.58% | 0.55–0.85% | 3.74 / 14.94 MiB |
+
+Groups of 64 gave the smallest errors and retained a 4.7× speedup
+on the fused input and 4.1× on the output. Activation quantization
+took 1.14 and 3.82 ms respectively. Median packing time averaged
+across workers was 2.68 and 1.48 ms.
+
+We used groups of 64 for all 40 single-block projections in two
+512×512 Fast comparisons. Both builds encoded each prompt from scratch
+with warm model files. Qwen3, double blocks, attention and TAEF2 stayed
+unchanged. We reused the tea prompt and seed 731 above. For seed 5101
+the prompt was “Close portrait of a smiling woman with curly dark hair
+and freckles in a sunlit botanical conservatory, olive linen jacket,
+shallow depth of field.” Rows follow execution order.
+
+| Scene | CPU path | Wall | Denoising | Single blocks | Peak RSS | Mean absolute RGB difference from baseline (0–255) |
+|---|---|---:|---:|---:|---:|---:|
+| Tea | VNNI | 28.20 s | 20.36 s | 10.77 s | 4.55 GiB | 0.20 |
+| Tea | OpenBLAS | 62.09 s | 52.81 s | 41.77 s | 4.54 GiB | — |
+| Portrait | OpenBLAS | 67.14 s | 56.57 s | 44.04 s | 4.54 GiB | — |
+| Portrait | VNNI | 37.08 s | 26.00 s | 14.16 s | 4.55 GiB | 0.93 |
+
+The trial reserved an extra reusable 14.94 MiB alongside the existing
+BLAS workspace. Peak process RSS rose by about 11 MiB. The laptop ran
+on AC without WSL swap I/O. Windows had at least 6,163 MiB available.
+The 40 VNNI calls took 7.10 s for tea and 10.12 s for the portrait
+despite identical dimensions. With only one run per build per scene,
+the exact speedup is uncertain. Both pairs saved about 30 s in the
+single blocks alone. Composition and facial details looked very close
+in these samples, though individual channel differences reached 37
+for tea and 25 for the portrait.
+
+The prototype handles only these two shapes at 1,072 rows. Check
+whether errors accumulate over four Quality steps before integrating
+it. Production code needs CPU feature detection, support for other
+row counts and an OpenBLAS fallback. Scratch sources, logs and images
+are in `~/iris-lite-laptop/cpu-vnni.qPk9Nn`.
 
 ## FP32 matrix operations
 
