@@ -1,5 +1,6 @@
 /* CPU inference with selective CUDA projections and streamed BF16 or INT8 weights. */
 #include "iris_cuda_offload.h"
+#include "iris_cuda_policy.h"
 #ifdef IRIS_CUDA_UNIFIED
 #include "iris_dev.h"
 #endif
@@ -59,7 +60,6 @@ static size_t resident_double_blocks;
 static size_t vae_convolutions;
 static int vae_enabled;
 static int initialized, available;
-static char device_name[256] = "none";
 
 static void free_workspace(void) {
     if (workspace) cudaFree(workspace);
@@ -167,10 +167,8 @@ static void cleanup(void) {
 }
 
 int iris_cuda_offload_available(void) {
-#ifdef IRIS_CUDA_UNIFIED
     iris_cuda_mode_t mode = iris_cuda_mode();
     if (mode == IRIS_CUDA_CPU || mode == IRIS_CUDA_INVALID) return 0;
-#endif
     if (initialized) return available;
     initialized = 1;
     const char *enabled = getenv("IRIS_CUDA_OFFLOAD");
@@ -201,22 +199,14 @@ int iris_cuda_offload_available(void) {
     cudaDeviceProp properties;
     if (cudaGetDevice(&device) != cudaSuccess ||
         cudaGetDeviceProperties(&properties, device) != cudaSuccess) {
-        snprintf(device_name, sizeof(device_name), "none");
-#ifndef IRIS_CUDA_UNIFIED
-        fputs("CUDA offload unavailable, using CPU\n", stderr);
-#else
         if (iris_verbose) fputs("CUDA offload unavailable, using CPU\n", stderr);
-#endif
         cudaGetLastError();
         return 0;
     }
-    snprintf(device_name, sizeof(device_name), "%s", properties.name);
     cudaFuncAttributes attr;
     cudaError_t attr_err = cudaFuncGetAttributes(&attr, vae_im2col);
     if (attr_err != cudaSuccess) {
-#ifdef IRIS_CUDA_UNIFIED
         if (!iris_cuda_use_device(mode, properties.major))
-#endif
             fprintf(stderr, "CUDA offload: %s cannot run this build (%s; rebuild with GPU_ARCH=sm_%d%d)\n",
                     properties.name, cudaGetErrorString(attr_err), properties.major, properties.minor);
         cudaGetLastError();
@@ -253,13 +243,6 @@ int iris_cuda_offload_available(void) {
         fprintf(stderr, "CUDA offload: %s, %zu MiB device workspace limit%s\n",
                 properties.name, workspace_limit / mib, adaptive_workspace ? " (adaptive)" : "");
     return 1;
-}
-
-const char *iris_cuda_offload_device_name(void) {
-#ifdef IRIS_CUDA_UNIFIED
-    if (iris_cuda_mode() == IRIS_CUDA_CPU) return "disabled";
-#endif
-    return device_name;
 }
 
 int iris_cuda_offload_single_chain_available(void) {

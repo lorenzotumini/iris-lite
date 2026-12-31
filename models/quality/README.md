@@ -24,8 +24,10 @@ the packed projections.
 
 Use Linux or WSL with Git, Make, a C compiler, OpenBLAS development
 files, curl and sha256sum. The download script verifies the files.
-For an older NVIDIA GPU with a compatible CUDA toolkit, replace `make blas`
-with [`make cuda-offload`](https://github.com/lorenzotumini/iris-lite#cuda-hybrid-offload).
+For NVIDIA GPUs with a compatible CUDA toolkit, replace `make blas` with
+[`make cuda`](https://github.com/lorenzotumini/iris-lite#cuda-execution-modes).
+Iris Lite selects the execution mode automatically. To force hybrid
+offload, add `--cuda-mode hybrid` to the `./iris` command.
 
 ```bash
 git clone https://github.com/lorenzotumini/iris-lite.git

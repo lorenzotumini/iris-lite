@@ -1,7 +1,7 @@
 /* Real-ESRGAN x2plus. The CPU and hybrid CUDA paths share the RRDBNet graph. */
 #include "iris_upscale.h"
 #include "iris_kernels.h"
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
 #include "iris_cuda_offload.h"
 #endif
 #include <limits.h>
@@ -111,7 +111,7 @@ static int render(const iris_image *im, iris_image *out, const float *weights) {
     static const iris_x2_ops cpu = {cpu_conv, cpu_copy, cpu_add, cpu_expand};
     int width = im->width + (im->width & 1), height = im->height + (im->height & 1);
     int limit = 0;
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     limit = iris_cuda_x2_limit(height, width);
 #endif
     int gpu = limit != 0;
@@ -144,7 +144,7 @@ static int render(const iris_image *im, iris_image *out, const float *weights) {
                     }
                 }
             }
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
             if (gpu) {
                 if (!iris_cuda_x2_tile(buf, weights, h, w)) goto done;
             } else
@@ -160,7 +160,7 @@ static int render(const iris_image *im, iris_image *out, const float *weights) {
     }
     ok = 1;
 done:
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     if (gpu) iris_cuda_offload_trim();
 #endif
     free(buf);

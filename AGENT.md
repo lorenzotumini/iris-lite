@@ -80,13 +80,11 @@ main.c                    - CLI entry point
 The project provides these inference build targets:
 - MPS: Apple Silicon GPU path. The transformers use iris_dev.h
   (iris_dev_metal.m); the text encoder and the VAE use iris_metal.m.
-- CUDA / ROCm: NVIDIA / AMD GPU path (iris_dev.h, implemented by iris_cuda.cu,
-  one source for nvcc and hipcc). All the transformers, the Qwen3 text
-  encoder and the VAE.
+- CUDA / ROCm: NVIDIA / AMD device execution (iris_dev.h, implemented by
+  iris_cuda.cu for nvcc and hipcc). Covers transformers, Qwen3 and the VAE.
+  `make cuda` also includes hybrid offload for FLUX.2. Automatic mode selects
+  it on Pascal (CUDA 12.x). Use `--cuda-mode hybrid` to force it at runtime.
 - BLAS: optimized CPU inference via BLAS/OpenBLAS.
-- CUDA offload: OpenBLAS hybrid build with selective CUDA projections from
-  mapped BF16 weights or an INT8 sidecar, resident FLUX.2 blocks, tiled
-  attention, and VAE decoder convolutions. Uses CUDA 12.x for Pascal.
 - generic: pure C fallback, very slow.
 
 # Development Rules

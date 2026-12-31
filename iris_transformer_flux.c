@@ -219,7 +219,7 @@ typedef struct {
 typedef struct iris_transformer_flux {
     const safetensors_file_t *compact_weights; /* owned by sf_files */
     float *compact_projection_scratch;
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     safetensors_file_t *int8_weights;
 #endif
 #ifdef IRIS_DEV
@@ -828,7 +828,7 @@ void iris_transformer_free_mmap_cache_flux(iris_transformer_flux_t *tf) {
     free_mmap_blocks(tf);
     for (int i = 0; i < tf->num_sf_files; i++)
         safetensors_drop_pages(tf->sf_files[i]);
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     safetensors_drop_pages(tf->int8_weights);
 #endif
 }
@@ -1811,7 +1811,7 @@ static void joint_attention(float *img_out, float *txt_out,
     memcpy(cat_k + txt_seq * hidden, img_k, img_seq * hidden * sizeof(float));
     memcpy(cat_v + txt_seq * hidden, img_v, img_seq * hidden * sizeof(float));
 
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     if (iris_cuda_offload_joint_attention(txt_out, img_out, txt_q, img_q,
                                           cat_k, cat_v, txt_seq, img_seq,
                                           heads, head_dim, scale))
@@ -2256,7 +2256,7 @@ static void swiglu_ffn_bf16(float *out, const float *x,
  * Double-Stream Block (MM-DiT)
  * ======================================================================== */
 
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
 static int read_int8_projection(const iris_transformer_flux_t *tf, const char *name,
                                int in_dim, int weight_rows,
                                const int8_t **packed, const float **scales);
@@ -2322,7 +2322,7 @@ static void double_attention_projection(float *out, const float *x, const float 
         LINEAR_BF16_OR_F32(out, x, f32, bf16, rows, hidden, hidden);
         return;
     }
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     if (iris_cuda_offload_linear_int8_weights(out, x, packed->weights, packed->scales,
                                               rows, hidden, hidden, 0)) return;
 #endif
@@ -2344,7 +2344,7 @@ static void double_block_forward(float *img_hidden, float *txt_hidden,
                                  const float *txt_rope_cos, const float *txt_rope_sin,
                                  int img_seq, int txt_seq,
                                  iris_transformer_flux_t *tf) {
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     if (tf->use_bf16 &&
         double_block_resident(img_hidden, txt_hidden, block, img_mod, txt_mod,
                               img_rope_cos, img_rope_sin, txt_rope_cos, txt_rope_sin,
@@ -3533,7 +3533,7 @@ cleanup:
 }
 #endif /* USE_METAL */
 
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
 static safetensors_file_t *open_int8_weights(const iris_transformer_flux_t *tf,
                                              const char *path) {
     safetensors_file_t *weights = safetensors_open(path);
@@ -3577,7 +3577,7 @@ static int read_int8_projection(const iris_transformer_flux_t *tf, const char *n
                                int in_dim, int weight_rows,
                                const int8_t **packed, const float **scales) {
     const safetensors_file_t *weights = tf->compact_weights;
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     if (!weights) weights = tf->int8_weights;
 #endif
     return safetensors_read_int8(weights, name, in_dim, weight_rows, packed, scales);
@@ -3592,7 +3592,7 @@ static int int8_projection(const iris_transformer_flux_t *tf, const char *name, 
     if (!read_int8_projection(tf, name, in_dim, weight_rows, &packed, &scales)) return 0;
     packed += (size_t)first_row * in_dim;
     scales += first_row;
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     if (iris_cuda_offload_linear_int8(out, x, packed, scales, seq, in_dim, out_dim, qkv_cols, role))
         return 1;
 #else
@@ -3604,7 +3604,7 @@ static int int8_projection(const iris_transformer_flux_t *tf, const char *name, 
     return 1;
 }
 
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
 static int single_block_cuda(iris_transformer_flux_t *tf, const single_block_t *block,
                              float *out, const float *activation,
                              const float *txt_cos, const float *txt_sin,
@@ -3705,7 +3705,7 @@ static void single_block_forward(float *hidden, const single_block_t *block,
     double _t1 = prof_get_time();
     prof_single_adaln += _t1 - _t0;
 
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     float *cuda_out = tf->single_attn_out;
     int resident = single_block_cuda(tf, block, cuda_out, norm, txt_rope_cos, txt_rope_sin,
                                      img_rope_cos, img_rope_sin, seq, img_offset, eps, NULL);
@@ -3724,7 +3724,7 @@ static void single_block_forward(float *hidden, const single_block_t *block,
      */
     float *fused_out = tf->work2;
     int fused_swiglu = 0;
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     fused_swiglu = single_block_int8(tf, block, IRIS_CUDA_INT8_SINGLE_INPUT, fused_out, norm,
                                     seq, h_size, fused_dim, 3 * h_size);
 #endif
@@ -3785,7 +3785,7 @@ static void single_block_forward(float *hidden, const single_block_t *block,
 
     /* Self-attention - use pre-allocated buffer */
     float *attn_out = tf->single_attn_out;
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     if (!iris_cuda_offload_attention(attn_out, q, k, v, seq, heads, head_dim,
                                      1.0f / sqrtf((float)head_dim)))
 #endif
@@ -3856,7 +3856,7 @@ static void single_blocks_forward(float *state, const float *mod,
                                   int seq, int txt_seq, iris_transformer_flux_t *tf,
                                   int with_references) {
     (void)with_references;
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
 #ifdef DEBUG_SINGLE_BLOCK
     if (with_references)
 #endif
@@ -5145,7 +5145,7 @@ error:
 void iris_transformer_free_flux(iris_transformer_flux_t *tf) {
     if (!tf) return;
     free(tf->compact_projection_scratch);
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     if (tf->int8_weights) safetensors_close(tf->int8_weights);
 #endif
 #ifdef IRIS_DEV
@@ -5754,14 +5754,10 @@ iris_transformer_flux_t *iris_transformer_load_safetensors_mmap_flux(const char 
         if (iris_verbose)
             fprintf(stderr, "Using bf16 weights for GPU acceleration (mmap mode)\n");
     }
-#elif defined(USE_CUDA_OFFLOAD)
-#ifdef IRIS_CUDA_UNIFIED
+#elif defined(IRIS_CUDA_UNIFIED)
     /* Map BF16 for both routes. Initialize hybrid CUDA only when needed. */
     tf->cuda_mode_gen = iris_cuda_mode_generation();
     tf->use_bf16 = iris_dev_available() || iris_cuda_offload_available();
-#else
-    tf->use_bf16 = iris_cuda_offload_available();
-#endif
     const char *int8_path = getenv("IRIS_CUDA_INT8_WEIGHTS");
     if (!tf->compact_weights && tf->use_bf16 && int8_path && *int8_path)
         tf->int8_weights = open_int8_weights(tf, int8_path);

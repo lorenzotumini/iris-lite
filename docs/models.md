@@ -182,6 +182,16 @@ for each verification.
 | Quality | `90c742d` | [a9eb4e9](https://huggingface.co/lorenzotumini/iris-lite-quality/tree/a9eb4e9bf1ffb22c522f83605263f44cbdbc62be) | `7fb836cb50b083c216eb1af006cfa31786ef128e36143be8b4e5f427c8e6e048` |
 | Fast | `90c742d` | [6ead901](https://huggingface.co/lorenzotumini/iris-lite-fast/tree/6ead9013219dfa4f773e1bcef08e82c123d0b7ec) | `9c0951ec2e23ea8a722865b6a306eb019ec25aad96d159eb58b16b69f07a0517` |
 
+On 2026-12-31 both model cards switched to the unified CUDA instructions
+and documented the latest download defaults. Only `README.md` and its
+entry in `SHA256SUMS` changed. We fetched both files again at each new
+revision and compared them byte for byte with the prepared files.
+
+| Model | Hugging Face revision | SHA-256 of `SHA256SUMS` |
+|---|---|---|
+| Quality | [42ab10f](https://huggingface.co/lorenzotumini/iris-lite-quality/tree/42ab10f1cf037228a907bccf3aba04365f65ed39) | `0bfb599dd8f3a05bb0b245531becaf09e54ac381fcee4e51e97676196c7b590c` |
+| Fast | [2a81be2](https://huggingface.co/lorenzotumini/iris-lite-fast/tree/2a81be228a75cab0fb220f2e8d77613017367e6b) | `7533e01ed21354f68b524b21d578d575a525ae9519981ab2f30627798c45f5de` |
+
 ### Prepare a release
 
 1. Build from pinned inputs in a clean directory. Confirm all

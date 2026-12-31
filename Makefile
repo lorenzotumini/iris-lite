@@ -22,7 +22,7 @@ LIB = libiris.a
 # Debug build flags
 DEBUG_CFLAGS = -Wall -Wextra -g -O0 -DDEBUG -fsanitize=address
 
-.PHONY: all clean debug lib install info test pngtest help generic blas mps cuda cuda-portable cuda-offload rocm
+.PHONY: all clean debug lib install info test pngtest help generic blas mps cuda cuda-portable rocm
 .NOTPARALLEL: mps
 
 # Default: show available targets
@@ -36,7 +36,6 @@ help:
 	@echo "  make blas     - With BLAS acceleration (~30x faster)"
 	@echo "  make cuda     - NVIDIA GPU (automatic device, streamed or hybrid execution)"
 	@echo "  make cuda-portable - Multi-architecture NVIDIA GPU build (supported consumer SMs)"
-	@echo "  make cuda-offload - Legacy hybrid-only build (OpenBLAS)"
 	@echo "  make rocm     - AMD GPU (ROCm/HIP)"
 ifeq ($(UNAME_S),Darwin)
 ifeq ($(UNAME_M),arm64)
@@ -100,7 +99,7 @@ ROCM_HOME ?= /opt/rocm
 DETECT_OPENBLAS = $(shell (pkg-config --exists openblas 2>/dev/null || printf '#include <cblas.h>\nint main(void){return 0;}\n' | $(CC) -x c - -I/usr/include/openblas -lopenblas -o /dev/null 2>/dev/null) && echo 1)
 DEV_CFLAGS = $(CFLAGS_BASE) -DIRIS_DEV $(if $(filter-out 0,$(OPENBLAS)),-DUSE_BLAS -DUSE_OPENBLAS -I/usr/include/openblas)
 DEV_BLAS_LIBS = $(if $(filter-out 0,$(OPENBLAS)),-lopenblas)
-CUDA_CFLAGS = $(DEV_CFLAGS) -DIRIS_CUDA_UNIFIED -DUSE_CUDA_OFFLOAD -DUSE_CUDA_TAEF2
+CUDA_CFLAGS = $(DEV_CFLAGS) -DIRIS_CUDA_UNIFIED
 CUDA_PORTABLE_FLAGS = $(shell supported="$$($(NVCC) --list-gpu-arch 2>/dev/null)"; \
 	flags=""; last=""; \
 	for sm in 61 75 80 86 89 120; do \
@@ -126,15 +125,7 @@ cuda: clean
 cuda-portable:
 	@$(MAKE) --no-print-directory cuda GPU_ARCH=portable
 
-# Keep the inference pipeline on CPU and offload large projections.
-cuda-offload: clean
-	@$(MAKE) --no-print-directory $(TARGET) $(LIB) DEV_OBJS=iris_cuda_offload.o \
-		CFLAGS="$(CFLAGS_BASE) -DUSE_BLAS -DUSE_OPENBLAS -DUSE_CUDA_OFFLOAD -I/usr/include/openblas" \
-		DEV_CC="$(NVCC) -O3 -arch=$(or $(GPU_ARCH),sm_61) -x cu" \
-		DEV_LDFLAGS="-L$(CUDA_HOME)/lib64 -lcublas -lcudart -lstdc++ -lopenblas"
-	@echo "Built with OpenBLAS and experimental CUDA offload"
-
-iris_cuda_offload.o: iris_cuda_offload.cu iris_cuda_offload.h iris_cuda_taef2.cuh iris_taef2.h iris_upscale.h iris.h
+iris_cuda_offload.o: iris_cuda_offload.cu iris_cuda_offload.h iris_cuda_policy.h iris_dev.h iris_cuda_taef2.cuh iris_taef2.h iris_upscale.h iris.h
 	$(DEV_CC) -c -o $@ $<
 
 rocm: OPENBLAS ?= $(DETECT_OPENBLAS)

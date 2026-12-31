@@ -345,7 +345,7 @@ const char *iris_get_cuda_mode(void);
 /* Query the compiled backend and currently active execution path.
  * Safe to call before loading a model (initializes the backend if needed). */
 typedef struct {
-    const char *backend;    /* Build backend: "cuda", "cuda-offload", "rocm", "mps", "blas", or "cpu" */
+    const char *backend;    /* Build backend: "cuda", "rocm", "mps", "blas", or "cpu" */
     const char *device;     /* Device name (e.g. GPU model), "disabled", or "none" */
     const char *execution;  /* Active execution path: "device", "hybrid", or "cpu" */
     const char *cuda_mode;  /* Requested CUDA mode ("auto", "device", "stream", "hybrid", "cpu") */

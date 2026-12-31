@@ -6,7 +6,7 @@
  */
 
 #include "iris_kernels.h"
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
 #include "iris_cuda_offload.h"
 #endif
 #include <math.h>
@@ -338,7 +338,7 @@ void iris_linear_nobias_bf16(float *y, const float *x, const uint16_t *W_bf16,
     }
 #endif
 
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     if (iris_cuda_offload_linear(y, x, W_bf16, seq_len, in_dim, out_dim)) return;
 #endif
 

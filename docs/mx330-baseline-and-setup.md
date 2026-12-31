@@ -53,7 +53,9 @@ Measured starting 2026-11-29. The laptop runs Windows 11 with:
 On 2026-12-31 we built both targets in a separate WSL2 directory from
 `c4006c8` with CUDA 12.4, driver 582.66 and OpenBLAS 0.3.26. The MX330
 reports compute capability 6.1 and 2,048 MiB VRAM. The unified binary
-used the default automatic selection without a mode override.
+used the default automatic selection without a mode override. The
+hybrid-only target below was retired after this check. On current
+revisions, use `make cuda` and pass `--cuda-mode hybrid` to force it.
 
 ```sh
 make cuda GPU_ARCH=sm_61 OPENBLAS=1
@@ -102,6 +104,11 @@ On AC, median active GPU clocks in the table ranged from 1,695 to
 occasionally moved backwards. Use these runs to check routing, output
 and memory. Small timing differences are inconclusive. Commands,
 logs, PNGs and `validate.py` are in `~/iris-lite-laptop/unified-mx330.aBbjPR`.
+
+After removing the separate target, we repeated the Fast tea scene
+with `IRIS_CUDA_MODE=cpu` in the environment and `--cuda-mode hybrid`
+on the command line. The CLI selected hybrid, used CUDA for Qwen3,
+FLUX.2 and TAEF2, and reproduced the legacy PNG byte for byte.
 
 ## FP32 matrix operations
 
@@ -158,7 +165,7 @@ A Windows UCRT64 GCC syntax check on the generic C sources found three blocking 
 
 ## First WSL offload implementation and full-image baseline
 
-`make cuda-offload` builds the OpenBLAS pipeline with selective CUDA offload. Originally, it offloaded mapped BF16 projections with at least 256 rows and ~2.15B MACs within a 640 MiB default explicit workspace limit and a 32 MiB pinned host staging buffer.
+The historical `make cuda-offload` target built the OpenBLAS pipeline with selective CUDA offload. Originally, it offloaded mapped BF16 projections with at least 256 rows and ~2.15B MACs within a 640 MiB default explicit workspace limit and a 32 MiB pinned host staging buffer. For the current build, see [unified CUDA](#unified-cuda-on-the-mx330).
 
 ```sh
 cuda_root="$HOME/iris-lite-laptop/cuda12-root/usr/local/cuda-12.4"

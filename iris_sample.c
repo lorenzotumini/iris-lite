@@ -20,8 +20,6 @@
 #endif
 #ifdef IRIS_CUDA_UNIFIED
 #include "iris_dev.h"
-#endif
-#ifdef USE_CUDA_OFFLOAD
 #include "iris_cuda_offload.h"
 #endif
 
@@ -299,7 +297,7 @@ static iris_image *decode_step_image(iris_vae_t *vae, const float *latent, int h
     if (iris_dev_available()) iris_cuda_offload_trim();
 #endif
     iris_image *img = iris_vae_decode(vae, latent, 1, h, w);
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     iris_cuda_offload_trim();
 #endif
     return img;

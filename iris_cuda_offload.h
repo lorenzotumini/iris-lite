@@ -8,7 +8,6 @@ extern "C" {
 #endif
 
 int iris_cuda_offload_available(void);
-const char *iris_cuda_offload_device_name(void);
 /* Release automatically enlarged scratch between generations. */
 void iris_cuda_offload_trim(void);
 

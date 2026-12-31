@@ -506,7 +506,7 @@ For a single model, put the same file at `vae/taef2.safetensors` in its
 directory instead. A local file takes precedence over the shared cache.
 Iris never downloads weights during generation.
 
-TAEF2 saves about 5 s per 512×512 reference on the MX330 hybrid build (more
+TAEF2 saves about 5 s per 512×512 reference in hybrid mode on the MX330 (more
 on CPU), but can soften fine textures, distort small lettering in place, or
 compound facial drift across repeated chained edits.
 
@@ -517,9 +517,9 @@ compound facial drift across repeated chained edits.
 - Use `--encoder taef2` or `--decoder taef2` to require the corresponding
   weights and report an error if unavailable.
 
-On `make cuda` and `make cuda-offload`, TAEF2 accelerates both encoding and
-decoding with FP32 CUDA kernels. Both builds can process the largest feature
-maps in strips. They fall back to the CPU if the workspace cannot fit.
+With `make cuda`, TAEF2 accelerates encoding and decoding with FP32 CUDA
+kernels in both device and hybrid modes. It can process large feature maps
+in strips and falls back to the CPU if the workspace cannot fit.
 Set `IRIS_CUDA_VAE=0` to run TAEF2 on the CPU. Z-Image and FLUX.3 retain
 their original VAEs. See the [encoder](docs/encoder-and-vae.md#taef2-encoder-integration)
 and [decoder](docs/encoder-and-vae.md#taef2-integration) checks.
@@ -646,7 +646,7 @@ converted in place on the GPU and INT8 weights expand directly to FP16.
 Set `IRIS_CUDA_FP16=1` to exercise the FP16 device path on newer GPUs. Compact
 checkpoints store weights as INT8 with row scales and expand one matrix at a
 time. Results can differ slightly between BF16, FP16, and FP32 CPU/hybrid runs.
-TAEF2 uses the same FP32 CUDA kernels as the hybrid build and releases its
+TAEF2 uses the same FP32 CUDA kernels as hybrid mode and releases its
 workspace after each call.
 
 For FLUX.2, the one-shot CLI streams distilled Qwen3 layers. Interactive
@@ -665,9 +665,12 @@ Use `-v` to see placement and fallback decisions.
 
 ### CUDA hybrid offload
 
-Use `--cuda-mode hybrid` with `make cuda`. The legacy hybrid-only target
-`make cuda-offload` remains available for compatibility and defaults to
-`GPU_ARCH=sm_61`. Hybrid execution uses CUDA for large projections in the
+Build with `make cuda`. To force hybrid execution, pass `--cuda-mode hybrid`
+or set `IRIS_CUDA_MODE=hybrid`. On the [MX330](docs/mx330-baseline-and-setup.md#unified-cuda-on-the-mx330),
+use CUDA 12.x and `make cuda GPU_ARCH=sm_61`. Automatic mode already selects
+hybrid on this GPU.
+
+Hybrid execution uses CUDA for large projections in the
 FLUX.2 pipeline, eligible transformer attention, TAEF2 encoding and decoding,
 and large original VAE convolutions. Eligible double blocks keep their
 activations on the GPU within each block.
@@ -854,7 +857,7 @@ pip install huggingface_hub && python download_model.py zimage-turbo
 
 ## How Fast Is It?
 
-On a **GeForce MX330 (2 GiB VRAM)** using `make cuda-offload`, four OpenBLAS
+On a **GeForce MX330 (2 GiB VRAM)** using hybrid CUDA, four OpenBLAS
 threads, and TAEF2 at 512×512 (wall time includes prompt encoding, model
 loading, decoding, and PNG output):
 
@@ -1106,7 +1109,7 @@ If you have a terminal supporting the iTerm2 or Kitty terminal graphics protocol
 ## Memory Requirements
 
 Measured figures below are process peak RSS at **512×512** with mmap enabled
-on the MX330 laptop (WSL2, `make cuda-offload`). They exclude the operating
+on the MX330 laptop (WSL2, hybrid CUDA). They exclude the operating
 system, other apps, and GPU memory. Model size on disk and peak RAM are
 different measurements.
 

@@ -13,7 +13,7 @@
 #include "iris_qwen3.h"
 #include "iris_safetensors.h"
 #include "iris_kernels.h"
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
 #include "iris_cuda_offload.h"
 #endif
 #include <stdio.h>
@@ -209,7 +209,7 @@ static void qwen3_linear(float *y, const float *x, const float *W,
 static void qwen3_project(qwen3_model_t *model, float *y, const float *x,
                            const qwen3_projection_t *weight, int rows, int in, int out) {
     if (weight->int8) {
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
         /* Row-wise activation quantization loses Qwen3 outliers. */
         int short_text = model->extraction_mode == QWEN3_EXTRACT_RDM ||
                          (model->extraction_mode == QWEN3_EXTRACT_QUALITY &&
@@ -1197,13 +1197,11 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
 
     int load_on_demand = model->use_mmap && !model->int8_scratch;
     int map_bf16 = 0;
-#ifdef USE_CUDA_OFFLOAD
-    map_bf16 = load_on_demand && iris_cuda_offload_available();
 #ifdef IRIS_CUDA_UNIFIED
+    map_bf16 = load_on_demand && iris_cuda_offload_available();
     if (iris_verbose)
         fprintf(stderr, "Qwen3: %s (%s)\n", iris_cuda_offload_available() ? "hybrid CUDA" : "CPU",
                 model->int8_scratch ? "INT8" : map_bf16 ? "BF16" : "FP32");
-#endif
 #endif
 
     for (int layer_idx = 0; layer_idx <= last_layer; layer_idx++) {
@@ -1296,7 +1294,7 @@ static float *load_tensor(safetensors_file_t **files, int num_files, const char 
     return NULL;
 }
 
-#if defined(USE_METAL) || defined(QWEN3_DEV) || defined(USE_CUDA_OFFLOAD)
+#if defined(USE_METAL) || defined(QWEN3_DEV) || defined(IRIS_CUDA_UNIFIED)
 /* Helper to load bf16 tensor directly (zero-copy from mmap region) */
 static uint16_t *load_tensor_bf16(safetensors_file_t **files, int num_files, const char *name) {
     for (int f = 0; f < num_files; f++) {
@@ -1344,7 +1342,7 @@ static int load_projection(qwen3_model_t *model, const char *name, int map_bf16,
         fprintf(stderr, "Invalid Qwen3 INT8 projection or scales: %s\n", name);
         return 0;
     }
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     if (map_bf16) {
         weight->bf16 = load_tensor_bf16(model->sf_files, model->num_sf_files, name);
         if (weight->bf16) return 1;

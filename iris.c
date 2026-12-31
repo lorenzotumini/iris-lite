@@ -8,7 +8,7 @@
 #include "iris.h"
 #include "iris_sample.h"
 #include "iris_upscale.h"
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
 #include "iris_cuda_offload.h"
 #endif
 #ifdef IRIS_DEV
@@ -328,12 +328,6 @@ void iris_get_backend_info(iris_backend_info *info) {
     info->execution = dev ? "device" : hyb ? "hybrid" : "cpu";
     info->gpu_available = dev || hyb;
     info->compact_available = iris_dev_compact_available();
-#elif defined(USE_CUDA_OFFLOAD)
-    int hyb = iris_cuda_offload_available();
-    info->backend = "cuda-offload";
-    info->device = iris_cuda_offload_device_name();
-    info->execution = hyb ? "hybrid" : "cpu";
-    info->gpu_available = hyb;
 #elif defined(USE_METAL)
 #ifdef IRIS_DEV
     iris_dev_init();
@@ -887,7 +881,7 @@ void iris_set_reference_cache(iris_ctx *ctx, int enable) {
 
 void iris_free(iris_ctx *ctx) {
     if (!ctx) return;
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     iris_cuda_offload_trim();
 #endif
     if (ctx->vae && iris_step_image_vae == ctx->vae) iris_set_step_image_callback(ctx, NULL);
@@ -1079,7 +1073,7 @@ static iris_image *iris_decode_final(iris_ctx *ctx, const float *latent, int h, 
     if (iris_dev_available()) iris_cuda_offload_trim();
 #endif
     iris_image *image = iris_vae_decode(ctx->vae, latent, 1, h, w);
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
     iris_cuda_offload_trim();
 #endif
     return image;

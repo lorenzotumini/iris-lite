@@ -15,7 +15,7 @@
 #include "iris_kernels.h"
 #include "iris_safetensors.h"
 #include "iris_taef2.h"
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
 #include "iris_cuda_offload.h"
 #endif
 #ifdef USE_METAL
@@ -249,7 +249,7 @@ typedef void vae_conv_fn(float *out, const float *in, const float *weight,
                          const float *bias, int batch, int in_ch, int out_ch,
                          int h, int w, int kh, int kw, int stride, int padding);
 
-#ifdef USE_CUDA_OFFLOAD
+#ifdef IRIS_CUDA_UNIFIED
 static void vae_offload_conv2d(float *out, const float *in,
                                const float *weight, const float *bias,
                                int batch, int in_ch, int out_ch, int h, int w,
