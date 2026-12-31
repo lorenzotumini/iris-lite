@@ -6,6 +6,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Unified CUDA on the MX330](#unified-cuda-on-the-mx330)
 - [Fast on the laptop CPU](#fast-on-the-laptop-cpu)
   - [Projection and attention probes](#projection-and-attention-probes)
+  - [CPU thread scheduling](#cpu-thread-scheduling)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -193,9 +194,66 @@ reducing BLAS threads from four to one took the median from 130.5 to
 117.3 ms over five calls each. A single worker with four BLAS threads
 took 213.4 ms. With single-threaded BLAS, relative L2 error against
 the eight-worker, four-thread reference was 1.48 × 10⁻⁷. The tests
-omit the cost of switching threads between
-operations in a real block. Scripts and logs are in
+omit the cost of switching threads between operations in a real block.
+Scripts and logs are in
 `~/iris-lite-laptop/cpu-fast.DBTMSO`.
+
+### CPU thread scheduling
+
+On 2026-12-31 a scratch build at `206fbf6` replayed the first two
+Fast single blocks at 512×512 on the same laptop. We restored the
+same state after all five double blocks for each trial, using the
+saved tea embedding and seed 731. We varied the order across three
+rounds after a warm-up. Times are medians measured with
+`CLOCK_MONOTONIC_RAW`. They include the cost of changing and restoring
+the OpenBLAS thread count around attention. Attention workers process
+independent heads and each worker calls BLAS.
+
+| Projection BLAS threads | Attention BLAS threads | Head workers | Both blocks | Attention within both blocks | Involuntary switches |
+|---:|---:|---:|---:|---:|---:|
+| 4 | 4 | 8 | 3.45 s | 298 ms | 14,078 |
+| 4 | 1 | 4 | 3.42 s | 256 ms | 49 |
+| 4 | 1 | 8 | 3.34 s | 228 ms | 242 |
+| 5 | 1 | 8 | 3.75 s | 264 ms | 371 |
+| 6 | 1 | 8 | 3.61 s | 249 ms | 485 |
+| 7 | 1 | 8 | 3.21 s | 250 ms | 21,694 |
+| 8 | 1 | 8 | 2.82 s | 259 ms | 44,729 |
+| 8 | 8 | 8 | 2.86 s | 461 ms | 134,279 |
+
+Using one BLAS thread inside attention reduced contention with eight
+projection threads. The fastest median still had a wide range
+(2.67–3.88 s). All runs with single-threaded attention BLAS had
+relative L2 error of 5.42 × 10⁻⁸ against the four-thread control
+after two blocks. The other runs matched the control exactly.
+
+We then ran the same fresh-prompt Fast generation as above, twice per
+configuration in reverse order. Both binaries started OpenBLAS with
+four threads. The control kept four throughout. The trial used eight
+for single-block projections and one inside each of the eight attention
+workers for both single and double blocks. Text encoding, double-block
+projections and TAEF2 stayed at four. We warmed both model files before
+each run.
+
+| Run order | Wall | Double blocks | Single blocks | Median Windows CPU | Involuntary switches |
+|---|---:|---:|---:|---:|---:|
+| Control | 54.70 s | 7.87 s | 35.89 s | 56% | 2,962 |
+| Trial | 57.39 s | 10.35 s | 37.09 s | 99% | 406,752 |
+| Trial | 64.62 s | 11.04 s | 43.54 s | 98.5% | 557,463 |
+| Control | 66.53 s | 12.18 s | 42.77 s | 56% | 3,868 |
+
+All four PNGs matched each other byte for byte. Compared with the
+earlier CPU baseline, 26 pixels differed by at most one channel level,
+including on the unmodified binary. Peak process RSS stayed around
+4.54 GiB. The laptop ran on AC without WSL swap I/O and Windows had
+at least 6,178 MiB available. CPU usage includes other processes.
+
+The trial lost 2.69 s in the first pair and won 1.91 s in the second.
+Its 20 single blocks were slower in both pairs, despite the faster
+two-block replay. Host load and possible thermal drift limit timing
+precision. Keep four BLAS threads as the laptop baseline and leave
+the engine unchanged. The trial nearly saturated the CPU without a
+repeatable end-to-end benefit. Scratch sources, timings and images
+are in `~/iris-lite-laptop/cpu-schedule.10F3fv`.
 
 ## FP32 matrix operations
 
