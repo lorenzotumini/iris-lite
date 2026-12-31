@@ -8,6 +8,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
   - [Projection and attention probes](#projection-and-attention-probes)
   - [CPU thread scheduling](#cpu-thread-scheduling)
   - [AVX-512 VNNI projections](#avx-512-vnni-projections)
+- [Four-step Quality on the laptop CPU](#four-step-quality-on-the-laptop-cpu)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -317,11 +318,58 @@ single blocks alone. Composition and facial details looked very close
 in these samples, though individual channel differences reached 37
 for tea and 25 for the portrait.
 
-The prototype handles only these two shapes at 1,072 rows. Check
-whether errors accumulate over four Quality steps before integrating
-it. Production code needs CPU feature detection, support for other
-row counts and an OpenBLAS fallback. Scratch sources, logs and images
-are in `~/iris-lite-laptop/cpu-vnni.qPk9Nn`.
+The original prototype handled only these two shapes at 1,072 rows.
+The local Fast images survived cleanup in `misc/cpu-vnni-qPk9Nn`.
+
+## Four-step Quality on the laptop CPU
+
+We rebuilt the group-of-64 VNNI prototype against `0512e4b` after
+the original scratch directory was removed. The new wrapper accepts
+multiples of eight rows for the same two single-block matrices.
+We checked 1,024 outputs at each input width (3,072 and 12,288)
+against scalar grouped dot products, including a zero activation group.
+
+We reused the 512×512 portrait above with seed 5101. Quality padded the
+43 prompt tokens to 128 rows, giving 1,152 rows with the image tokens.
+Both runs used four OpenBLAS threads, fresh text encoding, warm model
+files and TAEF2. Only the trial used four OpenMP workers for the two
+INT8 projections. Both builds saved the 131,072 FP32 latent values
+immediately after each Euler update. Each run continued from its own
+latent so the comparison includes drift from earlier steps.
+
+| CPU path | Wall | Denoising | Double blocks | Single blocks | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| OpenBLAS | 191.23 s | 181.29 s | 38.67 s | 142.35 s | 4.583 GiB |
+| VNNI | 99.15 s | 89.05 s | 39.26 s | 49.51 s | 4.596 GiB |
+
+The two projection timers fell from 127.49 to 31.90 s combined.
+The trial made 160 VNNI calls and spent 0.33 s quantizing activations
+in total. It reserved 15.94 MiB of extra scratch and peak process RSS
+rose by 12.8 MiB. Double blocks now account for 44% of denoising time.
+
+| After step | Relative L2 difference from OpenBLAS | Latent RMSE |
+|---:|---:|---:|
+| 1 | 0.050% | 0.00048 |
+| 2 | 0.169% | 0.00156 |
+| 3 | 0.753% | 0.00635 |
+| 4 | 4.438% | 0.04636 |
+
+The final Euler update spans about 0.717 of the schedule. The larger
+final difference reflects both the step size and the different inputs
+to each step. After decoding, the mean absolute RGB difference was
+0.84 out of 255. At least 99% of channel values differed by six levels
+or less. All 227 pixels with a channel difference above 50 were along
+the jacket opening. The largest difference was 171. The smile, eyes
+and freckles looked very similar.
+
+We ran one pair on AC in the order shown. WSL recorded no swap I/O
+during either Quality run. Windows samples showed at least 7,293 MiB
+available and median CPU use of 60% and 62% respectively. Monitoring
+started seven seconds into the baseline. This portrait supports a
+substantial speedup with little visible change, but cannot establish
+fidelity across prompts. A separate one-step Fast run reproduced the
+archived VNNI portrait PNG byte for byte. The local scripts, kernel,
+logs and images are in `misc/cpu-quality-mvJX1F` (ignored by Git).
 
 ## FP32 matrix operations
 
