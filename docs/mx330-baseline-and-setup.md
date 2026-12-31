@@ -9,6 +9,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
   - [CPU thread scheduling](#cpu-thread-scheduling)
   - [AVX-512 VNNI projections](#avx-512-vnni-projections)
 - [Four-step Quality on the laptop CPU](#four-step-quality-on-the-laptop-cpu)
+- [oneDNN and custom VNNI projections](#onednn-and-custom-vnni-projections)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -370,6 +371,48 @@ substantial speedup with little visible change, but cannot establish
 fidelity across prompts. A separate one-step Fast run reproduced the
 archived VNNI portrait PNG byte for byte. The local scripts, kernel,
 logs and images are in `misc/cpu-quality-mvJX1F` (ignored by Git).
+
+## oneDNN and custom VNNI projections
+
+On 2026-12-31 we compared the custom AVX-512 VNNI prototype with
+oneDNN 3.15.0 (conda-forge OpenMP build) on the i7-1065G7. We extracted
+the library in a WSL scratch directory. The engine has no oneDNN
+dependency. We captured the first Fast single block's weights and
+FP32 inputs to both projections during the portrait run with seed 5101
+at 512×512. Each call processed 1,072 rows.
+
+Both implementations used four threads, one activation scale per token
+per group of 64 input channels and one weight scale per output channel.
+The custom kernel biases activation bytes by 128 and corrects each
+integer sum. oneDNN accepted signed INT8 activations with source scale
+mask 3, groups `{1, 64}`, weight scale mask 2, transposed weights
+(`ba`) and FP32 output. Its verbose log confirmed
+`brg_matmul:avx512_core_vnni` on both shapes.
+
+| Projection | Custom median | oneDNN median | Custom time reduction | Custom wins | Relative L2 between kernels |
+|---|---:|---:|---:|---:|---:|
+| Fused input, 3,072 → 27,648 | 263.0 ms | 320.9 ms | 18.1% | 20/20 | 4.65 × 10⁻⁷ |
+| Output, 12,288 → 3,072 | 160.0 ms | 197.7 ms | 19.1% | 19/20 | 1.02 × 10⁻⁶ |
+
+We warmed each implementation and alternated call order for ten pairs
+per shape. A second sweep reversed the shape order and starting kernel.
+Medians include activation quantization, packing and rescaling. They
+exclude allocation, primitive creation, warm-up and output checks.
+oneDNN requested 5.42 and 3.23 MiB of scratch respectively in addition
+to the quantized inputs and scales. Both kernels differed from OpenBLAS
+FP32 by 0.572% and 0.592% relative L2 on the two projections.
+Both sweeps ran on AC with no WSL swap I/O. During the second sweep
+Windows had over 11 GiB available. Absolute times varied with load.
+
+Limiting oneDNN to AVX2 with `ONEDNN_MAX_CPU_ISA=AVX2` selected its
+reference implementation for both descriptors. We skipped timing that
+fallback. This checks dispatch for this recipe on this build. Actual
+AVX2 hardware and alternative layouts still need separate tests.
+
+Keep the custom kernel as the first integration candidate. The oneDNN
+path reproduced the numerical behavior but took longer on this CPU.
+These are projection measurements only. The local harness and logs are
+in `misc/cpu-onednn-kxvV06` (ignored by Git).
 
 ## FP32 matrix operations
 

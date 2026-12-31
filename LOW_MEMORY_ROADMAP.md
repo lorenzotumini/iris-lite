@@ -59,9 +59,12 @@ The editing column applies to ordinary Klein; Fast is text-to-image only and sha
 
 ## Current baseline snapshot (512×512, compact INT8, TAEF2)
 
-| Hardware | Mode (`auto`) | Quality (4 steps) | Fast (1 step) | Peak RSS | Peak VRAM | Details |
+The laptop rows show single-process runs with fresh prompts, warm model files and PNG output. The desktop rows give first and repeat medians within a process, excluding PNG output. Use these as examples of shipped paths. Host load affected the laptop timings.
+
+| Hardware | Build / automatic mode | Quality (4 steps) | Fast (1 step) | Peak RSS | Peak VRAM | Details |
 |---|---|---:|---:|---:|---:|---|
-| **MX330 2 GiB** (WSL2, 4 BLAS thr) | Hybrid (FP32/INT8) | 23.2–35.0 s (fresh) | 11.24 s (fresh) | ~4.15–4.20 GiB | 345–439 MiB | [MX330 baseline](docs/mx330-baseline-and-setup.md) |
+| **i7-1065G7** (WSL2, 4 BLAS threads) | CPU OpenBLAS (FP32) | 191.23 s | 62.09–67.14 s | 4.54–4.58 GiB | — | [Quality](docs/mx330-baseline-and-setup.md#four-step-quality-on-the-laptop-cpu) · [Fast](docs/mx330-baseline-and-setup.md#avx-512-vnni-projections) |
+| **MX330 2 GiB** (WSL2, 4 BLAS threads) | Hybrid (FP32/INT8) | 31.87 s | 10.46 s | 4.16 GiB | 345–363 MiB | [Unified CUDA](docs/mx330-baseline-and-setup.md#unified-cuda-on-the-mx330) |
 | **RTX 3070 Ti 8 GiB** (Linux) | Device BF16 (resident) | 2.43 / 1.57 s (1st/rpt) | 1.73 / 0.83 s | ~4.80 GiB | ~4.55–4.57 GiB | [Desktop CUDA](docs/desktop-cuda.md#compact-models-on-desktop-cuda) |
 | **RTX 5060 Ti 16 GiB** (Linux) | Device BF16 (resident) | 2.29 / 1.41 s (1st/rpt) | 1.64 / 0.73 s | ~4.80 GiB | ~7.11–7.13 GiB | [Desktop CUDA](docs/desktop-cuda.md#compact-models-on-desktop-cuda) |
 
@@ -69,11 +72,9 @@ The editing column applies to ordinary Klein; Fast is text-to-image only and sha
 
 | Target | Primary speed limit | Primary memory / usability limit | Where time goes (512×512, compact INT8, TAEF2) |
 | --- | --- | --- | --- |
-| **CPU-only** (i7-1065G7, 4 BLAS thr) | **FP32 `cblas_sgemm` & unpacking** — after AVX-512 VNNI on single-block projections (127.49 → 31.90 s, 4-step Quality), double blocks take **44% of denoising** (39.26 / 89.05 s) | **Host RAM (~4.55–4.60 GiB RSS)**; VNNI prototype adds only ~11–13 MiB RSS | 4-step Quality w/ VNNI: 99.15 s wall = **39.3 s double blocks** + **31.9 s single VNNI proj** + **17.6 s single attn/SwiGLU/AdaLN** + **~10 s Qwen3/TAEF2**. Fast w/ VNNI: 28.2–37.1 s wall (**~7.8–11 s** outside denoising). |
-| **MX330 2 GiB** (hybrid CUDA, WSL2) | **GPU compute** — GEMMs and tiled FP32 attention saturate the small Pascal chip; earlier profiles showed ~24 s GEMMs (pre-layout tuning) and 7.82 s attention (pre-Q/K packing) | **Host RAM (~4.15–4.50 GiB RSS)** sets minimum laptop specs; denoising sets the peak. **VRAM** stays under ~440 MiB (512×512 txt2img) and ~777–853 MiB (2-ref edits), rising at larger resolutions | Quality 4-step txt2img: 23.2–35.0 s fresh (adaptive 128/256/512 text rows). Fast 1-step: 11.24 s fresh. PCIe upload cost is largely hidden by overlapped INT8 panels and chaining. |
+| **CPU-only** (i7-1065G7) | FP32 matrix multiplication dominates the two single-block projections | Host RAM and temporary weight tiles | The [VNNI prototype](docs/mx330-baseline-and-setup.md#four-step-quality-on-the-laptop-cpu) accelerated those projections. Double blocks then took 44% of Quality denoising. |
+| **MX330 2 GiB** (hybrid CUDA, WSL2) | Matrix multiplication and tiled FP32 attention | Mapped weights contribute to peak RSS. Larger images and [multiple references](docs/encoder-and-vae.md#portrait-and-multi-reference-coverage) need more VRAM. | Chaining and overlapped INT8 uploads reduce transfer overhead. [Block profiles](docs/block-residency-and-chaining.md) |
 | **Desktop CUDA 8–16 GiB** (device BF16) | **Resident: launch/decode overhead & GPU compute** (repeat 512×512 runs take 0.73–1.57 s). **Constrained/streaming: PCIe weight uploads** when blocks don't fit in VRAM | **VRAM** — full resident compact INT8 uses ~4.55–4.57 GiB on 8 GiB and ~7.11–7.13 GiB on 16 GiB; Z-Image 6B and FLUX.3 still lack partial residency / 2-slot streaming | First run pays upload + CUDA/workspace setup (~0.9 s above repeat on both 3070 Ti and 5060 Ti). Under tight VRAM, decoder-aware reserves and OOM eviction retries keep runs alive. |
-
-Key takeaway: each tier hits a different wall. On **CPU-only**, the AVX-512 VNNI prototype shifted the bottleneck out of single-block projections and straight into the remaining INT8 layers still expanding to FP32 (double blocks and Qwen3), plus non-projection work inside single blocks. On the **MX330**, layout tuning and overlapped uploads already absorbed most PCIe transfer overhead, leaving raw Pascal compute as the speed limit and host RAM as the low-end laptop barrier. On **desktop CUDA**, resident 512×512 runs are fast enough that first-run setup and missing partial residency on Z-Image/FLUX.3 matter more than FLUX.2 kernel micro-tuning.
 
 ## Status
 
@@ -102,7 +103,7 @@ Key takeaway: each tier hits a different wall. On **CPU-only**, the AVX-512 VNNI
 
 - **Upscaling & Fast resolution:** Keep current `x2plus` overlap (max 1/255 diff at tile joins) and keep Fast default at 512×512 (`384` lost separation, `768` kept geometry errors). `GFPGAN` remains experimental. [Logs](docs/mx330-baseline-and-setup.md#checking-x2plus-tile-joins)
 - **Reference sizing & high-res presets:** Keep standard 720 reference limit (full 1024 nearly doubled runtime). On rectangular 1024×768, `Refined` repaired lettering vs. `Balanced` while saving ~20 s over `Native`. [Ref](docs/mx330-baseline-and-setup.md#station-lettering-at-step-two) · [Presets](docs/mx330-baseline-and-setup.md#rectangular-1024768-preset-comparison)
-- **CPU TAEF2:** Keep as default outside hybrid CUDA (`3.5×` faster encode, `4.7×` faster decode, half RSS vs. original VAE). [Log](docs/encoder-and-vae.md#taef2-on-cpu-openblas)
+- **TAEF2:** Use by default when installed. Both CUDA modes can accelerate it. [CPU measurements](docs/encoder-and-vae.md#taef2-on-cpu-openblas) · [Device CUDA](docs/desktop-cuda.md#compact-models-on-desktop-cuda) · [Hybrid CUDA](docs/mx330-baseline-and-setup.md#unified-cuda-on-the-mx330)
 
 ## Roadmap
 
@@ -110,7 +111,17 @@ Key takeaway: each tier hits a different wall. On **CPU-only**, the AVX-512 VNNI
 
 1. **Port partial residency & 2-slot streaming to Z-Image 6B and FLUX.3:** Replace all-or-nothing `iris_dev_weights_fit()` in `iris_transformer_zimage.c` and `iris_transformer_flux3.c` using the FLUX.2 budget and `iris_dev_stage_*` overlap pattern.
 2. **Desktop GUI integration:** Expose the [progressive finish choice](README.md#choose-a-finish-after-the-preview) and clean predicted previews, keep cached prompt embeddings separate for Quality and Fast, add a mid-generation cancel hook, and serialize inference on one worker thread (progress callbacks and `iris_get_error()` are process-global).
-3. **Broaden non-CUDA & hardware validation:** Benchmark physical `SM 7.5` (Turing) and 4 GiB GPUs; establish shared-memory laptop CPU baselines and evaluate Vulkan / OpenVINO (or NPU) prototypes; validate ROCm, Metal, and full-checkpoint FLUX.3 when hardware/weights are available.
+3. **Portable CPU inference.** Integrate native INT8 projections for compact FLUX.2 with automatic CPU detection and a portable fallback. See the [CPU plan](#portable-cpu-inference).
+4. **Broaden hardware validation.** Benchmark physical `SM 7.5` (Turing) and 4 GiB GPUs. Evaluate integrated GPUs with Vulkan or OpenVINO and investigate NPU support where available. Validate ROCm, Metal and full-checkpoint FLUX.3 as hardware and weights become available.
+
+### Portable CPU inference
+
+The shipped [CPU kernel](iris_kernels.c) expands compact INT8 weights in tiles and multiplies in FP32. The [Fast](docs/mx330-baseline-and-setup.md#avx-512-vnni-projections) and [Quality](docs/mx330-baseline-and-setup.md#four-step-quality-on-the-laptop-cpu) prototypes also quantize activations temporarily in groups of 64. This changes rounding and can change the image. Keep the existing checkpoints and sampling code.
+
+1. **Start with the two single-block projections.** Share activation quantization, scratch allocation and thread management across CPU implementations. Isolate instruction-specific packing and dot products. The [oneDNN comparison](docs/mx330-baseline-and-setup.md#onednn-and-custom-vnni-projections) supports keeping the custom AVX-512 VNNI kernel without adding a runtime dependency.
+2. **Dispatch safely.** Build distributable binaries for a conservative CPU baseline. Isolate specialized instructions from baseline code instead of using global `-march=native`. Check CPU and OS support at runtime. Keep the current BLAS or generic C path for unsupported CPUs, shapes or insufficient scratch space.
+3. **Validate before expanding.** Test fallback execution, partial tiles, different text lengths, resolutions and edits. Compare image fidelity, elapsed time and peak RAM on Fast and Quality. Then measure double-block projections and Qwen3 separately.
+4. **Extend coverage as hardware becomes available.** Evaluate 256-bit AVX-VNNI, AVX2 and Arm NEON dot products independently. Require a measured benefit over the local BLAS implementation before enabling each path.
 
 ### Research backlog
 
