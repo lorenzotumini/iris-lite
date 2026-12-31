@@ -3,6 +3,7 @@
 This document records the laptop test environment, standalone microbenchmarks, native Windows vs. WSL2 copy measurements, and baseline full-image profiles on the 2 GiB GeForce MX330.
 
 - [Hardware and software environment](#hardware-and-software-environment)
+- [Unified CUDA on the MX330](#unified-cuda-on-the-mx330)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -46,6 +47,61 @@ Measured starting 2026-11-29. The laptop runs Windows 11 with:
 - **NVIDIA Driver / CUDA:** Native driver 582.66, CUDA toolkit 12.4
 
 ---
+
+## Unified CUDA on the MX330
+
+On 2026-12-31 we built both targets in a separate WSL2 directory from
+`c4006c8` with CUDA 12.4, driver 582.66 and OpenBLAS 0.3.26. The MX330
+reports compute capability 6.1 and 2,048 MiB VRAM. The unified binary
+used the default automatic selection without a mode override.
+
+```sh
+make cuda GPU_ARCH=sm_61 OPENBLAS=1
+cp iris ../cuda
+make cuda-offload GPU_ARCH=sm_61 OPENBLAS=1
+cp iris ../cuda-offload
+```
+
+Each invocation used a fresh process, `-v --blas-threads 4 -W 512 -H 512`,
+default TAEF2 and a fresh prompt. The three checks reused earlier inputs
+so that we could also compare the PNGs against archived results.
+
+- Fast, one step, 48 text rows. [Tea set](#rdm-prompt-and-resolution-checks), seed 731.
+- Quality, four steps, 128 rows. [Conservatory portrait](encoder-and-vae.md#portrait-and-multi-reference-coverage), seed 5101.
+- Quality edit, four steps, 128 rows. [Mint pot and cloth](encoder-and-vae.md#edit-fidelity-and-multi-reference-validation), seed 2403 with `herbs.png`.
+
+The table gives wall time from process start through PNG output, peak
+process RSS and system-wide VRAM sampled every 200 ms. Each row uses
+one pair with both sets of weights in the WSL file cache. The first
+value in each pair is `make cuda-offload`, the second is `make cuda`.
+
+| Workload | Wall (s) | RSS (GiB) | Peak VRAM, both | CUDA workspace, both |
+|---|---:|---:|---:|---:|
+| Fast | 10.71 / 10.46 | 4.155 / 4.157 | 345 MiB | 297.8 MiB |
+| Quality | 31.14 / 31.87 | 4.163 / 4.164 | 363 MiB | 314.0 MiB |
+| Quality edit | 44.60 / 45.72 | 4.204 / 4.206 | 569 MiB | 521.0 MiB |
+
+All ten PNGs matched the corresponding archived images byte for byte.
+Automatic mode selected hybrid INT8 for both Qwen3 and FLUX.2. The two
+builds reported identical CUDA counters, including five resident double
+blocks, a chain of 20 single blocks, 25 tiled attention calls with
+head-major Q/K and 55 INT8 projections with overlapped uploads and
+panel GEMMs per step. TAEF2 ran on CUDA for all decodes and the edit
+encode. `make test-cuda-policy` also passed.
+
+The first Fast pair (11.03 / 12.40 s) had a clock adjustment. The
+first Quality pair (32.05 / 50.95 s) started with automatic mode and
+only 825,493 of 994,734 transformer pages resident. Its first step
+took 22.73 s and WSL swapped out 69 pages. We repeated both pairs in
+reverse order, releasing the other model's transformer from the file
+cache before switching models. The reported pairs had no WSL swap I/O.
+
+On AC, median active GPU clocks in the table ranged from 1,695 to
+1,708 MHz and peak temperature reached 74 °C. Windows had at least
+4,048 MiB available but CPU usage reached 100% and WSL timestamps
+occasionally moved backwards. Use these runs to check routing, output
+and memory. Small timing differences are inconclusive. Commands,
+logs, PNGs and `validate.py` are in `~/iris-lite-laptop/unified-mx330.aBbjPR`.
 
 ## FP32 matrix operations
 

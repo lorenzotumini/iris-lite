@@ -69,7 +69,7 @@ for the chronological timeline, see [BENCHMARKS.md](BENCHMARKS.md).
 
 1. **Desktop INT8 CUDA — complete on the two test cards.** [Quality and Fast checks](#compact-models-on-desktop-cuda) cover GPU TAEF2, high resolutions, repeated prompts, original VAE eviction and constrained VRAM. The exit criteria were checked outputs and first/repeat time, RAM and VRAM measurements on 8 and 16 GiB. Revisit tuning when a real workload shows a bottleneck or regression.
 2. **BF16 desktop comparison — complete for distilled Klein 4B.** [Original VAE measurements](#bf16-on-desktop-cuda) show faster partial residency on 8 GiB and similar resident performance on 16 GiB. Keep 512 text rows by default. Adaptive padding changes the image and remains opt-in.
-3. **Unified CUDA — desktop checks complete.** [Matched runs](#unified-cuda-selection) cover both desktop GPUs, constrained memory, changing resolutions and allocation failures. At the next MX330 release checkpoint, build for SM 6.1 with the laptop's CUDA 12 toolkit. Compare automatic mode with the existing hybrid-only build on Quality, Fast and a reference edit before retiring `make cuda-offload`.
+3. **Unified CUDA — desktop and MX330 checks complete.** [Desktop runs](#unified-cuda-selection) cover both GPUs, constrained memory, changing resolutions and allocation failures. On the [2 GiB MX330](docs/mx330-baseline-and-setup.md#unified-cuda-on-the-mx330), CUDA 12.4 automatic mode selected hybrid for Quality, Fast and a Quality edit. All three matched the hybrid-only build byte for byte with the same sampled peak VRAM. Prefer `make cuda GPU_ARCH=sm_61` on this laptop. The separate `make cuda-offload` target remains available for compatibility.
 4. **Volta/Turing FP16 device backend & portable multi-arch builds — complete on desktop `compute_75` checks.** Hybrid offload optimizations (`transposed_*`, `int8_panels`, `long_attention`, `pack_attention_qk` in `iris_cuda_offload.cu`) are enabled for all `SM 6.0+` GPUs and arbitrary head counts; `make cuda-portable` builds multi-arch `-gencode` binaries across all supported consumer SMs; and `SM 7.x` GPUs now run the full device backend (`iris_cuda.cu`) in IEEE FP16 (`CUDA_R_16F` + `CUBLAS_COMPUTE_32F`) with in-place BF16→FP16 conversion and direct INT8→FP16 expansion (verified via `GPU_ARCH=compute_75` + `IRIS_CUDA_FP16=1`). Physical Turing (SM 7.5) hardware timing remains to be benchmarked when available.
 5. **Next — partial residency & 2-slot streaming for Z-Image and FLUX.3.** Both `iris_transformer_zimage.c` and `iris_transformer_flux3.c` still use all-or-nothing `iris_dev_weights_fit()`. Port the FLUX.2 partial-residency budget and event-ordered `iris_dev_stage_*` 2-slot overlap to both models to make Z-Image 6B and FLUX.3 practical on 6–8 GiB GPUs.
 6. **Next — broaden non-CUDA hardware coverage.** Establish CPU results on the shared-memory laptop. Profile its integrated GPU with a small Vulkan or OpenVINO prototype and assess NPU support if available. Prioritize repeatable end-to-end improvements across common hardware. Validate the existing ROCm and Metal targets as machines become available.
@@ -309,8 +309,8 @@ hybrid-denoiser run.
 selection with a failed device upload. Both paths must complete all 80
 single blocks through hybrid CUDA with identical pixels. With no visible
 GPU, a 64×64 Fast run with saved embeddings matched forced CPU output.
-The SM 7.5 compilation check and the simulated budgets do not validate
-the physical MX330.
+The [physical MX330 comparison](docs/mx330-baseline-and-setup.md#unified-cuda-on-the-mx330)
+separately validates automatic hybrid selection on Pascal.
 
 ### CUDA streaming and prompt reuse
 
