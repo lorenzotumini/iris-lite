@@ -44,6 +44,7 @@ static double prof_single_swiglu = 0;
 static double prof_single_proj_matmul = 0;
 static double prof_single_gated_add = 0;
 static double prof_single_cuda = 0;
+static int prof_single_vnni_calls = 0;
 
 static double prof_get_time(void) {
     struct timeval tv;
@@ -57,6 +58,8 @@ void iris_print_blas_profile(void) {
                    prof_single_proj_matmul + prof_single_gated_add + prof_single_cuda;
     if (total < 1.0) return;
     fprintf(stderr, "\nSingle block breakdown (cumulative):\n");
+    if (prof_single_vnni_calls)
+        fprintf(stderr, "  CPU AVX-512 VNNI: %d grouped INT8 projections\n", prof_single_vnni_calls);
     if (prof_single_cuda > 0)
         fprintf(stderr, "  CUDA block:   %7.1fms (%4.1f%%)\n", prof_single_cuda, 100*prof_single_cuda/total);
     fprintf(stderr, "  AdaLN+mod:     %7.1fms (%4.1f%%)\n", prof_single_adaln, 100*prof_single_adaln/total);
@@ -74,6 +77,7 @@ void iris_reset_blas_profile(void) {
     prof_single_adaln = prof_single_fused_matmul = prof_single_split = 0;
     prof_single_qknorm_rope = prof_single_attention = prof_single_swiglu = 0;
     prof_single_proj_matmul = prof_single_gated_add = prof_single_cuda = 0;
+    prof_single_vnni_calls = 0;
 }
 
 /* Helper to get current time in ms (wall-clock) */
@@ -219,6 +223,7 @@ typedef struct {
 typedef struct iris_transformer_flux {
     const safetensors_file_t *compact_weights; /* owned by sf_files */
     float *compact_projection_scratch;
+    size_t compact_projection_bytes;
 #ifdef IRIS_CUDA_UNIFIED
     safetensors_file_t *int8_weights;
 #endif
@@ -3595,10 +3600,19 @@ static int int8_projection(const iris_transformer_flux_t *tf, const char *name, 
 #ifdef IRIS_CUDA_UNIFIED
     if (iris_cuda_offload_linear_int8(out, x, packed, scales, seq, in_dim, out_dim, qkv_cols, role))
         return 1;
-#else
-    (void)role;
 #endif
     if (!tf->compact_weights || qkv_cols) return 0;
+
+    /* Keep double blocks and any individual hybrid CUDA fallbacks at FP32. */
+    if ((role == IRIS_CUDA_INT8_SINGLE_INPUT || role == IRIS_CUDA_INT8_SINGLE_OUTPUT)
+#ifdef IRIS_CUDA_UNIFIED
+        && !iris_cuda_offload_available()
+#endif
+        && iris_linear_int8_grouped_cpu(out, x, packed, scales, seq, in_dim, out_dim,
+                                        tf->compact_projection_scratch, tf->compact_projection_bytes)) {
+        prof_single_vnni_calls++;
+        return 1;
+    }
 
     iris_linear_int8_cpu(out, x, packed, scales, seq, in_dim, out_dim, tf->compact_projection_scratch);
     return 1;
@@ -5436,7 +5450,8 @@ static int init_compact_weights(iris_transformer_flux_t *tf) {
             if (!validate_compact_projection(tf, name, mlp, h)) return 0;
         }
     }
-    tf->compact_projection_scratch = malloc((size_t)IRIS_INT8_TILE_ROWS * (h + mlp) * sizeof(float));
+    tf->compact_projection_bytes = (size_t)IRIS_INT8_TILE_ROWS * (h + mlp) * sizeof(float);
+    tf->compact_projection_scratch = malloc(tf->compact_projection_bytes);
     if (!tf->compact_projection_scratch) {
         fprintf(stderr, "Could not allocate compact INT8 projection workspace\n");
         return 0;

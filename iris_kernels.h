@@ -88,6 +88,13 @@ enum { IRIS_INT8_TILE_ROWS = 256 };
 void iris_linear_int8_cpu(float *out, const float *x, const int8_t *packed,
                           const float *scales, int seq, int in_dim, int out_dim, float *tile);
 
+/* Optional activation quantization. Returns zero without touching output
+ * when unavailable or when the supplied byte workspace is too small. */
+int iris_cpu_vnni_available(void);
+int iris_linear_int8_grouped_cpu(float *out, const float *x, const int8_t *weights,
+                                 const float *scales, int rows, int in_dim, int out_dim,
+                                 void *scratch, size_t scratch_bytes);
+
 /* ========================================================================
  * GPU Batch Operations
  * These functions allow batching multiple GPU operations to reduce sync overhead.

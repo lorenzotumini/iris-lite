@@ -3,7 +3,8 @@
 # Makefile
 
 CC = gcc
-CFLAGS_BASE = -Wall -Wextra -O3 -march=native -ffast-math
+CPU_ARCH_FLAGS ?= -march=native
+CFLAGS_BASE = -Wall -Wextra -O3 $(CPU_ARCH_FLAGS) -ffast-math
 LDFLAGS = -lm
 
 # Platform detection
@@ -11,7 +12,7 @@ UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
 # Source files
-SRCS = iris.c iris_kernels.c iris_tokenizer.c iris_vae.c iris_taef2.c iris_transformer_flux.c iris_transformer_zimage.c iris_transformer_flux3.c iris_sample.c iris_image.c iris_upscale.c jpeg.c iris_safetensors.c iris_qwen3.c iris_qwen3_tokenizer.c terminals.c
+SRCS = iris.c iris_kernels.c iris_cpu_int8.c iris_tokenizer.c iris_vae.c iris_taef2.c iris_transformer_flux.c iris_transformer_zimage.c iris_transformer_flux3.c iris_sample.c iris_image.c iris_upscale.c jpeg.c iris_safetensors.c iris_qwen3.c iris_qwen3_tokenizer.c terminals.c
 OBJS = $(SRCS:.c=.o)
 CLI_SRCS = iris_cli.c linenoise.c embcache.c
 CLI_OBJS = $(CLI_SRCS:.c=.o)
@@ -22,7 +23,7 @@ LIB = libiris.a
 # Debug build flags
 DEBUG_CFLAGS = -Wall -Wextra -g -O0 -DDEBUG -fsanitize=address
 
-.PHONY: all clean debug lib install info test pngtest help generic blas mps cuda cuda-portable rocm
+.PHONY: all clean debug lib install info test pngtest help generic blas blas-portable mps cuda cuda-portable rocm
 .NOTPARALLEL: mps
 
 # Default: show available targets
@@ -34,6 +35,7 @@ help:
 	@echo "Choose a backend:"
 	@echo "  make generic  - Pure C, no dependencies (slow)"
 	@echo "  make blas     - With BLAS acceleration (~30x faster)"
+	@echo "  make blas-portable - BLAS with compiler baseline ISA and runtime INT8 dispatch"
 	@echo "  make cuda     - NVIDIA GPU (automatic device, streamed or hybrid execution)"
 	@echo "  make cuda-portable - Multi-architecture NVIDIA GPU build (supported consumer SMs)"
 	@echo "  make rocm     - AMD GPU (ROCm/HIP)"
@@ -46,6 +48,7 @@ endif
 	@echo "Other targets:"
 	@echo "  make clean    - Remove build artifacts"
 	@echo "  make test     - Run inference test"
+	@echo "  make test-cpu-int8 - Check CPU INT8 dispatch and grouped projections"
 	@echo "  make test-compact - Check installed Quality and Fast models"
 	@echo "  make test-cuda-compact - Compare streamed and resident Quality outputs on CUDA"
 	@echo "  make test-cuda-bf16    - Compare BF16 CUDA outputs under different VRAM budgets"
@@ -86,6 +89,9 @@ endif
 blas: clean $(TARGET) $(LIB)
 	@echo ""
 	@echo "Built with BLAS backend (~30x faster than generic)"
+
+blas-portable:
+	@$(MAKE) --no-print-directory blas CPU_ARCH_FLAGS=
 
 # =============================================================================
 # Backends: cuda (NVIDIA) and rocm (AMD). iris_cuda.cu builds with nvcc or,
@@ -214,6 +220,13 @@ test:
 
 test-quick:
 	@python3 run_test.py --flux-binary ./$(TARGET) --quick
+
+.PHONY: test-cpu-int8
+test-cpu-int8:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
+	$(CC) $(filter-out -march=%,$(CFLAGS_BASE)) -I. -DUSE_OPENBLAS \
+		debug/test_cpu_int8.c iris_cpu_int8.c -pthread -lm -o "$$tmp/test"; \
+	"$$tmp/test"
 
 .PHONY: test-compact test-downloads test-taef2 test-reference-cache test-predictions test-schedules test-upscale test-cuda-attention test-cuda-workspace test-cuda-layout test-cuda-conv
 test-cuda-workspace:

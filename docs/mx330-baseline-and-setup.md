@@ -10,6 +10,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
   - [AVX-512 VNNI projections](#avx-512-vnni-projections)
 - [Four-step Quality on the laptop CPU](#four-step-quality-on-the-laptop-cpu)
 - [oneDNN and custom VNNI projections](#onednn-and-custom-vnni-projections)
+- [CPU INT8 integration](#cpu-int8-integration)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -413,6 +414,67 @@ Keep the custom kernel as the first integration candidate. The oneDNN
 path reproduced the numerical behavior but took longer on this CPU.
 These are projection measurements only. The local harness and logs are
 in `misc/cpu-onednn-kxvV06` (ignored by Git).
+
+## CPU INT8 integration
+
+The [integrated kernel](../iris_cpu_int8.c) uses the prototype's
+64-channel activation groups and 8×32 output tiles. It reuses the
+transformer's 12 MiB FP32 projection tile on compact Klein 4B. Each
+worker holds one packed weight panel. The rest holds a chunk of
+quantized rows and scales. A short last tile uses zero padding and
+writes only valid rows. This bounds scratch usage as resolution and
+reference count grow. The prototype allocated an extra 14.94–15.94 MiB
+for the two 512×512 cases above.
+
+OpenBLAS supplies the thread count, capped at 32 workers and the
+number of panels. The calling thread participates. Existing pthread
+support replaces the experimental OpenMP dependency. Only the two
+single-block projections use VNNI. CPU double blocks and Qwen3 keep
+FP32 computation. Hybrid CUDA still gets first choice and keeps its
+original per-operation fallback.
+
+The standalone `make test-cpu-int8` checks the grouped arithmetic
+against scalar dot products, including zero groups, short tiles,
+unaligned scratch and multiple chunks. It also checks disabled dispatch,
+unsupported dimensions and insufficient workspace. GCC and Clang passed
+on the i7-1065G7, as did GCC with AddressSanitizer and UndefinedBehaviorSanitizer.
+The portable CLI started under QEMU with a Nehalem CPU model and
+the kernel test there selected the fallback. This checks instruction
+selection only. We did not time inference on an older physical CPU.
+
+On 2026-12-31 we repeated the seed 5101 portrait with four OpenBLAS
+threads, fresh text, TAEF2 and the native BLAS build. Both 512×512
+PNGs matched the corresponding VNNI prototype byte for byte.
+
+| Model | VNNI calls | Wall | Peak RSS | RSS reduction vs. prototype |
+|---|---:|---:|---:|---:|
+| Fast | 40 | 31.71 s | 4.538 GiB | 10.4 MiB |
+| Quality | 160 | 149.81 s | 4.583 GiB | 13.0 MiB |
+
+Use these runs for dispatch, output and memory checks. Compilation
+overlapped the Fast run. During a 65-second sample of Quality, Windows
+CPU use averaged 76%. WSL swapped 98 pages in and 358 out over that
+generation. Even the unchanged double blocks took 56.10 s compared
+with 39.26 s in the earlier trial. These wall times do not establish
+an end-to-end speed difference between implementations.
+
+We also replayed the Fast inputs from the oneDNN comparison against
+the OpenMP prototype. Two isolated sweeps used four and ten alternating
+pairs per projection after warm-up, reversing the shape and starting
+order in the second sweep. All FP32 outputs matched byte for byte.
+Median input time was 248.3 ms for the prototype and 244.5 ms after
+integration. Output time was 114.1 and 120.5 ms respectively. The
+larger output-projection activations now require two chunks at 1,072
+rows. Both sweeps ran on AC without WSL swap I/O.
+
+For a 64×64 Fast tram with saved text and seed 294, `IRIS_CPU_VNNI=0`
+matched the pre-integration OpenBLAS PNG exactly. Both `make blas-portable`
+and the unified CUDA build with `--cuda-mode cpu` dispatched 40 VNNI
+calls. Their images differed by 0.96/255 mean absolute RGB. Different
+compiler targets can change FP32 results elsewhere in the pipeline.
+The three original BF16 `make test` reference checks passed on the
+MX330. Local logs and replay sources are in
+`~/iris-lite-laptop/vnni-integration.s9ZNy7`.
 
 ## FP32 matrix operations
 

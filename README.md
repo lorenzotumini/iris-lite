@@ -56,6 +56,7 @@ cd iris-lite
 | Hardware | Build | How it uses memory |
 | --- | --- | --- |
 | CPU-only or no usable GPU backend | `make blas` | CPU inference with memory-mapped weights (OpenBLAS on Linux, Accelerate on macOS). |
+| CPU binary for other machines of the same architecture | `make blas-portable` | Uses the compiler's baseline CPU target with [runtime INT8 dispatch](#cpu-int8-projections). |
 | NVIDIA GPU (Linux / WSL) | `make cuda` | Selects device or hybrid CUDA automatically. Requires a toolkit with `nvcc` and cuBLAS that supports your GPU. |
 
 ### Generate your first image
@@ -712,14 +713,33 @@ INT8 checkpoints. Each packs:
 
 Iris Lite detects compact checkpoints automatically from the weights when
 opened with `./iris -d`. Hybrid CUDA keeps Qwen3 activations in FP32 and runs
-transformer projections with INT8 kernels where supported; CPU fallback
-dequantizes tiles on demand. Keep memory mapping enabled.
+transformer projections with INT8 kernels where supported. Keep memory
+mapping enabled.
 
 To rebuild Quality or Fast from upstream BF16 weights—or hard-link
 both models to share the encoder, tokenizer, and VAE (10.66 GiB total)—see
 [docs/models.md](docs/models.md). For quantization benchmarks, GGUF/Q4_K
 trials, and historical intermediate recipes, see
 [docs/quantization.md](docs/quantization.md).
+
+### CPU INT8 projections
+
+On x86-64 OpenBLAS builds with a supported GCC or Clang, Iris checks for
+AVX-512 VNNI at runtime. On compatible CPUs, Quality and Fast use integer
+dot products for the two projections in each single block. Iris temporarily
+quantizes activations in groups of 64. The checkpoint stays unchanged.
+This can change the image for a given seed. Double blocks and Qwen3 still
+use FP32 CPU math.
+
+Run with `-v` to see the VNNI projection count. Set `IRIS_CPU_VNNI=0`
+to use the original FP32 path, which also runs automatically when VNNI
+is unavailable. Use `--blas-threads` to set the CPU thread count.
+See the [laptop checks](docs/mx330-baseline-and-setup.md#cpu-int8-integration).
+
+`make blas` optimizes for the build machine. For distribution, use
+`make blas-portable` with a BLAS library compatible with the target CPUs.
+This removes the global `-march=native` flag while keeping the specialized
+kernel behind the runtime check.
 
 ### Build dependencies and utilities
 
@@ -746,6 +766,7 @@ The reference tests use the original BF16 `flux-klein-4b` checkpoint.
 
 ```bash
 make test-compact    # Exercise both compact models
+make test-cpu-int8   # Check CPU dispatch, partial tiles and grouped dot products without weights
 make test-cuda-policy   # Check selection rules without a GPU or weights
 make test-cuda-compact  # Compare Quality pixels at 3,072 and 1,280 MiB loader limits (Linux CUDA)
 make test-cuda-bf16 MODEL_DIR=flux-klein-4b  # Compare original VAE pixels at 6 and 2 GiB
