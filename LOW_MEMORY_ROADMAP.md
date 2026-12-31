@@ -112,14 +112,14 @@ The laptop rows show single-process runs with fresh prompts, warm model files an
 
 1. **Port partial residency & 2-slot streaming to Z-Image 6B and FLUX.3:** Replace all-or-nothing `iris_dev_weights_fit()` in `iris_transformer_zimage.c` and `iris_transformer_flux3.c` using the FLUX.2 budget and `iris_dev_stage_*` overlap pattern.
 2. **Desktop GUI integration:** Expose the [progressive finish choice](README.md#choose-a-finish-after-the-preview) and clean predicted previews, keep cached prompt embeddings separate for Quality and Fast, add a mid-generation cancel hook, and serialize inference on one worker thread (progress callbacks and `iris_get_error()` are process-global).
-3. **Portable CPU inference.** Evaluate native INT8 double-block projections for compact FLUX.2. See the [CPU plan](#portable-cpu-inference).
+3. **Portable CPU inference.** Integrate the [double-block VNNI trial](docs/mx330-baseline-and-setup.md#double-block-vnni-projections) for compact FLUX.2. See the [CPU plan](#portable-cpu-inference).
 4. **Broaden hardware validation.** Benchmark physical `SM 7.5` (Turing) and 4 GiB GPUs. Evaluate integrated GPUs with Vulkan or OpenVINO and investigate NPU support where available. Validate ROCm, Metal and full-checkpoint FLUX.3 as hardware and weights become available.
 
 ### Portable CPU inference
 
 **Shipped.** The [CPU INT8 kernel](iris_cpu_int8.c) accelerates both single-block projections for Quality and Fast on supported x86-64 OpenBLAS builds. It uses AVX-512 VNNI and temporarily quantizes activations in groups of 64, which can change the image. `make blas-portable` keeps a conservative baseline. Unsupported CPUs, shapes and workspace limits use the [FP32 fallback](iris_kernels.c), also selectable with `IRIS_CPU_VNNI=0`. [Integration checks](docs/mx330-baseline-and-setup.md#cpu-int8-integration) · [oneDNN comparison](docs/mx330-baseline-and-setup.md#onednn-and-custom-vnni-projections)
 
-1. **Expand coverage.** Measure double-block MLPs and attention projections, then Qwen3 separately. Compare fidelity, time and peak RAM across prompts, resolutions and edits. Keep the existing checkpoints and sampling code.
+1. **Expand coverage.** The [double-block trial](docs/mx330-baseline-and-setup.md#double-block-vnni-projections) accelerated both MLP and attention projections on image and text rows. Route both through the shared CPU kernel, then verify another scene and an edit. Evaluate Qwen3 separately. Keep the existing checkpoints and sampling code.
 2. **Extend CPU support.** Evaluate 256-bit AVX-VNNI, AVX2 and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
 
 ### Research backlog

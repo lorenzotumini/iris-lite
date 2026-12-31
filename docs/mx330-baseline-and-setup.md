@@ -11,6 +11,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Four-step Quality on the laptop CPU](#four-step-quality-on-the-laptop-cpu)
 - [oneDNN and custom VNNI projections](#onednn-and-custom-vnni-projections)
 - [CPU INT8 integration](#cpu-int8-integration)
+- [Double-block VNNI projections](#double-block-vnni-projections)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -475,6 +476,64 @@ compiler targets can change FP32 results elsewhere in the pipeline.
 The three original BF16 `make test` reference checks passed on the
 MX330. Local logs and replay sources are in
 `~/iris-lite-laptop/vnni-integration.s9ZNy7`.
+
+## Double-block VNNI projections
+
+On 2026-12-31 a scratch build of `bf9fa6c` reused the existing CPU
+kernel for compact FLUX.2 double blocks. Both paths kept VNNI in the
+single blocks. We tested the gate, up and down projections of each MLP
+and the query, key, value and output projections of attention. The
+attention score calculation, softmax, Qwen3 and TAEF2 stayed unchanged.
+
+We used the seed 5101 portrait at 512×512 and four OpenBLAS threads
+on the i7-1065G7. During the first step, each projection ran both
+ways on identical inputs. We reversed the order between consecutive
+blocks and passed the FP32 result to the next operation. Times sum
+the calls across all five blocks and include activation quantization,
+packing and rescaling. Errors are the range of relative L2 differences
+from the FP32 projection outputs. Each row represents 15 MLP or 20
+attention calls, with different weights.
+
+| Model | Projections | Stream (rows) | OpenBLAS | VNNI | Relative L2 |
+|---|---|---|---:|---:|---:|
+| Fast | MLP | Image (1,024) | 5,258 ms | 1,522 ms | 0.49–1.00% |
+| Fast | MLP | Text (48) | 441 ms | 92 ms | 0.36–1.13% |
+| Fast | Attention | Image (1,024) | 2,230 ms | 642 ms | 0.36–0.88% |
+| Fast | Attention | Text (48) | 197 ms | 53 ms | 0.25–0.65% |
+| Quality | MLP | Image (1,024) | 5,066 ms | 1,386 ms | 0.46–0.98% |
+| Quality | MLP | Text (128) | 896 ms | 216 ms | 0.36–1.10% |
+| Quality | Attention | Image (1,024) | 2,259 ms | 635 ms | 0.36–1.04% |
+| Quality | Attention | Text (128) | 360 ms | 100 ms | 0.21–0.57% |
+
+Both streams benefited, including Fast's short text sequence. Total
+projection time fell from 8.13 to 2.31 s for Fast and 8.58 to 2.34 s
+for Quality. The probe allocated a separate comparison buffer. The
+full runs below used only the existing 12 MiB projection workspace.
+
+We warmed the model files and encoded the prompt from scratch in
+each process. Rows follow execution order. Each trial ran both sets of
+double-block projections with VNNI, 70 calls per step.
+
+| Model | VNNI coverage | Wall | Denoising | Double blocks | Single blocks | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| Fast | Single and double | 21.53 s | 13.58 s | 2.90 s | 10.62 s | 4.538 GiB |
+| Fast | Single only | 28.17 s | 19.85 s | 9.10 s | 10.70 s | 4.538 GiB |
+| Quality | Single and double | 77.30 s | 66.13 s | 13.44 s | 52.37 s | 4.583 GiB |
+
+Fast saved 6.64 s overall (24%), 6.19 s inside the double blocks.
+The control matched the archived single-block VNNI PNG exactly. To
+limit laptop runtime we reused the previous Quality PNG for the image
+comparison. Its timing under load is unsuitable as a paired baseline.
+The three full runs used AC power with no WSL swap I/O. Median
+Windows CPU use was 65–67% with at least 4,950 MiB available.
+
+Mean absolute RGB differences from single-block VNNI were 1.70/255
+for Fast and 1.31/255 for Quality. Facial details and composition
+looked very close. Individual channel changes reached 70 and 111
+respectively. This covers one portrait per model. The results support
+integrating both projection families for both streams and checking
+another scene and an edit. Scripts, logs and images are in
+`misc/cpu-double-3Ji5zo` locally (ignored by Git).
 
 ## FP32 matrix operations
 
