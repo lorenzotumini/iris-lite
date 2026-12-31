@@ -81,7 +81,7 @@ The original BF16 distilled FLUX.2 Klein 4B model keeps 512 positions by
 default. Pass `--text-context adaptive` to use Quality's shorter padding
 for this model, or call `iris_set_text_context(ctx, IRIS_TEXT_CONTEXT_ADAPTIVE)`.
 This can change the image even with the same seed. See the
-[BF16 CUDA measurements](LOW_MEMORY_ROADMAP.md#bf16-on-desktop-cuda).
+[BF16 CUDA measurements](docs/desktop-cuda.md#bf16-on-desktop-cuda).
 
 For one-step text-to-image drafts, download **Fast** instead:
 
@@ -632,7 +632,7 @@ then estimates the shared weights, INT8 expansion space, activations,
 temporary blocks and 256 MiB of headroom. It checks again when buffers
 need to grow. The first denoising step now includes device weight upload.
 Device and hybrid math differ, so a change of path can change the image
-for a fixed seed. See the [matched CUDA runs](LOW_MEMORY_ROADMAP.md#unified-cuda-selection).
+for a fixed seed. See the [matched CUDA runs](docs/desktop-cuda.md#unified-cuda-selection).
 
 ### CUDA device backend
 
