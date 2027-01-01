@@ -13,6 +13,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [CPU INT8 integration](#cpu-int8-integration)
 - [Double-block VNNI projections](#double-block-vnni-projections)
 - [Double-block VNNI integration](#double-block-vnni-integration)
+- [AVX2 CPU projections](#avx2-cpu-projections)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -576,6 +577,72 @@ At 64×64 with saved tram embeddings, disabling VNNI reproduced the
 original CPU PNG byte for byte. Forced hybrid CUDA reported no CPU
 VNNI calls. All three FLUX.2 reference tests passed in the CUDA build.
 Local comparison images are in `misc/cpu-merged-Ze3Qsx` (ignored by Git).
+
+## AVX2 CPU projections
+
+On 2027-01-01 we added an AVX2 and FMA path to the
+[grouped INT8 kernels](../iris_cpu_int8.c). Runtime selection prefers
+AVX-512 VNNI. Both kernels share the 64-channel quantizer, row chunks,
+worker scheduling and existing FP32 workspace. AVX2 packs eight output
+columns at once and uses signed activations. It multiplies unsigned
+weight magnitudes by activations carrying the weight signs. Even with
+weights of −128 the largest absolute pair sum is 32,512, within the
+signed 16-bit range of the AVX2 multiply-add. The next reduction and
+accumulation use 32-bit integers.
+
+### Fast portrait on the i7-1065G7
+
+We ran `make blas CPU_ARCH_FLAGS=-march=haswell` in WSL2 and set
+`OPENBLAS_CORETYPE=Haswell` for OpenBLAS 0.3.26. This limited the
+baseline and surrounding math to the same instruction set. The CPU
+itself supports AVX-512 VNNI. We forced AVX2 first, then the FP32
+fallback, using four threads, AC power and warm weights. Each fresh
+process encoded the same prompt and wrote a 512×512 PNG with seed 5101,
+Fast, one step and TAEF2. WSL recorded no swap I/O during either run.
+
+| `IRIS_CPU_INT8` | Encoding | Double blocks | Single blocks | Wall | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| `avx2` | 1.9 s | 5.77 s | 21.35 s | 33.08 s | 4.53 GiB |
+| `0` | 3.5 s | 9.36 s | 35.52 s | 52.64 s | 4.54 GiB |
+
+AVX2 handled all 189 Qwen3, 70 double-block and 40 single-block
+projections. Wall time fell by 37% in this single pair. The mean
+absolute RGB difference was 1.82/255, with 99% of channel differences
+at or below 11. The same binary on automatic VNNI produced a
+byte-identical PNG to AVX2. We excluded that run from timing because
+a CUDA build was running concurrently. These results do not establish
+speed on older processors with different caches and instruction throughput.
+
+### Projection checks
+
+We replayed the two [captured single-block projections](#onednn-and-custom-vnni-projections)
+and used deterministic synthetic inputs for five smaller shapes. The
+table reports median milliseconds for four rounds after one warm-up,
+alternating FP32 → VNNI → AVX2 with the reverse order. Each call includes
+conversion, packing, threading and scaling. Workspace allocation and
+output comparisons are outside the timer.
+
+| Projection | Rows × input × output | FP32 | AVX2 | AVX-512 VNNI |
+|---|---|---:|---:|---:|
+| Single input | 1072 × 3072 × 27648 | 1228.6 | 830.0 | 273.8 |
+| Single output | 1072 × 12288 × 3072 | 526.8 | 359.6 | 141.4 |
+| Qwen3 K/V | 43 × 2560 × 1024 | 3.43 | 1.83 | 1.09 |
+| Qwen3 gate/up | 48 × 2560 × 9728 | 31.93 | 13.86 | 5.48 |
+| Qwen3 down | 128 × 9728 × 2560 | 59.06 | 35.66 | 13.58 |
+| Double attention | 256 × 3072 × 3072 | 41.79 | 31.77 | 12.13 |
+| Double MLP output | 1024 × 9216 × 3072 | 452.8 | 276.8 | 107.8 |
+
+AVX2 beat FP32 in 28 of 28 pairs. AVX2 and VNNI matched byte for
+byte on all seven shapes. Relative L2 errors against FP32 on the two
+captures were 0.572% and 0.592%. Absolute timings varied with load.
+
+`make test-cpu-int8` passed with GCC and Clang, including the extreme
+signed values and partial tiles. GCC AddressSanitizer and
+UndefinedBehaviorSanitizer checks also passed. Under QEMU the portable
+kernel test selected AVX2 on Haswell and FP32 on Nehalem. The generic
+build of the test used FP32. All three FLUX.2 references passed with
+the CUDA build on the MX330. Local images, logs and replay code are
+in `misc/cpu-avx2-3aehEs` (ignored by Git).
 
 ## FP32 matrix operations
 

@@ -44,8 +44,8 @@ static double prof_single_swiglu = 0;
 static double prof_single_proj_matmul = 0;
 static double prof_single_gated_add = 0;
 static double prof_single_cuda = 0;
-static int prof_single_vnni_calls = 0;
-static int prof_double_vnni_calls = 0;
+static int prof_single_grouped_calls = 0;
+static int prof_double_grouped_calls = 0;
 
 static double prof_get_time(void) {
     struct timeval tv;
@@ -58,9 +58,9 @@ void iris_print_blas_profile(void) {
                    prof_single_qknorm_rope + prof_single_attention + prof_single_swiglu +
                    prof_single_proj_matmul + prof_single_gated_add + prof_single_cuda;
     if (total < 1.0) return;
-    if (prof_single_vnni_calls || prof_double_vnni_calls)
-        fprintf(stderr, "CPU AVX-512 VNNI projections: %d double-block, %d single-block\n",
-                prof_double_vnni_calls, prof_single_vnni_calls);
+    if (prof_single_grouped_calls || prof_double_grouped_calls)
+        fprintf(stderr, "CPU %s projections: %d double-block, %d single-block\n",
+                iris_cpu_int8_name(), prof_double_grouped_calls, prof_single_grouped_calls);
     fprintf(stderr, "\nSingle block breakdown (cumulative):\n");
     if (prof_single_cuda > 0)
         fprintf(stderr, "  CUDA block:   %7.1fms (%4.1f%%)\n", prof_single_cuda, 100*prof_single_cuda/total);
@@ -79,7 +79,7 @@ void iris_reset_blas_profile(void) {
     prof_single_adaln = prof_single_fused_matmul = prof_single_split = 0;
     prof_single_qknorm_rope = prof_single_attention = prof_single_swiglu = 0;
     prof_single_proj_matmul = prof_single_gated_add = prof_single_cuda = 0;
-    prof_single_vnni_calls = prof_double_vnni_calls = 0;
+    prof_single_grouped_calls = prof_double_grouped_calls = 0;
 }
 
 /* Helper to get current time in ms (wall-clock) */
@@ -2335,7 +2335,7 @@ static void double_attention_projection(float *out, const float *x, const float 
 #endif
     iris_linear_int8_cpu(out, x, packed->weights, packed->scales, rows, hidden, hidden,
                          tf->compact_projection_scratch, tf->compact_projection_bytes,
-                         &prof_double_vnni_calls);
+                         &prof_double_grouped_calls);
 }
 
 /* One MM-DiT (Multi-Modal DiT) double block. Processes image and text as
@@ -3608,8 +3608,8 @@ static int int8_projection(const iris_transformer_flux_t *tf, const char *name, 
 
     iris_linear_int8_cpu(out, x, packed, scales, seq, in_dim, out_dim,
                          tf->compact_projection_scratch, tf->compact_projection_bytes,
-                         role == IRIS_CUDA_INT8_DOUBLE_MLP ? &prof_double_vnni_calls
-                                                          : &prof_single_vnni_calls);
+                         role == IRIS_CUDA_INT8_DOUBLE_MLP ? &prof_double_grouped_calls
+                                                          : &prof_single_grouped_calls);
     return 1;
 }
 

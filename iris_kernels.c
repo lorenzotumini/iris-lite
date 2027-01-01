@@ -293,14 +293,14 @@ void iris_linear_nobias(float *y, const float *x, const float *W,
 
 void iris_linear_int8_cpu(float *out, const float *x, const int8_t *packed,
                           const float *scales, int seq, int in_dim, int out_dim,
-                          float *tile, size_t tile_bytes, int *vnni_calls) {
+                          float *tile, size_t tile_bytes, int *grouped_calls) {
     /* Preserve FP32 for individual CPU projections inside hybrid CUDA. */
 #ifdef IRIS_CUDA_UNIFIED
-    if (iris_cuda_offload_available()) vnni_calls = NULL;
+    if (iris_cuda_offload_available()) grouped_calls = NULL;
 #endif
-    if (vnni_calls && iris_linear_int8_grouped_cpu(out, x, packed, scales, seq,
+    if (grouped_calls && iris_linear_int8_grouped_cpu(out, x, packed, scales, seq,
                                                    in_dim, out_dim, tile, tile_bytes)) {
-        (*vnni_calls)++;
+        (*grouped_calls)++;
         return;
     }
 

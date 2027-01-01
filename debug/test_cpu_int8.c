@@ -48,24 +48,36 @@ static void check(int m, int k, int n, int workers, size_t bytes) {
     free(x);
 }
 
-int main(void) {
+static void check_extremes(void) {
+    float x[128], scales[32], out[64];
+    int8_t w[32*64];
+    unsigned char scratch[16384];
+    for (int i = 0; i < 128; i++) x[i] = i < 64 ? 127 : -127;
+    for (int i = 0; i < 32; i++) {
+        scales[i] = 1;
+        memset(w+i*64, i % 2 ? 127 : -128, 64);
+    }
+    threads = 2;
+    assert(iris_linear_int8_grouped_cpu(out, x, w, scales, 2, 64, 32, scratch, sizeof scratch));
+    for (int i = 0; i < 64; i++)
+        assert(out[i] == 64 * (i < 32 ? 127 : -127) * (i % 2 ? 127 : -128));
+}
+
+static void check_backend(void) {
     float out = -1;
     unsigned char scratch[16384];
     threads = 4;
-    setenv("IRIS_CPU_VNNI", "0", 1);
-    assert(!iris_cpu_vnni_available());
-    assert(!iris_linear_int8_grouped_cpu(&out, NULL, NULL, NULL, 8, 64, 32, scratch, sizeof scratch));
-    unsetenv("IRIS_CPU_VNNI");
     assert(!iris_linear_int8_grouped_cpu(&out, NULL, NULL, NULL, 8, 64, 32, scratch, 512));
     assert(!iris_linear_int8_grouped_cpu(&out, NULL, NULL, NULL, 8, 63, 32, scratch, sizeof scratch));
     assert(!iris_linear_int8_grouped_cpu(&out, NULL, NULL, NULL, 8, 64, 33, scratch, sizeof scratch));
     assert(out == -1);
-    if (!iris_cpu_vnni_available()) {
+    if (!strcmp(iris_cpu_int8_name(), "FP32")) {
         assert(!iris_linear_int8_grouped_cpu(&out, NULL, NULL, NULL, 8, 64, 32, scratch, sizeof scratch));
         assert(out == -1);
-        puts("CPU INT8 fallback passed, AVX-512 VNNI unavailable");
-        return 0;
+        puts("CPU INT8 fallback passed");
+        return;
     }
+    check_extremes();
     check(1, 64, 32, 4, 4096);
     check(8, 128, 96, 1, 8192);
     check(37, 128, 160, 3, 16384); /* multiple row chunks, partial last tile */
@@ -77,6 +89,23 @@ int main(void) {
     /* Qwen3 uses only real tokens for K/V and all context rows for down. */
     check(43, 2560, 64, 4, 9728*256*4);
     check(512, 9728, 32, 4, 9728*256*4);
-    puts("CPU INT8 fallback and AVX-512 VNNI projections passed");
+    printf("CPU %s grouped projections passed\n", iris_cpu_int8_name());
+}
+
+int main(void) {
+    unsetenv("IRIS_CPU_INT8");
+    setenv("IRIS_CPU_VNNI", "0", 1);
+    assert(!strcmp(iris_cpu_int8_name(), "FP32"));
+    check_backend();
+    unsetenv("IRIS_CPU_VNNI");
+    setenv("IRIS_CPU_INT8", "0", 1);
+    assert(!strcmp(iris_cpu_int8_name(), "FP32"));
+    unsetenv("IRIS_CPU_INT8");
+    check_backend();
+    if (!strcmp(iris_cpu_int8_name(), "AVX-512 VNNI")) {
+        setenv("IRIS_CPU_INT8", "avx2", 1);
+        assert(!strcmp(iris_cpu_int8_name(), "AVX2"));
+        check_backend();
+    }
     return 0;
 }

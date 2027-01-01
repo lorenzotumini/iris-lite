@@ -84,15 +84,15 @@ void iris_linear_nobias_bf16(float *y, const float *x, const uint16_t *W_bf16,
                              int seq_len, int in_dim, int out_dim);
 
 /* Compact CPU projection. Provide at least IRIS_INT8_TILE_ROWS * in_dim
- * floats for FP32 fallback. A non-NULL counter opts into grouped VNNI. */
+ * floats for FP32 fallback. A non-NULL counter opts into grouped INT8. */
 enum { IRIS_INT8_TILE_ROWS = 256 };
 void iris_linear_int8_cpu(float *out, const float *x, const int8_t *packed,
                           const float *scales, int seq, int in_dim, int out_dim,
-                          float *tile, size_t tile_bytes, int *vnni_calls);
+                          float *tile, size_t tile_bytes, int *grouped_calls);
 
 /* Optional activation quantization. Returns zero without touching output
  * when unavailable or when the supplied byte workspace is too small. */
-int iris_cpu_vnni_available(void);
+const char *iris_cpu_int8_name(void);
 int iris_linear_int8_grouped_cpu(float *out, const float *x, const int8_t *weights,
                                  const float *scales, int rows, int in_dim, int out_dim,
                                  void *scratch, size_t scratch_bytes);

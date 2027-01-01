@@ -117,9 +117,9 @@ The laptop rows show single-process runs with fresh prompts and PNG output. The 
 
 ### Portable CPU inference
 
-**Shipped.** Quality and Fast share the [CPU INT8 kernel](iris_cpu_int8.c) for [Qwen3](docs/encoder-and-vae.md#cpu-vnni-integration), [single-block projections](docs/mx330-baseline-and-setup.md#cpu-int8-integration) and [double-block projections](docs/mx330-baseline-and-setup.md#double-block-vnni-integration). Supported x86-64 OpenBLAS builds use AVX-512 VNNI and temporarily quantize activations in groups of 64, which can change the image. `make blas-portable` keeps a conservative baseline. Unsupported CPUs, shapes and workspace limits use the [FP32 fallback](iris_kernels.c), also selectable with `IRIS_CPU_VNNI=0`. [oneDNN comparison](docs/mx330-baseline-and-setup.md#onednn-and-custom-vnni-projections)
+**Shipped.** Quality and Fast share the [CPU INT8 kernels](iris_cpu_int8.c) for [Qwen3](docs/encoder-and-vae.md#cpu-vnni-integration), [single-block projections](docs/mx330-baseline-and-setup.md#cpu-int8-integration) and [double-block projections](docs/mx330-baseline-and-setup.md#double-block-vnni-integration). Supported x86-64 OpenBLAS builds prefer AVX-512 VNNI, then [AVX2 with FMA](docs/mx330-baseline-and-setup.md#avx2-cpu-projections). Both temporarily quantize activations in groups of 64, which can change the image. `make blas-portable` keeps a conservative baseline. Unsupported CPUs, shapes and workspace limits use the [FP32 fallback](iris_kernels.c), also selectable with `IRIS_CPU_INT8=0`. [oneDNN comparison](docs/mx330-baseline-and-setup.md#onednn-and-custom-vnni-projections)
 
-**Next.** Evaluate 256-bit AVX-VNNI, AVX2 and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
+**Next.** Validate AVX2 on a physical AVX2-only processor. Evaluate 256-bit AVX-VNNI and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
 
 ### Research backlog
 

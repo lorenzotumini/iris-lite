@@ -724,19 +724,21 @@ trials, and historical intermediate recipes, see
 
 ### CPU INT8 projections
 
-On x86-64 OpenBLAS builds with a supported GCC or Clang, Iris checks for
-AVX-512 VNNI at runtime. When running on a compatible CPU, Quality and
-Fast use integer dot products for Qwen3 prompt encoding and for the
-single-block and double-block projections in the denoiser. Iris temporarily
-quantizes activations in groups of 64. The checkpoint stays unchanged,
+On x86-64 OpenBLAS builds with a supported GCC or Clang, Iris selects
+AVX-512 VNNI first, then AVX2 with FMA, then FP32 at runtime. Quality and
+Fast use the selected path for Qwen3 prompt encoding and for single-block
+and double-block projections in the denoiser. Both integer kernels temporarily
+quantize activations in groups of 64. The checkpoint stays unchanged,
 though the image can change for a given seed. Attention scores and softmax
 still use FP32 CPU math. Reusing saved embeddings skips Qwen3 entirely.
 
-Run with `-v` to see VNNI counts for Qwen3, double blocks and single blocks.
-Set `IRIS_CPU_VNNI=0` to use FP32 activations throughout, which also happens
-automatically when VNNI is unavailable. Use `--blas-threads` to set the CPU
-thread count. See the [encoder checks](docs/encoder-and-vae.md#cpu-vnni-integration)
-and [denoiser checks](docs/mx330-baseline-and-setup.md#double-block-vnni-integration).
+Run with `-v` to see the kernel and projection counts. Use `--blas-threads`
+to set the CPU thread count. For comparisons, `IRIS_CPU_INT8=avx2` selects
+AVX2 on compatible CPUs. `IRIS_CPU_INT8=0` and the older `IRIS_CPU_VNNI=0`
+both disable integer projections on CPU. See the
+[AVX2 comparison](docs/mx330-baseline-and-setup.md#avx2-cpu-projections),
+[VNNI encoder checks](docs/encoder-and-vae.md#cpu-vnni-integration)
+and [VNNI denoiser checks](docs/mx330-baseline-and-setup.md#double-block-vnni-integration).
 
 `make blas` optimizes for the build machine. For distribution, use
 `make blas-portable` with a BLAS library compatible with the target CPUs.

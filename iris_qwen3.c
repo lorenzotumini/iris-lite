@@ -104,7 +104,7 @@ struct qwen3_model {
     const float *embed_scales;  /* per-token scales for compact INT8 */
     float *int8_scratch;        /* one CPU projection tile */
     size_t int8_scratch_bytes;
-    int vnni_calls;
+    int grouped_calls;
 
     /* Transformer layers */
     qwen3_layer_t *layers;    /* [num_layers] */
@@ -224,7 +224,7 @@ static void qwen3_project(qwen3_model_t *model, float *y, const float *x,
                     mode == QWEN3_EXTRACT_RDM;
         iris_linear_int8_cpu(y, x, weight->int8, weight->scales, rows, in, out,
                              model->int8_scratch, model->int8_scratch_bytes,
-                             flux2 ? &model->vnni_calls : NULL);
+                             flux2 ? &model->grouped_calls : NULL);
     } else if (weight->bf16) {
         iris_linear_nobias_bf16(y, x, weight->bf16, rows, in, out);
     } else {
@@ -1202,7 +1202,7 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
 #endif
 
     int load_on_demand = model->use_mmap && !model->int8_scratch;
-    model->vnni_calls = 0;
+    model->grouped_calls = 0;
     int map_bf16 = 0;
 #ifdef IRIS_CUDA_UNIFIED
     map_bf16 = load_on_demand && iris_cuda_offload_available();
@@ -1265,8 +1265,8 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
     }
 #endif
 
-    if (iris_verbose && model->vnni_calls)
-        fprintf(stderr, "Qwen3: %d CPU AVX-512 VNNI projections\n", model->vnni_calls);
+    if (iris_verbose && model->grouped_calls)
+        fprintf(stderr, "Qwen3: %d CPU %s projections\n", model->grouped_calls, iris_cpu_int8_name());
 
     /* Build output embeddings */
 #if defined(USE_METAL) || defined(QWEN3_DEV)
