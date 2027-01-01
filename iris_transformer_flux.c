@@ -2321,23 +2321,6 @@ static int double_block_resident(float *img_hidden, float *txt_hidden,
 }
 #endif
 
-/* All compact transformer projections share the same CPU dispatch and tile.
- * Keep individual fallbacks inside hybrid CUDA on the original FP32 path. */
-static void compact_projection_cpu(const iris_transformer_flux_t *tf, float *out, const float *x,
-                                   const int8_t *weights, const float *scales,
-                                   int rows, int in_dim, int out_dim, int *vnni_calls) {
-    if (
-#ifdef IRIS_CUDA_UNIFIED
-        !iris_cuda_offload_available() &&
-#endif
-        iris_linear_int8_grouped_cpu(out, x, weights, scales, rows, in_dim, out_dim,
-                                     tf->compact_projection_scratch, tf->compact_projection_bytes)) {
-        (*vnni_calls)++;
-        return;
-    }
-    iris_linear_int8_cpu(out, x, weights, scales, rows, in_dim, out_dim, tf->compact_projection_scratch);
-}
-
 static void double_attention_projection(float *out, const float *x, const float *f32,
                                         const uint16_t *bf16, const iris_int8_matrix_t *packed,
                                         int rows, iris_transformer_flux_t *tf) {
@@ -2350,8 +2333,9 @@ static void double_attention_projection(float *out, const float *x, const float 
     if (iris_cuda_offload_linear_int8_weights(out, x, packed->weights, packed->scales,
                                               rows, hidden, hidden, 0)) return;
 #endif
-    compact_projection_cpu(tf, out, x, packed->weights, packed->scales, rows, hidden, hidden,
-                           &prof_double_vnni_calls);
+    iris_linear_int8_cpu(out, x, packed->weights, packed->scales, rows, hidden, hidden,
+                         tf->compact_projection_scratch, tf->compact_projection_bytes,
+                         &prof_double_vnni_calls);
 }
 
 /* One MM-DiT (Multi-Modal DiT) double block. Processes image and text as
@@ -3622,8 +3606,9 @@ static int int8_projection(const iris_transformer_flux_t *tf, const char *name, 
 #endif
     if (!tf->compact_weights || qkv_cols) return 0;
 
-    compact_projection_cpu(tf, out, x, packed, scales, seq, in_dim, out_dim,
-                           role == IRIS_CUDA_INT8_DOUBLE_MLP ? &prof_double_vnni_calls
+    iris_linear_int8_cpu(out, x, packed, scales, seq, in_dim, out_dim,
+                         tf->compact_projection_scratch, tf->compact_projection_bytes,
+                         role == IRIS_CUDA_INT8_DOUBLE_MLP ? &prof_double_vnni_calls
                                                           : &prof_single_vnni_calls);
     return 1;
 }

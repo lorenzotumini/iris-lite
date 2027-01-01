@@ -10,6 +10,7 @@ This document covers Qwen3 prompt encoding, text conditioning, reference encodin
 - [Mapped token lookup and packed FLUX.2 encoder](#mapped-token-lookup-and-packed-flux2-encoder)
 - [INT8 Qwen3 weights](#int8-qwen3-weights)
   - [CPU VNNI for Qwen3](#cpu-vnni-for-qwen3)
+  - [CPU VNNI integration](#cpu-vnni-integration)
 - [Q6_K gate and up weights in Qwen3](#q6_k-gate-and-up-weights-in-qwen3)
 - [Qwen3 projection profile (MLP chaining dropped)](#qwen3-projection-profile-mlp-chaining-dropped)
 - [Tiled FP32 VAE decode](#tiled-fp32-vae-decode)
@@ -344,8 +345,8 @@ checks only.
 On 2026-12-31 a scratch build reused the [CPU kernel](../iris_cpu_int8.c)
 for all seven projections in each of 27 Qwen3 layers. A link-time wrapper
 around `iris_linear_int8_cpu` selected FP32 or grouped INT8 activations
-with the same compact weights and existing tile. The shipped encoder
-still uses FP32 activations on CPU.
+with the same compact weights and existing tile. The baseline used FP32
+activations on CPU.
 
 We ran fresh `--save-embeddings` processes with warm weights, AC power and
 four OpenBLAS threads on the i7-1065G7. Each time is one wall-clock
@@ -375,9 +376,54 @@ seeds, reference and TAEF2 fixed. Changing Qwen3 alone gave mean absolute
 RGB differences of 2.01/255 for the 512×512 Fast portrait, 10.78/255 for
 the 256×256 Fast tram and 1.25/255 for the two-step Quality edit. The
 portrait and red tram edit stayed visually close. The yellow tram's
-windows and overhead wires shifted. Check four-step Quality generation
-and longer contexts before changing defaults. Local images, probe source
+windows and overhead wires shifted. Local images, probe source
 and encoding logs are in `misc/cpu-merged-Ze3Qsx` (ignored by Git).
+
+### CPU VNNI integration
+
+On 2027-01-01 we enabled grouped activation quantization by default
+for compact FLUX.2 Qwen3 on CPUs with AVX-512 VNNI. The encoder and
+denoiser share [CPU dispatch](../iris_kernels.c). Qwen3 reuses its
+9.5 MiB FP32 tile for all 189 projections, including K/V on unpadded
+rows. The weights and saved embedding format are unchanged.
+`IRIS_CPU_VNNI=0` disables the optimization for both components.
+Hybrid CUDA keeps FP32 activations even for projections assigned to CPU.
+
+On the i7-1065G7 with four OpenBLAS threads, we exported each prompt
+in two fresh processes, once per setting. The portrait uses the same
+prompt as the trial above. Two descriptions of a violin workshop
+exercised the longer adaptive contexts. Times include startup and
+writing FP32 embeddings. Cosines average per row and extraction layer.
+
+| Model and prompt | Tokens / rows | FP32 | VNNI | Relative L2 error | Real / padding cosine |
+|---|---:|---:|---:|---:|---:|
+| Fast portrait | 43 / 48 | 3.28 s | 1.31 s | 0.41% | 0.99977 / 0.99266 |
+| Quality portrait | 43 / 128 | 5.71 s | 1.69 s | 1.10% | 0.99977 / 0.98260 |
+| Quality workshop | 160 / 256 | 9.72 s | 3.06 s | 0.97% | 0.99974 / 0.98951 |
+| Quality extended workshop | 312 / 512 | 18.80 s | 7.17 s | 1.22% | 0.99973 / 0.99030 |
+
+Both portrait exports matched their respective prototype and FP32
+controls byte for byte. The two longer prompts had finite outputs at
+all layers. Their lowest cosines (0.709 and 0.693) occurred in padding
+rows. We only checked embeddings for these prompts. Forced hybrid
+CUDA reproduced the previous build's Quality portrait embeddings
+byte for byte on the MX330.
+
+The four-step Quality portrait (seed 5101, 512×512, TAEF2) took
+73.87 s wall time with 4.58 GiB peak RSS. Compared with the same
+denoiser using FP32 Qwen3 activations, the mean absolute RGB difference
+was 9.27/255. The pose and expression stayed close, with changes to
+hair, clothing and background. WSL recorded no swap I/O during this
+render or the exports.
+
+The one-step Fast run with the same prompt and seed reproduced the
+prototype PNG byte for byte in 24.47 s at 4.52 GiB peak RSS. WSL read
+1,346 swap pages and wrote 1,504 during this run. Both render times are
+single observations. Host load and file cache conditions differed from
+the previous runs, so use the paired exports above to judge encoder speed.
+The GCC and Clang CPU kernel checks and all three FLUX.2 reference
+tests on the CUDA build passed.
+Local comparison images and logs are in `misc/cpu-qwen-KJmIT9`.
 
 ### Prompt encoding on the MX330
 

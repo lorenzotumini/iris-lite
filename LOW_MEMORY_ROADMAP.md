@@ -59,11 +59,11 @@ The editing column applies to ordinary Klein; Fast is text-to-image only and sha
 
 ## Current baseline snapshot (512×512, compact INT8, TAEF2)
 
-The laptop rows show single-process runs with fresh prompts, warm model files and PNG output. The desktop rows give first and repeat medians within a process, excluding PNG output. Use these as examples of shipped paths. Host load affected the laptop timings.
+The laptop rows show single-process runs with fresh prompts and PNG output. The desktop rows give first and repeat medians within a process, excluding PNG output. Use these as examples of shipped paths. Host load and file caching affected the laptop timings.
 
 | Hardware | Build / automatic mode | Quality (4 steps) | Fast (1 step) | Peak RSS | Peak VRAM | Details |
 |---|---|---:|---:|---:|---:|---|
-| **i7-1065G7** (WSL2, 4 BLAS threads) | CPU AVX-512 VNNI | 80.02 s | 23.11 s | 4.54–4.58 GiB | — | [Double-block integration](docs/mx330-baseline-and-setup.md#double-block-vnni-integration) |
+| **i7-1065G7** (WSL2, 4 BLAS threads) | CPU AVX-512 VNNI | 73.87 s | 24.47 s | 4.52–4.58 GiB | — | [Qwen3 integration](docs/encoder-and-vae.md#cpu-vnni-integration) |
 | **i7-1065G7** (WSL2, 4 BLAS threads) | CPU OpenBLAS (FP32 fallback) | 191.23 s | 62.09–67.14 s | 4.54–4.58 GiB | — | [Quality](docs/mx330-baseline-and-setup.md#four-step-quality-on-the-laptop-cpu) · [Fast](docs/mx330-baseline-and-setup.md#avx-512-vnni-projections) |
 | **MX330 2 GiB** (WSL2, 4 BLAS threads) | Hybrid (FP32/INT8) | 31.87 s | 10.46 s | 4.16 GiB | 345–363 MiB | [Unified CUDA](docs/mx330-baseline-and-setup.md#unified-cuda-on-the-mx330) |
 | **RTX 3070 Ti 8 GiB** (Linux) | Device BF16 (resident) | 2.43 / 1.57 s (1st/rpt) | 1.73 / 0.83 s | ~4.80 GiB | ~4.55–4.57 GiB | [Desktop CUDA](docs/desktop-cuda.md#compact-models-on-desktop-cuda) |
@@ -112,15 +112,14 @@ The laptop rows show single-process runs with fresh prompts, warm model files an
 
 1. **Port partial residency & 2-slot streaming to Z-Image 6B and FLUX.3:** Replace all-or-nothing `iris_dev_weights_fit()` in `iris_transformer_zimage.c` and `iris_transformer_flux3.c` using the FLUX.2 budget and `iris_dev_stage_*` overlap pattern.
 2. **Desktop GUI integration:** Expose the [progressive finish choice](README.md#choose-a-finish-after-the-preview) and clean predicted previews, keep cached prompt embeddings separate for Quality and Fast, add a mid-generation cancel hook, and serialize inference on one worker thread (progress callbacks and `iris_get_error()` are process-global).
-3. **Portable CPU inference.** Evaluate Qwen3 projections separately from the denoiser. See the [CPU plan](#portable-cpu-inference).
+3. **Portable CPU inference.** Extend the [CPU projection kernels](#portable-cpu-inference) to more x86 and Arm processors.
 4. **Broaden hardware validation.** Benchmark physical `SM 7.5` (Turing) and 4 GiB GPUs. Evaluate integrated GPUs with Vulkan or OpenVINO and investigate NPU support where available. Validate ROCm, Metal and full-checkpoint FLUX.3 as hardware and weights become available.
 
 ### Portable CPU inference
 
-**Shipped.** Quality and Fast share the [CPU INT8 kernel](iris_cpu_int8.c) for [single-block projections](docs/mx330-baseline-and-setup.md#cpu-int8-integration) and [double-block MLP and attention projections](docs/mx330-baseline-and-setup.md#double-block-vnni-integration) on image and text rows. Supported x86-64 OpenBLAS builds use AVX-512 VNNI and temporarily quantize activations in groups of 64, which can change the image. `make blas-portable` keeps a conservative baseline. Unsupported CPUs, shapes and workspace limits use the [FP32 fallback](iris_kernels.c), also selectable with `IRIS_CPU_VNNI=0`. [oneDNN comparison](docs/mx330-baseline-and-setup.md#onednn-and-custom-vnni-projections)
+**Shipped.** Quality and Fast share the [CPU INT8 kernel](iris_cpu_int8.c) for [Qwen3](docs/encoder-and-vae.md#cpu-vnni-integration), [single-block projections](docs/mx330-baseline-and-setup.md#cpu-int8-integration) and [double-block projections](docs/mx330-baseline-and-setup.md#double-block-vnni-integration). Supported x86-64 OpenBLAS builds use AVX-512 VNNI and temporarily quantize activations in groups of 64, which can change the image. `make blas-portable` keeps a conservative baseline. Unsupported CPUs, shapes and workspace limits use the [FP32 fallback](iris_kernels.c), also selectable with `IRIS_CPU_VNNI=0`. [oneDNN comparison](docs/mx330-baseline-and-setup.md#onednn-and-custom-vnni-projections)
 
-1. **Text encoding.** Validate [grouped VNNI in Qwen3](docs/encoder-and-vae.md#cpu-vnni-for-qwen3) on four-step Quality generation and longer contexts. Check padding rows separately because they still condition the denoiser. Keep the existing checkpoints and sampling code.
-2. **Extend CPU support.** Evaluate 256-bit AVX-VNNI, AVX2 and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
+**Next.** Evaluate 256-bit AVX-VNNI, AVX2 and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
 
 ### Research backlog
 

@@ -103,6 +103,8 @@ struct qwen3_model {
     safetensor_dtype_t embed_dtype;
     const float *embed_scales;  /* per-token scales for compact INT8 */
     float *int8_scratch;        /* one CPU projection tile */
+    size_t int8_scratch_bytes;
+    int vnni_calls;
 
     /* Transformer layers */
     qwen3_layer_t *layers;    /* [num_layers] */
@@ -217,8 +219,12 @@ static void qwen3_project(qwen3_model_t *model, float *y, const float *x,
         if (iris_cuda_offload_linear_int8_weights(y, x, weight->int8, weight->scales,
                                                   rows, in, out, short_text)) return;
 #endif
+        int mode = model->extraction_mode;
+        int flux2 = mode == QWEN3_EXTRACT_FLUX || mode == QWEN3_EXTRACT_QUALITY ||
+                    mode == QWEN3_EXTRACT_RDM;
         iris_linear_int8_cpu(y, x, weight->int8, weight->scales, rows, in, out,
-                             model->int8_scratch);
+                             model->int8_scratch, model->int8_scratch_bytes,
+                             flux2 ? &model->vnni_calls : NULL);
     } else if (weight->bf16) {
         iris_linear_nobias_bf16(y, x, weight->bf16, rows, in, out);
     } else {
@@ -1196,6 +1202,7 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
 #endif
 
     int load_on_demand = model->use_mmap && !model->int8_scratch;
+    model->vnni_calls = 0;
     int map_bf16 = 0;
 #ifdef IRIS_CUDA_UNIFIED
     map_bf16 = load_on_demand && iris_cuda_offload_available();
@@ -1257,6 +1264,9 @@ float *qwen3_forward(qwen3_model_t *model, const int *input_ids,
         iris_gpu_batch_end();
     }
 #endif
+
+    if (iris_verbose && model->vnni_calls)
+        fprintf(stderr, "Qwen3: %d CPU AVX-512 VNNI projections\n", model->vnni_calls);
 
     /* Build output embeddings */
 #if defined(USE_METAL) || defined(QWEN3_DEV)
@@ -2076,7 +2086,8 @@ static qwen3_model_t *qwen3_load(const char *model_dir, int use_mmap) {
         size_t width = (size_t)model->num_heads * model->head_dim;
         if (width < (size_t)model->hidden_size) width = model->hidden_size;
         if (width < (size_t)model->intermediate_size) width = model->intermediate_size;
-        model->int8_scratch = malloc(width * IRIS_INT8_TILE_ROWS * sizeof(float));
+        model->int8_scratch_bytes = width * IRIS_INT8_TILE_ROWS * sizeof(float);
+        model->int8_scratch = malloc(model->int8_scratch_bytes);
         if (!model->int8_scratch) goto error;
         model->use_mmap = 1;
         if (iris_verbose) fprintf(stderr, "Using compact INT8 Qwen3 encoder\n");

@@ -726,16 +726,17 @@ trials, and historical intermediate recipes, see
 
 On x86-64 OpenBLAS builds with a supported GCC or Clang, Iris checks for
 AVX-512 VNNI at runtime. When running on a compatible CPU, Quality and
-Fast use integer dot products for both single-block projections and for
-double-block MLP and attention projections on the image and text streams.
-Iris temporarily quantizes activations in groups of 64. The checkpoint
-stays unchanged, though the image can change for a given seed. Attention
-scores, softmax and Qwen3 still use FP32 CPU math.
+Fast use integer dot products for Qwen3 prompt encoding and for the
+single-block and double-block projections in the denoiser. Iris temporarily
+quantizes activations in groups of 64. The checkpoint stays unchanged,
+though the image can change for a given seed. Attention scores and softmax
+still use FP32 CPU math. Reusing saved embeddings skips Qwen3 entirely.
 
-Run with `-v` to see VNNI counts for double and single blocks. Set `IRIS_CPU_VNNI=0`
-to use the original FP32 path, which also runs automatically when VNNI
-is unavailable. Use `--blas-threads` to set the CPU thread count.
-See the [laptop checks](docs/mx330-baseline-and-setup.md#double-block-vnni-integration).
+Run with `-v` to see VNNI counts for Qwen3, double blocks and single blocks.
+Set `IRIS_CPU_VNNI=0` to use FP32 activations throughout, which also happens
+automatically when VNNI is unavailable. Use `--blas-threads` to set the CPU
+thread count. See the [encoder checks](docs/encoder-and-vae.md#cpu-vnni-integration)
+and [denoiser checks](docs/mx330-baseline-and-setup.md#double-block-vnni-integration).
 
 `make blas` optimizes for the build machine. For distribution, use
 `make blas-portable` with a BLAS library compatible with the target CPUs.

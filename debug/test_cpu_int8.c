@@ -74,6 +74,9 @@ int main(void) {
     /* Double-block text streams, using the shared Klein 4B tile. */
     check(48, 9216, 96, 4, 12288*256*4);
     check(128, 3072, 128, 4, 12288*256*4);
+    /* Qwen3 uses only real tokens for K/V and all context rows for down. */
+    check(43, 2560, 64, 4, 9728*256*4);
+    check(512, 9728, 32, 4, 9728*256*4);
     puts("CPU INT8 fallback and AVX-512 VNNI projections passed");
     return 0;
 }
