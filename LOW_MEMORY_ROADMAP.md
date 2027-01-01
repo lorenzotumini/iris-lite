@@ -55,7 +55,7 @@ The editing column applies to ordinary Klein; Fast is text-to-image only and sha
 | Original VAE tiled 3×3 GPU convs | Fallback / explicit | Fallback / explicit | Same | Yes | Yes | Encode (stride 1 & 2) & decode; `IRIS_CUDA_VAE=0` · [Log](docs/encoder-and-vae.md#tiled-fp32-original-vae-encode) |
 | Shared 3×3 neighborhood packing | Default | Default | Independent | Yes | Yes | x2plus, TAEF2, original VAE · `make test-cuda-conv` · [Log](docs/mx330-baseline-and-setup.md#packing-3x3-neighborhoods-on-cuda) |
 | Clean predicted previews & ref cache | Optional | Quality optional | — | Yes | Yes | Interactive ref cache (4 entries, 8 MiB) · [Log](docs/encoder-and-vae.md#prediction-integration) |
-| Host RAM release during final decode | Default | Default | Untested | Yes | Yes | `MADV_DONTNEED` + 32 MiB RGB tiles · [Log](docs/encoder-and-vae.md#host-ram-during-final-decode) |
+| Host RAM release during final decode | Default | Default | Untested | Yes | Yes | [Mapped page release](docs/encoder-and-vae.md#host-ram-during-final-decode) and [4 MiB CPU 3×3 tiles](docs/encoder-and-vae.md#shared-cpu-convolution-integration) |
 
 ## Current baseline snapshot (512×512, compact INT8, TAEF2)
 
@@ -63,7 +63,7 @@ The laptop rows show single-process runs with fresh prompts and PNG output. The 
 
 | Hardware | Build / automatic mode | Quality (4 steps) | Fast (1 step) | Peak RSS | Peak VRAM | Details |
 |---|---|---:|---:|---:|---:|---|
-| **i7-1065G7** (WSL2, 4 BLAS threads) | CPU AVX-512 VNNI | 73.87 s | 24.47 s | 4.52–4.58 GiB | — | [Qwen3 integration](docs/encoder-and-vae.md#cpu-vnni-integration) |
+| **i7-1065G7** (WSL2, 4 BLAS threads) | CPU AVX-512 VNNI | 73.87 s (earlier build) | 15.15 s | 4.40–4.58 GiB | — | [Quality](docs/encoder-and-vae.md#cpu-vnni-integration) · [Fast](docs/encoder-and-vae.md#shared-cpu-convolution-integration) |
 | **i7-1065G7** (WSL2, 4 BLAS threads) | CPU OpenBLAS (FP32 fallback) | 191.23 s | 62.09–67.14 s | 4.54–4.58 GiB | — | [Quality](docs/mx330-baseline-and-setup.md#four-step-quality-on-the-laptop-cpu) · [Fast](docs/mx330-baseline-and-setup.md#avx-512-vnni-projections) |
 | **MX330 2 GiB** (WSL2, 4 BLAS threads) | Hybrid (FP32/INT8) | 31.87 s | 10.46 s | 4.16 GiB | 345–363 MiB | [Unified CUDA](docs/mx330-baseline-and-setup.md#unified-cuda-on-the-mx330) |
 | **RTX 3070 Ti 8 GiB** (Linux) | Device BF16 (resident) | 2.43 / 1.57 s (1st/rpt) | 1.73 / 0.83 s | ~4.80 GiB | ~4.55–4.57 GiB | [Desktop CUDA](docs/desktop-cuda.md#compact-models-on-desktop-cuda) |
@@ -121,7 +121,7 @@ The laptop rows show single-process runs with fresh prompts and PNG output. The 
 
 The [VNNI kernel](docs/mx330-baseline-and-setup.md#vnni-cache-reuse-and-loop-unrolling) unrolls all 16 dot-product iterations per group, keeping the same activation and weight layouts. FLUX.2 [BLAS attention](docs/mx330-baseline-and-setup.md#tiled-cpu-attention) shares one tiled implementation across both block types, generation and editing, and compact and original checkpoints.
 
-**Next.** Validate [4 MiB tiles and whole-row copies](docs/encoder-and-vae.md#cpu-taef2-convolution-tiles) on the original VAE and x2plus before integrating the CPU TAEF2 results into [shared 3×3 convolution](iris_kernels.c).
+TAEF2, the original VAE and x2plus share [tiled CPU convolution](docs/encoder-and-vae.md#shared-cpu-convolution-integration). The BLAS path targets 4 MiB per 3×3 tile and copies contiguous rows for stride one with one pixel of padding.
 
 **Portability.** Validate AVX2 on a physical AVX2-only processor. Evaluate 256-bit AVX-VNNI and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
 

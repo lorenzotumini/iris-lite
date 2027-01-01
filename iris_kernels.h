@@ -125,7 +125,7 @@ void iris_gpu_end_batch(void);
  * in: [batch, in_ch, H, W]
  * weight: [out_ch, in_ch, kH, kW]
  * bias: [out_ch] (can be NULL)
- * out: [batch, out_ch, outH, outW]
+ * out: [batch, out_ch, outH, outW] (must not overlap in)
  */
 void iris_conv2d(float *out, const float *in, const float *weight, const float *bias,
                  int batch, int in_ch, int out_ch, int H, int W,

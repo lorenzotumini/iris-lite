@@ -780,6 +780,7 @@ The reference tests use the original BF16 `flux-klein-4b` checkpoint.
 ```bash
 make test-compact    # Exercise both compact models
 make test-cpu-int8   # Check CPU dispatch, partial tiles and grouped dot products without weights
+make test-cpu-conv   # Check tiled BLAS convolution and VAE scratch space without weights
 make test-cuda-policy   # Check selection rules without a GPU or weights
 make test-cuda-compact  # Compare Quality pixels at 3,072 and 1,280 MiB loader limits (Linux CUDA)
 make test-cuda-bf16 MODEL_DIR=flux-klein-4b  # Compare original VAE pixels at 6 and 2 GiB

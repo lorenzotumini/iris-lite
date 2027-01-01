@@ -324,8 +324,10 @@ static void resblock_forward(float *out, const float *x,
                     batch, in_ch, H, W, num_groups, eps);
     swish_inplace(work, batch * in_ch * spatial);
 
-    /* Conv1: in_ch -> out_ch */
-    float *conv1_out = work + batch * in_ch * spatial;
+    /* Both convolutions read from work. Leave room for the wider input
+     * so one output tile cannot overwrite the next tile's input. */
+    int work_ch = in_ch > out_ch ? in_ch : out_ch;
+    float *conv1_out = work + (size_t)batch * work_ch * spatial;
     conv(conv1_out, work, block->conv1_weight, block->conv1_bias,
          batch, in_ch, out_ch, H, W, 3, 3, 1, 1);
 

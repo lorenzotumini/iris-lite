@@ -1,6 +1,6 @@
 # Text encoding, reference images and VAE decoding
 
-This document covers Qwen3 prompt encoding, text conditioning, reference encoding and image decoding on the MX330.
+This document covers Qwen3 prompt encoding, text conditioning, reference encoding and image decoding on the laptop CPU and MX330.
 
 - [Qwen3 padding skip and exact embedding reuse](#qwen3-padding-skip-and-exact-embedding-reuse)
 - [Shorter Quality text conditioning](#shorter-quality-text-conditioning)
@@ -20,6 +20,7 @@ This document covers Qwen3 prompt encoding, text conditioning, reference encodin
   - [TAEF2 decoding in strips](#taef2-decoding-in-strips)
   - [TAEF2 on CPU (OpenBLAS)](#taef2-on-cpu-openblas)
   - [CPU TAEF2 convolution tiles](#cpu-taef2-convolution-tiles)
+  - [Shared CPU convolution integration](#shared-cpu-convolution-integration)
 - [Predicted previews during four-step Quality sampling](#predicted-previews-during-four-step-quality-sampling)
   - [Prediction integration](#prediction-integration)
 - [Reference caching and the TAEF2 encoder](#reference-caching-and-the-taef2-encoder)
@@ -749,8 +750,8 @@ and four OpenBLAS threads.
 
 **Where the time went.** [CPU convolution](../iris_kernels.c) builds a
 matrix of input neighborhoods (`im2col`) for each BLAS multiplication.
-One 64-channel 3×3 layer at 512×512 uses 576 MiB for that matrix. The
-existing limit is 1 GiB for these layers and 32 MiB for RGB output.
+One untiled 64-channel 3×3 layer at 512×512 uses 576 MiB for that matrix.
+The baseline limit was 1 GiB for these layers and 32 MiB for RGB output.
 In an instrumented baseline, filling the matrices took 2.56 of 4.55 s
 to encode and 2.67 of 4.86 s to decode. Multiplication accounted for
 another 1.72 and 1.86 s respectively.
@@ -783,11 +784,57 @@ synthetic 384×320 and 768×512 inputs. At 768×512, decode took 7.74 → 2.88 s
 and peak RSS fell from 1,179 to 312 MiB in one pair. Other BLAS kernels
 or tile boundaries can change rounding.
 
-Prefer the 4 MiB target and row copies for TAEF2. Check original VAE and
-x2plus separately before changing the shared convolution defaults.
 Peak RSS here covers a standalone process. A full generation can peak
 during an earlier phase. Local scripts, logs and the scratch patch are
 in `misc/tae-tiles-p3EFla` (ignored by Git).
+
+### Shared CPU convolution integration
+
+The [BLAS convolution](../iris_kernels.c) now targets 4 MiB of temporary
+storage per 3×3 tile, with a minimum of one output row. For stride one
+and one pixel of padding, each kernel tap copies a contiguous span and
+zeros the borders. Strided layers still gather individual pixels.
+TAEF2, the original VAE and x2plus share this CPU path. The GPU kernels
+are unchanged.
+
+The original VAE encoder exposed a scratch overlap during the trial.
+In a residual block that doubles the channel count, the second convolution
+reads twice as many channels as the first. Its output started halfway
+through that input. Packing the entire input before writing output hid
+the overlap. With tiles, earlier writes corrupted subsequent reads.
+The [residual block](../iris_vae.c) now places the output after the wider
+input within the existing workspace.
+
+**Standalone checks.** We used the same saved Fast portrait, resized
+for the smaller cases, on AC with four OpenBLAS threads on the i7-1065G7.
+Each encoder ran on the same RGB input and each decoder used a fixed
+baseline latent. x2plus includes reading its local weights and the
+default color correction. The TAEF2 controls are the two-run averages
+above. The remaining entries are individual runs in fresh WSL2 processes.
+
+| CPU operation | Before | Integrated | Peak RSS before → after |
+|---|---:|---:|---:|
+| TAEF2 encode, 512×512 | 4.09 s | 1.39 s | 787 → 214 MiB |
+| TAEF2 decode, 512×512 | 4.89 s | 1.71 s | 790 → 212 MiB |
+| Original VAE encode, 256×256 | 3.67 s | 2.16 s | 747 → 486 MiB |
+| Original VAE decode, 256×256 | 7.89 s | 4.61 s | 1,150 → 574 MiB |
+| x2plus, 192×192 → 384×384 | 13.33 s | 4.08 s | 202 → 93 MiB |
+
+Both encoders matched their complete FP32 latents byte for byte. Both
+decoders and x2plus matched every RGB byte. These comparisons use the
+local OpenBLAS build. Other BLAS implementations can round differently.
+
+**Full generation.** The 512×512 Fast portrait (seed 5101, fresh prompt,
+VNNI) took 15.15 s wall time including PNG output. Denoising took
+12.44 s and TAEF2 decode 1.7 s. Its PNG matched the [previous 19.29 s
+run](mx330-baseline-and-setup.md#vnni-cache-reuse-and-loop-unrolling).
+Those runs were separate, with different file I/O and denoising times.
+Peak RSS stayed at 4,509 MiB in both. WSL recorded no swap I/O during
+the integrated measurements.
+
+`make test-cpu-conv` checks padding, strides, batches, bias, partial tiles
+and the expanding VAE block without model weights. Local logs and scripts
+are in `misc/conv-cpu-ysL0Ea` (ignored by Git).
 
 ---
 
@@ -1095,8 +1142,10 @@ on the read-only transformer shards and optional INT8 sidecar after the
 last step. The next image can reuse the transformer. Linux may retain
 file data in its reclaimable page cache. Each host VAE pass allocates
 scratch for its image dimensions and frees it on return, including
-reference encoding. BLAS convolutions with three output channels use
-a 32 MiB tile budget. The hybrid GPU convolution schedule is unchanged.
+reference encoding. The runs below used a 32 MiB tile budget for BLAS
+convolutions with three output channels. [Shared CPU convolution](#shared-cpu-convolution-integration)
+later reduced the target for all 3×3 layers to 4 MiB. The hybrid GPU
+convolution schedule is unchanged.
 
 MX330 under WSL, four OpenBLAS threads, 6.87 GiB compact INT8 model,
 saved bookshop embedding, seed 56, one step at 512×512. Each process

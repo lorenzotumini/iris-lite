@@ -401,9 +401,11 @@ void iris_conv2d(float *out, const float *in, const float *weight, const float *
 #ifdef USE_BLAS
     /* im2col + BLAS optimization with tiling for large convolutions */
     size_t col_size = (size_t)in_ch * kH * kW * outH * outW;
-    /* The final RGB projection has very little reuse per column. Stream
-     * smaller tiles instead of materializing up to 1 GiB for three rows. */
-    size_t max_col_bytes = (out_ch == 3 ? 32u : 1024u) * 1024 * 1024;
+    /* Pack 3x3 neighborhoods in small tiles for better cache locality.
+     * A full 64-channel 512x512 matrix would occupy 576 MiB. */
+    int is_3x3 = kH == 3 && kW == 3;
+    size_t tile_mib = is_3x3 ? 4u : (out_ch == 3 ? 32u : 1024u);
+    size_t max_col_bytes = tile_mib * 1024 * 1024;
     size_t max_col_size = max_col_bytes / sizeof(float);
 
     /* For large convolutions, process in row tiles */
@@ -437,15 +439,24 @@ void iris_conv2d(float *out, const float *in, const float *weight, const float *
             for (int ic = 0; ic < in_ch; ic++) {
                 for (int kh = 0; kh < kH; kh++) {
                     for (int kw = 0; kw < kW; kw++) {
-                        for (int oh = tile_start; oh < tile_end; oh++) {
-                            for (int ow = 0; ow < outW; ow++) {
-                                int ih = oh * stride - padding + kh;
-                                int iw = ow * stride - padding + kw;
-                                int col_idx = col_row * tile_pixels + (oh - tile_start) * outW + ow;
-                                if (ih >= 0 && ih < H && iw >= 0 && iw < W) {
-                                    col[col_idx] = in_b[ic * H * W + ih * W + iw];
-                                } else {
-                                    col[col_idx] = 0.0f;
+                        float *row = col + (size_t)col_row * tile_pixels;
+                        for (int oh = tile_start; oh < tile_end; oh++, row += outW) {
+                            int ih = oh * stride - padding + kh;
+                            if (ih < 0 || ih >= H) {
+                                memset(row, 0, outW * sizeof(float));
+                                continue;
+                            }
+                            const float *src = in_b + ((size_t)ic * H + ih) * W;
+                            if (is_3x3 && stride == 1 && padding == 1) {
+                                /* Each tap shifts a whole row by at most one pixel. */
+                                int left = kw == 0, right = kw == 2;
+                                if (left) row[0] = 0;
+                                if (right) row[W-1] = 0;
+                                memcpy(row + left, src + right, (W - left - right) * sizeof(float));
+                            } else {
+                                for (int ow = 0; ow < outW; ow++) {
+                                    int iw = ow * stride - padding + kw;
+                                    row[ow] = iw >= 0 && iw < W ? src[iw] : 0.0f;
                                 }
                             }
                         }

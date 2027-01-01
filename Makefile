@@ -50,6 +50,7 @@ endif
 	@echo "  make test     - Run inference test"
 	@echo "  make test-cpu-int8 - Check CPU INT8 dispatch and grouped projections"
 	@echo "  make test-cpu-attention - Check tiled BLAS attention without model weights"
+	@echo "  make test-cpu-conv - Check tiled BLAS convolution without model weights"
 	@echo "  make test-compact - Check installed Quality and Fast models"
 	@echo "  make test-cuda-compact - Compare streamed and resident Quality outputs on CUDA"
 	@echo "  make test-cuda-bf16    - Compare BF16 CUDA outputs under different VRAM budgets"
@@ -81,11 +82,11 @@ generic: clean $(TARGET) $(LIB)
 # Backend: blas (Accelerate on macOS, OpenBLAS on Linux)
 # =============================================================================
 ifeq ($(UNAME_S),Darwin)
-blas test-cpu-attention: CFLAGS = $(CFLAGS_BASE) -DUSE_BLAS -DACCELERATE_NEW_LAPACK
-blas test-cpu-attention: LDFLAGS += -framework Accelerate
+blas test-cpu-attention test-cpu-conv: CFLAGS = $(CFLAGS_BASE) -DUSE_BLAS -DACCELERATE_NEW_LAPACK
+blas test-cpu-attention test-cpu-conv: LDFLAGS += -framework Accelerate
 else
-blas test-cpu-attention: CFLAGS = $(CFLAGS_BASE) -DUSE_BLAS -DUSE_OPENBLAS -I/usr/include/openblas
-blas test-cpu-attention: LDFLAGS += -lopenblas
+blas test-cpu-attention test-cpu-conv: CFLAGS = $(CFLAGS_BASE) -DUSE_BLAS -DUSE_OPENBLAS -I/usr/include/openblas
+blas test-cpu-attention test-cpu-conv: LDFLAGS += -lopenblas
 endif
 blas: clean $(TARGET) $(LIB)
 	@echo ""
@@ -222,7 +223,12 @@ test:
 test-quick:
 	@python3 run_test.py --flux-binary ./$(TARGET) --quick
 
-.PHONY: test-cpu-int8 test-cpu-attention
+.PHONY: test-cpu-int8 test-cpu-attention test-cpu-conv
+test-cpu-conv:
+	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
+	$(CC) $(CFLAGS) -I. debug/test_cpu_conv.c $(filter-out iris_vae.c,$(SRCS)) $(LDFLAGS) -pthread -o "$$tmp/test"; \
+	OPENBLAS_NUM_THREADS=3 "$$tmp/test"
+
 test-cpu-attention:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
 	$(CC) $(CFLAGS) -I. debug/test_cpu_attention.c $(filter-out iris_transformer_flux.c,$(SRCS)) $(LDFLAGS) -pthread -o "$$tmp/test"; \
