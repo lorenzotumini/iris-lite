@@ -98,6 +98,9 @@ static double tf_get_time_ms(void) {
 #endif
 #include <pthread.h>
 #include <unistd.h>
+#ifdef USE_OPENBLAS
+extern int openblas_get_num_threads(void);
+#endif
 #endif
 
 /* Use Metal for GPU acceleration when available */
@@ -302,7 +305,8 @@ typedef struct iris_transformer_flux {
     float *attn_k_t;                /* [max_seq, hidden] transposed K */
     float *attn_v_t;                /* [max_seq, hidden] transposed V */
     float *attn_out_t;              /* [max_seq, hidden] transposed output */
-    float *attn_scores;             /* [num_heads, seq, seq] attention scores (BLAS/Metal only) */
+    float *attn_scores;             /* Per-worker BLAS tiles or full Metal scores */
+    int attn_workers;               /* Set when sizing the BLAS workspace */
     size_t attn_scores_alloc;       /* Currently allocated size in bytes */
     int work_seq_alloc;             /* Currently allocated sequence length for work buffers */
     float *attn_cat_k;              /* [max_seq, hidden] concatenated K */
@@ -1493,16 +1497,34 @@ static void transpose_hsd_to_shd(float *out, const float *in,
 }
 #endif /* USE_METAL */
 
-/* Ensure attn_scores buffer is large enough for current sequence lengths.
- * Only needed for BLAS/Metal paths - flash attention doesn't use this buffer.
- * Returns 0 on success, -1 on allocation failure.
- */
+#ifdef USE_BLAS
+enum { ATTN_TILE_ROWS = 256 };
+
+static int attention_workers(int heads) {
+#ifdef USE_OPENBLAS
+    int workers = openblas_get_num_threads();
+#else
+    int workers = (int)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    if (workers < 1) return 1;
+    return workers < heads ? workers : heads;
+}
+#endif
+
+/* BLAS needs one query tile per worker. Metal's batched fallback still
+ * needs the full score matrix, which also accommodates the CPU tiles. */
 static int ensure_attn_scores(iris_transformer_flux_t *tf, int img_seq, int txt_seq) {
 #if defined(USE_METAL) || defined(USE_BLAS)
     int total_seq = img_seq + txt_seq;
-    /* Need space for num_heads * max_seq * max_seq where max_seq = total_seq
-     * This covers both self-attention and joint attention needs */
+#ifdef USE_BLAS
+    tf->attn_workers = attention_workers(tf->num_heads);
+#endif
+#ifdef USE_METAL
     size_t needed = (size_t)tf->num_heads * total_seq * total_seq * sizeof(float);
+#else
+    int rows = total_seq < ATTN_TILE_ROWS ? total_seq : ATTN_TILE_ROWS;
+    size_t needed = (size_t)tf->attn_workers * rows * total_seq * sizeof(float);
+#endif
 
     if (tf->attn_scores_alloc < needed) {
         free(tf->attn_scores);
@@ -1598,104 +1620,82 @@ static int ensure_work_buffers(iris_transformer_flux_t *tf, int total_seq) {
     return 0;
 }
 
-/* ========================================================================
- * Thread-parallel attention for BLAS path.
- * Per-head sgemm is too small for BLAS internal threading, so we
- * parallelize across heads using pthreads instead.
- * ======================================================================== */
-
 #ifdef USE_BLAS
-/* Work descriptor for self-attention (single blocks) */
+/* Single blocks supply one stream. Joint attention supplies text first,
+ * then image, so both queries see the same ordered set of keys. */
 typedef struct {
     const float *q, *k, *v;
-    float *out, *scores;
-    int seq, head_dim, hidden;
-    float scale;
-    int head_start, head_end;
-} mha_thread_work_t;
+    float *out;
+    int rows;
+} attn_stream_t;
 
-static void *mha_thread_worker(void *arg) {
-    mha_thread_work_t *w = (mha_thread_work_t *)arg;
-    for (int h = w->head_start; h < w->head_end; h++) {
-        const float *qh = w->q + h * w->head_dim;
-        const float *kh = w->k + h * w->head_dim;
-        const float *vh = w->v + h * w->head_dim;
-        float *oh = w->out + h * w->head_dim;
-        float *sh = w->scores + (size_t)h * w->seq * w->seq;
-
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                    w->seq, w->seq, w->head_dim,
-                    w->scale, qh, w->hidden, kh, w->hidden,
-                    0.0f, sh, w->seq);
-        iris_softmax_cpu(sh, w->seq, w->seq);
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                    w->seq, w->head_dim, w->seq,
-                    1.0f, sh, w->seq, vh, w->hidden,
-                    0.0f, oh, w->hidden);
-    }
-    return NULL;
-}
-
-/* Work descriptor for joint attention (double blocks) */
 typedef struct {
-    const float *img_q, *txt_q, *cat_k, *cat_v;
-    float *img_out, *txt_out, *scores;
-    int img_seq, txt_seq, total_seq, head_dim, hidden;
+    const attn_stream_t *streams;
+    int count, seq, dim, hidden;
+    int first_head, end_head;
     float scale;
-    int head_start, head_end;
-} joint_attn_thread_work_t;
+    float *k, *v, *scores;
+} attn_job_t;
 
-static void *joint_attn_thread_worker(void *arg) {
-    joint_attn_thread_work_t *w = (joint_attn_thread_work_t *)arg;
-    for (int h = w->head_start; h < w->head_end; h++) {
-        const float *img_qh = w->img_q + h * w->head_dim;
-        const float *txt_qh = w->txt_q + h * w->head_dim;
-        const float *kh = w->cat_k + h * w->head_dim;
-        const float *vh = w->cat_v + h * w->head_dim;
-        float *img_oh = w->img_out + h * w->head_dim;
-        float *txt_oh = w->txt_out + h * w->head_dim;
-        float *img_sh = w->scores + (size_t)h * w->total_seq * w->total_seq;
-        float *txt_sh = img_sh + (size_t)w->img_seq * w->total_seq;
-
-        /* Image attention */
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                    w->img_seq, w->total_seq, w->head_dim,
-                    w->scale, img_qh, w->hidden, kh, w->hidden,
-                    0.0f, img_sh, w->total_seq);
-        iris_softmax_cpu(img_sh, w->img_seq, w->total_seq);
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                    w->img_seq, w->head_dim, w->total_seq,
-                    1.0f, img_sh, w->total_seq, vh, w->hidden,
-                    0.0f, img_oh, w->hidden);
-
-        /* Text attention */
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                    w->txt_seq, w->total_seq, w->head_dim,
-                    w->scale, txt_qh, w->hidden, kh, w->hidden,
-                    0.0f, txt_sh, w->total_seq);
-        iris_softmax_cpu(txt_sh, w->txt_seq, w->total_seq);
-        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                    w->txt_seq, w->head_dim, w->total_seq,
-                    1.0f, txt_sh, w->total_seq, vh, w->hidden,
-                    0.0f, txt_oh, w->hidden);
+static void *attention_worker(void *arg) {
+    const attn_job_t *job = arg;
+    int dim = job->dim, seq = job->seq, hidden = job->hidden;
+    for (int h = job->first_head; h < job->end_head; h++) {
+        /* Pack this head once, reusing the transposition buffers across
+         * heads. All query tiles share these contiguous K and V rows. */
+        size_t dst = 0;
+        for (int i = 0; i < job->count; i++) {
+            const attn_stream_t *s = &job->streams[i];
+            for (int r = 0; r < s->rows; r++) {
+                size_t src = (size_t)r * hidden + h * dim;
+                memcpy(job->k + dst, s->k + src, dim * sizeof(float));
+                memcpy(job->v + dst, s->v + src, dim * sizeof(float));
+                dst += dim;
+            }
+        }
+        for (int i = 0; i < job->count; i++) {
+            const attn_stream_t *s = &job->streams[i];
+            for (int r = 0; r < s->rows; r += ATTN_TILE_ROWS) {
+                int rows = s->rows - r;
+                if (rows > ATTN_TILE_ROWS) rows = ATTN_TILE_ROWS;
+                size_t offset = (size_t)r * hidden + h * dim;
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                            rows, seq, dim, job->scale, s->q + offset, hidden,
+                            job->k, dim, 0.0f, job->scores, seq);
+                iris_softmax_cpu(job->scores, rows, seq);
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                            rows, dim, seq, 1.0f, job->scores, seq,
+                            job->v, dim, 0.0f, s->out + offset, hidden);
+            }
+        }
     }
     return NULL;
 }
 
-/* Get number of threads for head-parallel attention.
- * Uses CPU core count, capped to divide num_heads evenly. */
-static int get_attn_num_threads(int heads) {
-    static int cached = 0;
-    if (cached) return cached;
-    int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu < 2) { cached = 1; return 1; }
-    if (ncpu > heads) ncpu = heads;
-    /* Round down to divide heads evenly */
-    while (heads % ncpu != 0) ncpu--;
-    cached = ncpu;
-    return cached;
+static void attention_blas(iris_transformer_flux_t *tf, const attn_stream_t *streams,
+                           int count, int seq, int heads, int dim, float scale) {
+    int workers = tf->attn_workers;
+    int rows = seq < ATTN_TILE_ROWS ? seq : ATTN_TILE_ROWS;
+    pthread_t threads[workers];
+    attn_job_t jobs[workers];
+    int started[workers];
+    for (int t = 0; t < workers; t++) {
+        size_t offset = (size_t)t * seq * dim;
+        jobs[t] = (attn_job_t){
+            .streams = streams, .count = count, .seq = seq,
+            .dim = dim, .hidden = heads * dim, .scale = scale,
+            .first_head = t * heads / workers, .end_head = (t + 1) * heads / workers,
+            .k = tf->attn_k_t + offset, .v = tf->attn_v_t + offset,
+            .scores = tf->attn_scores + (size_t)t * rows * seq,
+        };
+        started[t] = t + 1 < workers &&
+                     pthread_create(&threads[t], NULL, attention_worker, &jobs[t]) == 0;
+        if (!started[t]) attention_worker(&jobs[t]);
+    }
+    for (int t = 0; t < workers; t++)
+        if (started[t]) pthread_join(threads[t], NULL);
 }
-#endif /* USE_BLAS */
+#endif
 
 /* Multi-head attention with BLAS optimization
  * Uses pre-allocated workspace buffers from transformer struct
@@ -1737,57 +1737,8 @@ static void mha_forward(float *out, const float *q, const float *k, const float 
 
     /* CPU fallback: Use BLAS-optimized attention (faster) or flash attention (memory-efficient) */
 #ifdef USE_BLAS
-    /* BLAS path: thread-parallel per-head attention.
-     * Q, K, V are [seq, heads*head_dim] layout. We use lda=hidden to stride
-     * over heads, reading head_dim elements per row directly.
-     * Per-head sgemm is too small for BLAS internal threading, so we
-     * parallelize across heads with pthreads for better core utilization. */
-    {
-        int hidden = tf->num_heads * head_dim;
-        float *scores = tf->attn_scores;
-        int nthreads = get_attn_num_threads(tf->num_heads);
-        int heads_per_thread = tf->num_heads / nthreads;
-
-        if (nthreads <= 1) {
-            /* Serial fallback */
-            for (int h = 0; h < tf->num_heads; h++) {
-                const float *qh = q + h * head_dim;
-                const float *kh = k + h * head_dim;
-                const float *vh = v + h * head_dim;
-                float *oh = out + h * head_dim;
-                float *sh = scores + (size_t)h * seq * seq;
-
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                            seq, seq, head_dim,
-                            scale, qh, hidden, kh, hidden,
-                            0.0f, sh, seq);
-                iris_softmax(sh, seq, seq);
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                            seq, head_dim, seq,
-                            1.0f, sh, seq, vh, hidden,
-                            0.0f, oh, hidden);
-            }
-        } else {
-            pthread_t threads[nthreads];
-            mha_thread_work_t work[nthreads];
-            int ok[nthreads];
-            for (int t = 0; t < nthreads; t++) {
-                work[t] = (mha_thread_work_t){
-                    .q = q, .k = k, .v = v,
-                    .out = out, .scores = scores,
-                    .seq = seq, .head_dim = head_dim, .hidden = hidden,
-                    .scale = scale,
-                    .head_start = t * heads_per_thread,
-                    .head_end = (t + 1) * heads_per_thread,
-                };
-                ok[t] = pthread_create(&threads[t], NULL, mha_thread_worker, &work[t]) == 0;
-                if (!ok[t]) mha_thread_worker(&work[t]);
-            }
-            for (int t = 0; t < nthreads; t++) {
-                if (ok[t]) pthread_join(threads[t], NULL);
-            }
-        }
-    }
+    const attn_stream_t stream = {q, k, v, out, seq};
+    attention_blas(tf, &stream, 1, seq, heads, head_dim, scale);
 #else
     /* Generic fallback: Use flash attention (memory-efficient, no transpose needed) */
     iris_flash_attention(out, q, k, v, seq, seq, tf->num_heads, head_dim, scale);
@@ -1803,9 +1754,10 @@ static void joint_attention(float *img_out, float *txt_out,
                             int img_seq, int txt_seq, int heads, int head_dim,
                             iris_transformer_flux_t *tf) {
     int total_seq = img_seq + txt_seq;
-    int hidden = heads * head_dim;
     float scale = 1.0f / sqrtf((float)head_dim);
 
+#if defined(IRIS_CUDA_UNIFIED) || defined(USE_METAL) || !defined(USE_BLAS)
+    int hidden = heads * head_dim;
     /* Use pre-allocated buffers for K/V concatenation */
     float *cat_k = tf->attn_cat_k;
     float *cat_v = tf->attn_cat_v;
@@ -1865,74 +1817,15 @@ static void joint_attention(float *img_out, float *txt_out,
         return;
     }
 #endif
+#endif
 
     /* CPU fallback: Use BLAS-optimized attention (faster) or flash attention (memory-efficient) */
 #ifdef USE_BLAS
-    /* BLAS path: thread-parallel per-head joint attention.
-     * All tensors are [seq, heads*head_dim] layout, use lda=hidden for strides.
-     * Each head gets its own scores slice for thread safety. */
-    {
-        float *scores = tf->attn_scores;
-        int nthreads = get_attn_num_threads(heads);
-        int heads_per_thread = heads / nthreads;
-
-        if (nthreads <= 1) {
-            /* Serial fallback */
-            for (int h = 0; h < heads; h++) {
-                const float *img_qh = img_q + h * head_dim;
-                const float *txt_qh = txt_q + h * head_dim;
-                const float *kh = cat_k + h * head_dim;
-                const float *vh = cat_v + h * head_dim;
-                float *img_oh = img_out + h * head_dim;
-                float *txt_oh = txt_out + h * head_dim;
-                float *img_sh = scores + (size_t)h * total_seq * total_seq;
-                float *txt_sh = img_sh + (size_t)img_seq * total_seq;
-
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                            img_seq, total_seq, head_dim,
-                            scale, img_qh, hidden, kh, hidden,
-                            0.0f, img_sh, total_seq);
-                iris_softmax(img_sh, img_seq, total_seq);
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                            img_seq, head_dim, total_seq,
-                            1.0f, img_sh, total_seq, vh, hidden,
-                            0.0f, img_oh, hidden);
-
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
-                            txt_seq, total_seq, head_dim,
-                            scale, txt_qh, hidden, kh, hidden,
-                            0.0f, txt_sh, total_seq);
-                iris_softmax(txt_sh, txt_seq, total_seq);
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
-                            txt_seq, head_dim, total_seq,
-                            1.0f, txt_sh, total_seq, vh, hidden,
-                            0.0f, txt_oh, hidden);
-            }
-        } else {
-            pthread_t threads[nthreads];
-            joint_attn_thread_work_t work[nthreads];
-            int ok[nthreads];
-            for (int t = 0; t < nthreads; t++) {
-                work[t] = (joint_attn_thread_work_t){
-                    .img_q = img_q, .txt_q = txt_q,
-                    .cat_k = cat_k, .cat_v = cat_v,
-                    .img_out = img_out, .txt_out = txt_out,
-                    .scores = scores,
-                    .img_seq = img_seq, .txt_seq = txt_seq,
-                    .total_seq = total_seq,
-                    .head_dim = head_dim, .hidden = hidden,
-                    .scale = scale,
-                    .head_start = t * heads_per_thread,
-                    .head_end = (t + 1) * heads_per_thread,
-                };
-                ok[t] = pthread_create(&threads[t], NULL, joint_attn_thread_worker, &work[t]) == 0;
-                if (!ok[t]) joint_attn_thread_worker(&work[t]);
-            }
-            for (int t = 0; t < nthreads; t++) {
-                if (ok[t]) pthread_join(threads[t], NULL);
-            }
-        }
-    }
+    const attn_stream_t streams[] = {
+        {txt_q, txt_k, txt_v, txt_out, txt_seq},
+        {img_q, img_k, img_v, img_out, img_seq},
+    };
+    attention_blas(tf, streams, 2, total_seq, heads, head_dim, scale);
 #else
     /* Generic fallback: Use flash attention (memory-efficient, no transpose needed) */
     iris_flash_attention(img_out, img_q, cat_k, cat_v,

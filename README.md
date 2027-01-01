@@ -743,7 +743,16 @@ and [VNNI denoiser checks](docs/mx330-baseline-and-setup.md#double-block-vnni-in
 `make blas` optimizes for the build machine. For distribution, use
 `make blas-portable` with a BLAS library compatible with the target CPUs.
 This removes the global `-march=native` flag while keeping the specialized
-kernel behind the runtime check.
+kernels behind runtime checks.
+
+### CPU attention
+
+FLUX.2 BLAS builds process self-attention and joint attention in tiles
+of up to 256 query rows. Each row still attends to every key. This
+keeps the score buffer small for large images and reference edits,
+including on CPUs without INT8 acceleration. On OpenBLAS,
+`--blas-threads` also controls the number of attention workers, up to
+the number of heads. See the [memory and timing checks](docs/mx330-baseline-and-setup.md#tiled-cpu-attention).
 
 ### Build dependencies and utilities
 

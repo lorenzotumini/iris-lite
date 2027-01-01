@@ -14,6 +14,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Double-block VNNI projections](#double-block-vnni-projections)
 - [Double-block VNNI integration](#double-block-vnni-integration)
 - [AVX2 CPU projections](#avx2-cpu-projections)
+- [Tiled CPU attention](#tiled-cpu-attention)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -643,6 +644,88 @@ kernel test selected AVX2 on Haswell and FP32 on Nehalem. The generic
 build of the test used FP32. All three FLUX.2 references passed with
 the CUDA build on the MX330. Local images, logs and replay code are
 in `misc/cpu-avx2-3aehEs` (ignored by Git).
+
+## Tiled CPU attention
+
+The [FLUX.2 BLAS path](../iris_transformer_flux.c) now processes up to
+256 queries at a time in single and double blocks. Each worker packs
+one head's keys and values into existing transpose buffers. Joint
+attention packs text first, then image and reference tokens. Every
+query still uses all keys and one FP32 softmax across the complete row.
+The same code handles compact and original checkpoints. The generic
+flash attention path and GPU kernels are unchanged.
+
+OpenBLAS uses up to one head worker per configured BLAS thread, capped
+at the number of heads. Workers handle any remaining heads when the
+split is uneven. The previous implementation cached the worker
+count selected for the first model. BLAS builds now size their score
+buffer for `workers × min(256, tokens) × tokens` floats instead of
+`heads × tokens × tokens`. As before, a larger allocation is reused
+for later smaller calls. Metal builds retain full score storage for
+the batched GPU fallback.
+
+### Attention replays
+
+On 2027-01-01 we compared the previous code at `8ef23ec` and the
+integrated code on the i7-1065G7 in WSL2. We used four OpenBLAS
+threads, AC power and deterministic FP32 inputs with 24 heads of
+width 128. Each shape had 128 text tokens plus one token per 16×16
+image patch. Timings include packing, thread startup and both matrix
+products. We ran the previous version, the tiled version twice, then
+the previous version again, with one warm-up per process.
+
+| Image size | Tokens | Score buffer, old → tiled | Self attention, ms | Joint attention, ms | Timed calls per version and type |
+|---|---:|---:|---:|---:|---:|
+| 512×512 | 1,152 | 121.5 → 4.5 MiB | 165.7 → 138.0 | 168.6 → 145.7 | 6 |
+| 768×768 | 2,432 | 541.5 → 9.5 MiB | 654.0 → 569.3 | 663.8 → 674.3 | 4 |
+| 1024×1024 | 4,224 | 1,633.5 → 16.5 MiB | 1,955.3 → 2,011.4 | 2,374.9 → 1,949.3 | 2 |
+
+These are median times for one attention call. All 12 tiled outputs
+matched the corresponding previous output byte for byte. At 1024×1024
+the joint attention harness used about 238 MiB peak RSS versus 1,957 MiB
+previously. These processes held synthetic inputs and outputs without
+model weights. The memory reduction is consistent across sizes. The
+timings vary too much to claim a speedup at every resolution. WSL
+recorded no swap I/O during the comparison.
+
+The initial sweep at 1,152 tokens included 64, 128, 256, 384 and 512
+query rows. With eight workers and strided K/V, 64 rows increased median
+self-attention time from 149 to 229 ms. Packing K/V, using four workers
+and processing 256 rows took 134 ms. Larger tiles offered little
+additional benefit on this CPU.
+
+### Fast portrait and correctness checks
+
+The 512×512 Fast portrait has 48 text rows and 1,072 tokens in total.
+For this shape the score buffer fell from 105.2 to 4.19 MiB. Separate
+replays with ten timed calls per version and type gave median
+self-attention times of 134.4 → 139.0 ms and joint attention times
+of 153.0 → 121.0 ms. All four tiled outputs matched the baseline.
+
+The complete runs used seed 5101, a fresh prompt, TAEF2, the native
+OpenBLAS build, VNNI and four threads. We read both model files before
+each run. All four PNGs were byte-identical.
+
+| Run order | Wall | Single-block attention | Peak RSS | Major page faults |
+|---|---:|---:|---:|---:|
+| Tiled | 30.63 s | 4.00 s | 4,509 MiB | 1 |
+| Previous | 27.83 s | 3.72 s | 4,639 MiB | 0 |
+| Previous | 36.90 s | 3.80 s | 4,638 MiB | 916 |
+| Tiled | 26.35 s | 3.03 s | 4,508 MiB | 5 |
+
+Both pairs saved about 130 MiB of peak process memory. End-to-end speed
+is inconclusive. The first pair showed no WSL swap I/O, but unrelated
+projections also ran slower in the tiled run. The second pair had
+unequal file I/O and median Windows CPU utilization of 81% and 80%.
+Keep tiling for its memory reduction and unchanged outputs.
+
+`make test-cpu-attention` checks both paths against scalar attention
+without weights. It covers short sequences, tile boundaries, partial
+tiles and uneven head assignment. The test passed with AddressSanitizer
+and UndefinedBehaviorSanitizer at one, three and eight OpenBLAS threads.
+All three FLUX.2 references passed on the CUDA build. Local replays,
+logs and comparison images are in `misc/cpu-attention-AGBacG` (ignored
+by Git).
 
 ## FP32 matrix operations
 

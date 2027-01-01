@@ -73,7 +73,7 @@ The laptop rows show single-process runs with fresh prompts and PNG output. The 
 
 | Target | Primary speed limit | Primary memory / usability limit | Where time goes (512×512, compact INT8, TAEF2) |
 | --- | --- | --- | --- |
-| **CPU-only** (i7-1065G7) | Single-block projections and attention | Host RAM. VNNI reuses the FP32 tile workspace. | Single blocks took 80% of Quality denoising in the [integration check](docs/mx330-baseline-and-setup.md#double-block-vnni-integration). |
+| **CPU-only** (i7-1065G7) | Single-block projections and attention | Host RAM. INT8 reuses the FP32 tile workspace. [Tiled attention](docs/mx330-baseline-and-setup.md#tiled-cpu-attention) bounds score storage per worker. | Single blocks took 80% of Quality denoising in the [double-block integration check](docs/mx330-baseline-and-setup.md#double-block-vnni-integration). |
 | **MX330 2 GiB** (hybrid CUDA, WSL2) | Matrix multiplication and tiled FP32 attention | Mapped weights contribute to peak RSS. Larger images and [multiple references](docs/encoder-and-vae.md#portrait-and-multi-reference-coverage) need more VRAM. | Chaining and overlapped INT8 uploads reduce transfer overhead. [Block profiles](docs/block-residency-and-chaining.md) |
 | **Desktop CUDA 8–16 GiB** (device BF16) | **Resident: launch/decode overhead & GPU compute** (repeat 512×512 runs take 0.73–1.57 s). **Constrained/streaming: PCIe weight uploads** when blocks don't fit in VRAM | **VRAM** — full resident compact INT8 uses ~4.55–4.57 GiB on 8 GiB and ~7.11–7.13 GiB on 16 GiB; Z-Image 6B and FLUX.3 still lack partial residency / 2-slot streaming | First run pays upload + CUDA/workspace setup (~0.9 s above repeat on both 3070 Ti and 5060 Ti). Under tight VRAM, decoder-aware reserves and OOM eviction retries keep runs alive. |
 
@@ -118,6 +118,8 @@ The laptop rows show single-process runs with fresh prompts and PNG output. The 
 ### Portable CPU inference
 
 **Shipped.** Quality and Fast share the [CPU INT8 kernels](iris_cpu_int8.c) for [Qwen3](docs/encoder-and-vae.md#cpu-vnni-integration), [single-block projections](docs/mx330-baseline-and-setup.md#cpu-int8-integration) and [double-block projections](docs/mx330-baseline-and-setup.md#double-block-vnni-integration). Supported x86-64 OpenBLAS builds prefer AVX-512 VNNI, then [AVX2 with FMA](docs/mx330-baseline-and-setup.md#avx2-cpu-projections). Both temporarily quantize activations in groups of 64, which can change the image. `make blas-portable` keeps a conservative baseline. Unsupported CPUs, shapes and workspace limits use the [FP32 fallback](iris_kernels.c), also selectable with `IRIS_CPU_INT8=0`. [oneDNN comparison](docs/mx330-baseline-and-setup.md#onednn-and-custom-vnni-projections)
+
+FLUX.2 [BLAS attention](docs/mx330-baseline-and-setup.md#tiled-cpu-attention) shares one tiled implementation across both block types, generation and editing, and compact and original checkpoints.
 
 **Next.** Validate AVX2 on a physical AVX2-only processor. Evaluate 256-bit AVX-VNNI and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
 
