@@ -121,7 +121,7 @@ The laptop rows show single-process runs with fresh prompts and PNG output. The 
 
 FLUX.2 [BLAS attention](docs/mx330-baseline-and-setup.md#tiled-cpu-attention) shares one tiled implementation across both block types, generation and editing, and compact and original checkpoints.
 
-**Next.** Test whether the [shared projection kernel](docs/mx330-baseline-and-setup.md#cpu-projection-and-double-block-profile) can reuse packed weights across more rows in cache. Validate AVX2 on a physical AVX2-only processor. Evaluate 256-bit AVX-VNNI and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
+**Next.** Integrate [VNNI dot-product loop unrolling](docs/mx330-baseline-and-setup.md#vnni-cache-reuse-and-loop-unrolling) with the existing weight layout. Validate AVX2 on a physical AVX2-only processor. Evaluate 256-bit AVX-VNNI and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
 
 ### Research backlog
 

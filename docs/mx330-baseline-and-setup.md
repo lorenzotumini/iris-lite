@@ -16,6 +16,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [AVX2 CPU projections](#avx2-cpu-projections)
 - [Tiled CPU attention](#tiled-cpu-attention)
 - [CPU projection and double-block profile](#cpu-projection-and-double-block-profile)
+- [VNNI cache reuse and loop unrolling](#vnni-cache-reuse-and-loop-unrolling)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -820,6 +821,83 @@ Keep the current workspace, tile and thread policy. Prioritize reuse of
 packed weights inside the multiply loop. A secondary experiment could
 reduce single-block split and concatenation copies. Local scripts and
 traces are in `misc/cpu-profile-T8vTrd` (ignored by Git).
+
+## VNNI cache reuse and loop unrolling
+
+We tested scratch variants of [the CPU kernel](../iris_cpu_int8.c) at
+`eea3aab` on AC in WSL2 with GCC 13.3, `-O3 -march=native -ffast-math`
+and four OpenBLAS threads. The i7-1065G7 has 48 KiB L1 data and 512 KiB
+L2 per core. Its 32-column packed weight panels occupy 102 KiB for
+the single-block input and 408 KiB for the output.
+
+### Captured Fast projections
+
+We replayed [both 1,072-row inputs](#onednn-and-custom-vnni-projections)
+with 12 MiB of projection scratch. Each candidate ran against the
+original kernel in two sweeps of eight pairs per shape, alternating order
+and reversing the starting order between sweeps. We excluded warm-up and
+compared the full FP32 outputs byte for byte at warm-up and on the last
+round. All checks passed. Each cell gives the median percentage change
+in paired wall time and the number of faster calls out of 16.
+
+| Change | Input | Output |
+|---|---:|---:|
+| Reuse 1,024-wide weight slices over 128 rows | +1.3% (7) | +6.1% (3) |
+| Interleave four activation bytes per row across eight rows | +3.9% (6) | +4.7% (6) |
+| Interleave activations and their scales | −3.1% (10) | −0.9% (8) |
+| Interleave both and fully unroll the dot loop | −5.0% (12) | −4.8% (13) |
+| Fully unroll the dot loop alone | −7.7% (13) | −7.5% (13) |
+
+Slicing reduces the active weight set to 34 KiB but adds partial sum
+loads and stores. Short exploratory sweeps also covered widths 512 and
+768 and row counts 64 and 256. None gave a clear reason to keep the
+extra buffering. The interleaved layout won only 10/16 input and 9/16
+output pairs against unrolling alone in a direct comparison.
+
+The simplest variant adds `#pragma GCC unroll 16` to the four-byte loop
+inside `multiply_panel`. Each group of 64 needs 16 iterations. GCC
+emitted all 256 vector dot products for the 8×32 tile in sequence,
+eliminating repeated register moves and stack accesses inside that loop.
+The function grew from 3,088 to 4,954 bytes. Weight layout, workspace,
+activation precision and accumulation order stayed unchanged.
+
+### Checks across the pipeline
+
+We repeated the [first-pass profile](#cpu-projection-and-double-block-profile)
+with a wrapper around every grouped projection. It touched the weight
+pages before timing, rotated through all six orders for the three kernels
+and checked every FP32 output byte. The table sums time inside the calls,
+excluding the comparisons, attention, decode and other model work.
+
+| Model and projection calls | Original | Unrolled | Unrolled + interleaved |
+|---|---:|---:|---:|
+| Fast Qwen3 (189) | 0.632 s | 0.579 s | 0.562 s |
+| Fast double (70) | 1.935 s | 1.789 s | 1.826 s |
+| Fast single (40) | 7.542 s | 6.916 s | 7.021 s |
+| **Fast total** | **10.109 s** | **9.284 s** | **9.408 s** |
+| Quality Qwen3 (189) | 1.665 s | 1.473 s | 1.455 s |
+| Quality double (70) | 2.408 s | 2.213 s | 2.141 s |
+| Quality single (40) | 9.237 s | 8.719 s | 8.251 s |
+| **Quality total** | **13.310 s** | **12.404 s** | **11.846 s** |
+
+Both variants matched the original for all 598 calls. Quality recorded
+40 major faults and 2.32 GiB of filesystem input across the process,
+versus seven faults and 46 MiB for Fast. Neither run showed WSL swap-ins.
+Compare variants within each run. These single passes cannot establish
+full generation speed or a model-specific advantage for interleaving.
+
+Prefer unrolling alone for integration. It saved 8.2% and 6.8% across
+the projection calls. Interleaving added work to quantization and gave
+mixed incremental results. The unrolled scratch kernel passed
+`make test-cpu-int8` and the native build of the same test, covering
+VNNI, AVX2 and fallback. The change only targets VNNI.
+
+A complete native Fast generation with unrolling, the same portrait,
+seed 5101 and TAEF2 matched the [saved tiled baseline](#tiled-cpu-attention)
+PNG byte for byte. It took 19.29 s wall time with 4,509 MiB peak RSS,
+eight major faults and no WSL swap I/O. This was a correctness check
+without a paired timing control. Local scripts, traces and the candidate
+patch are in `misc/cpu-cache-yr2eHw` (ignored by Git).
 
 ## FP32 matrix operations
 
