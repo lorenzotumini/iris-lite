@@ -15,6 +15,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Double-block VNNI integration](#double-block-vnni-integration)
 - [AVX2 CPU projections](#avx2-cpu-projections)
 - [Tiled CPU attention](#tiled-cpu-attention)
+- [CPU projection and double-block profile](#cpu-projection-and-double-block-profile)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -726,6 +727,99 @@ and UndefinedBehaviorSanitizer at one, three and eight OpenBLAS threads.
 All three FLUX.2 references passed on the CUDA build. Local replays,
 logs and comparison images are in `misc/cpu-attention-AGBacG` (ignored
 by Git).
+
+## CPU projection and double-block profile
+
+The [grouped INT8 kernel](../iris_cpu_int8.c) spent most of its time
+multiplying, rescaling and storing results. The fused single-block input
+projection alone took 35% of block time on both Fast and Quality. Within
+double blocks the largest cost was the image MLP.
+
+### First transformer pass
+
+We instrumented a scratch copy of `f5fb2db` on the i7-1065G7 under WSL2,
+on AC, with native GCC and four OpenBLAS threads. Each process encoded
+the 512×512 conservatory portrait prompt from scratch (seed 5101, 43
+tokens, padded to 48 Fast or 128 Quality rows). We stopped after five
+double and twenty single blocks, before the final projection, sampling
+update and decode. The timings cover one pass even for four-step Quality.
+The AVX2 column forces `IRIS_CPU_INT8=avx2` on the same native build.
+
+| Time in seconds | Fast VNNI | Quality VNNI | Fast AVX2 |
+|---|---:|---:|---:|
+| All 25 blocks | 13.147 | 14.155 | 27.067 |
+| Multiply, rescale and store | 8.728 | 9.298 | 22.777 |
+| Joint and self-attention | 2.929 | 3.321 | 2.932 |
+| Quantize activations | 0.205 | 0.214 | 0.191 |
+| Pack weights | 0.198 | 0.242 | 0.164 |
+| Projection worker start, scheduling and join | 0.082 | 0.080 | 0.081 |
+| Other block work | 1.004 | 1.000 | 0.922 |
+
+These are individual profiles for locating costs. Timing probes, CPU
+frequency and OS activity limit comparisons between runs. We read both
+model files before each run and selected the lower-I/O trace of two for
+each VNNI model. Fast and Quality recorded 10 and 4 major faults in those
+traces. The other runs saw 90 and 189 faults with about 1.18 and 2.32 GiB
+of filesystem input. Packing then measured 0.537 and 1.395 s. The timers
+include stalls when accessing mapped weights. No run showed WSL swap-ins.
+
+| Five double blocks, ms | Fast VNNI | Quality VNNI |
+|---|---:|---:|
+| Image MLP projections | 1,319 | 1,261 |
+| Joint attention | 621 | 672 |
+| Image Q, K, V and output projections | 607 | 594 |
+| Text MLP projections | 81 | 174 |
+| Text Q, K, V and output projections | 48 | 90 |
+| SwiGLU | 39 | 38 |
+| Remaining work including normalization, RoPE and residuals | 143 | 158 |
+| Total | 2,858 | 2,988 |
+
+Across the twenty single blocks, input projections took 4.54 and 4.96 s,
+output projections 2.62 and 2.75 s. Splitting the input projection,
+applying SwiGLU and concatenating for output together took about 0.61 s
+on each model. We estimated concatenation by subtracting projection time
+from the surrounding interval.
+
+### Projection accounting
+
+Each trace contains 189 Qwen3, 70 double-block and 40 single-block
+projections. For each row chunk we timed quantization and projection
+separately with a monotonic clock. For each phase we used the worker
+that finished last, timing packing within its projection loop. The
+intervals before that worker started and after it finished through join
+include scheduling delays. This avoids summing concurrent work across
+cores. Attention uses separate workers.
+
+The transformer launched 780 pthreads across 260 phases. Running the
+same dispatch loop with empty jobs took 50 ms (median of nine trials).
+Qwen3 launched 1,134 pthreads across 378 phases and took 72 ms in the
+empty control. Actual Qwen3 projection time, excluded from the block
+table, was 635 ms on Fast and 1,282 ms on Quality with VNNI. Packing
+and worker overhead each took roughly 115–118 ms per fresh prompt.
+
+### Workspace and row tile checks
+
+We replayed the [captured Fast projections](#onednn-and-custom-vnni-projections)
+on VNNI. For the output projection, 12 MiB fits 832 of 1,072 rows at
+once. Increasing scratch to 16 MiB avoided a second packing pass. After
+warm-up, two uninstrumented sweeps alternated order on each pair and
+reversed the initial order between sweeps.
+
+| Sweep | 12 MiB median | 16 MiB median | Faster with 16 MiB |
+|---|---:|---:|---:|
+| 12 MiB first | 111.4 ms | 104.1 ms | 10/12 |
+| 16 MiB first | 115.0 ms | 111.7 ms | 6/12 |
+
+An initial sweep including the instrumented build gave 3/6 wins for
+16 MiB. A separate four-round check of 8, 6 and 4 rows per 32-column
+tile gave input medians of 238, 265 and 280 ms and output medians of
+120, 121 and 130 ms. Warm-up and final outputs matched byte for byte
+within each replay.
+
+Keep the current workspace, tile and thread policy. Prioritize reuse of
+packed weights inside the multiply loop. A secondary experiment could
+reduce single-block split and concatenation copies. Local scripts and
+traces are in `misc/cpu-profile-T8vTrd` (ignored by Git).
 
 ## FP32 matrix operations
 
