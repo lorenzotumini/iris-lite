@@ -886,18 +886,22 @@ versus seven faults and 46 MiB for Fast. Neither run showed WSL swap-ins.
 Compare variants within each run. These single passes cannot establish
 full generation speed or a model-specific advantage for interleaving.
 
-Prefer unrolling alone for integration. It saved 8.2% and 6.8% across
-the projection calls. Interleaving added work to quantization and gave
-mixed incremental results. The unrolled scratch kernel passed
-`make test-cpu-int8` and the native build of the same test, covering
-VNNI, AVX2 and fallback. The change only targets VNNI.
+We integrated loop unrolling alone in the shared VNNI kernel. It saved
+8.2% and 6.8% across the projection calls. Interleaving added work to
+quantization and gave mixed incremental results. The native object
+compiled from the integrated source matched the tested object byte for
+byte. GCC emitted the unrolled loop in both native and portable builds.
+`make test-cpu-int8` passed for VNNI, AVX2 and the FP32 fallback with
+GCC 13.3 and Clang 18.1. All three FLUX.2 references passed on the
+unified CUDA/OpenBLAS build with the same reported errors as before.
 
 A complete native Fast generation with unrolling, the same portrait,
 seed 5101 and TAEF2 matched the [saved tiled baseline](#tiled-cpu-attention)
 PNG byte for byte. It took 19.29 s wall time with 4,509 MiB peak RSS,
-eight major faults and no WSL swap I/O. This was a correctness check
-without a paired timing control. Local scripts, traces and the candidate
-patch are in `misc/cpu-cache-yr2eHw` (ignored by Git).
+eight major faults and no WSL swap I/O. Denoising took 13.17 s and
+TAEF2 decode took 5.1 s. This was a correctness check without a paired
+timing control. Local scripts and traces are in `misc/cpu-cache-yr2eHw`
+(ignored by Git).
 
 ## FP32 matrix operations
 

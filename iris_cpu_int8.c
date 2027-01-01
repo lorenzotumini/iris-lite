@@ -103,6 +103,7 @@ static IRIS_VNNI void multiply_panel(const projection_t *op, int col, const __m5
                 dot[i][0] = p[0];
                 dot[i][1] = p[1];
             }
+            #pragma GCC unroll 16
             for (int j = 0; j < GROUP; j += 4) {
                 __m512i lo = p[2+j/2], hi = p[3+j/2];
                 #pragma GCC unroll 8
