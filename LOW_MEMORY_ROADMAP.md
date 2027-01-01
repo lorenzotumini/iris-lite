@@ -121,7 +121,7 @@ The laptop rows show single-process runs with fresh prompts and PNG output. The 
 
 The [VNNI kernel](docs/mx330-baseline-and-setup.md#vnni-cache-reuse-and-loop-unrolling) unrolls all 16 dot-product iterations per group, keeping the same activation and weight layouts. FLUX.2 [BLAS attention](docs/mx330-baseline-and-setup.md#tiled-cpu-attention) shares one tiled implementation across both block types, generation and editing, and compact and original checkpoints.
 
-**Next.** Profile [CPU TAEF2](docs/encoder-and-vae.md#taef2-on-cpu-openblas) and test smaller tiles for [3×3 convolution](iris_kernels.c). Check both encoding and decoding, then verify the original VAE and x2plus before changing the shared path.
+**Next.** Validate [4 MiB tiles and whole-row copies](docs/encoder-and-vae.md#cpu-taef2-convolution-tiles) on the original VAE and x2plus before integrating the CPU TAEF2 results into [shared 3×3 convolution](iris_kernels.c).
 
 **Portability.** Validate AVX2 on a physical AVX2-only processor. Evaluate 256-bit AVX-VNNI and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
 

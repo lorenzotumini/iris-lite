@@ -19,6 +19,7 @@ This document covers Qwen3 prompt encoding, text conditioning, reference encodin
   - [TAEF2 integration](#taef2-integration)
   - [TAEF2 decoding in strips](#taef2-decoding-in-strips)
   - [TAEF2 on CPU (OpenBLAS)](#taef2-on-cpu-openblas)
+  - [CPU TAEF2 convolution tiles](#cpu-taef2-convolution-tiles)
 - [Predicted previews during four-step Quality sampling](#predicted-previews-during-four-step-quality-sampling)
   - [Prediction integration](#prediction-integration)
 - [Reference caching and the TAEF2 encoder](#reference-caching-and-the-taef2-encoder)
@@ -738,6 +739,55 @@ synthetic 512×512 and 1024×1024 inputs (`~/iris-lite-laptop/hires-finish.lDqB9
 | 512×512 decode | 40.82 s | 8.68 s | 4.7× | 2.39 / 0.95 GiB |
 | 1024×1024 encode | — | 16.22 s | — | — / 1.97 GiB |
 | 1024×1024 decode | — | 19.37 s | — | — / 1.96 GiB |
+
+### CPU TAEF2 convolution tiles
+
+On the i7-1065G7, a 4 MiB target for 3×3 convolution tiles plus whole-row
+copies cut standalone TAEF2 time by 64% for encoding and 67% for decoding.
+These are scratch results against `8fb4254` on AC in WSL2, with native GCC
+and four OpenBLAS threads.
+
+**Where the time went.** [CPU convolution](../iris_kernels.c) builds a
+matrix of input neighborhoods (`im2col`) for each BLAS multiplication.
+One 64-channel 3×3 layer at 512×512 uses 576 MiB for that matrix. The
+existing limit is 1 GiB for these layers and 32 MiB for RGB output.
+In an instrumented baseline, filling the matrices took 2.56 of 4.55 s
+to encode and 2.67 of 4.86 s to decode. Multiplication accounted for
+another 1.72 and 1.86 s respectively.
+
+**Experiments.** We swept 2–64 MiB on decode. With a 4 MiB target and
+the original packing loop, one instrumented run took 2.31 s to encode
+and 2.92 s to decode. For stride-one 3×3 layers with one pixel of padding,
+we then copied the valid span of each row and zeroed only the borders.
+Other strides kept the original packing loop. Reusing the allocation
+across layers gave no consistent additional benefit. The 2 MiB trial
+changed four RGB channel values by one level, so we excluded it.
+
+**Confirmation.** Each call ran in a fresh process with per-layer timers
+removed. We encoded the saved [Fast portrait](mx330-baseline-and-setup.md#vnni-cache-reuse-and-loop-unrolling)
+and always decoded the same baseline latent. We timed just the TAEF2
+calls, excluding file I/O and model loading. We ran the original, 4 MiB
+and 8 MiB builds, then reversed the order. The table shows both times
+and mean peak process RSS for each pair. The confirmation runs recorded
+no major page faults or WSL swap I/O.
+
+| 512×512 | Encode (s) | Decode (s) | Encode / decode peak RSS (MiB) |
+|---|---:|---:|---:|
+| Original | 4.08, 4.10 | 4.89, 4.89 | 787 / 790 |
+| 4 MiB and row copies | 1.43, 1.48 | 1.59, 1.68 | 214 / 212 |
+| 8 MiB and row copies | 1.62, 1.68 | 2.05, 2.06 | 218 / 216 |
+
+Both variants matched the original encoder FP32 latents and decoded RGB
+bytes exactly. The 4 MiB version also matched both outputs on deterministic
+synthetic 384×320 and 768×512 inputs. At 768×512, decode took 7.74 → 2.88 s
+and peak RSS fell from 1,179 to 312 MiB in one pair. Other BLAS kernels
+or tile boundaries can change rounding.
+
+Prefer the 4 MiB target and row copies for TAEF2. Check original VAE and
+x2plus separately before changing the shared convolution defaults.
+Peak RSS here covers a standalone process. A full generation can peak
+during an earlier phase. Local scripts, logs and the scratch patch are
+in `misc/tae-tiles-p3EFla` (ignored by Git).
 
 ---
 
