@@ -18,6 +18,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [CPU projection and double-block profile](#cpu-projection-and-double-block-profile)
 - [VNNI cache reuse and loop unrolling](#vnni-cache-reuse-and-loop-unrolling)
 - [AVX2 unrolling and automatic CPU threads](#avx2-unrolling-and-automatic-cpu-threads)
+- [Automatic CPU threading integration](#automatic-cpu-threading-integration)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -1040,6 +1041,46 @@ Keep the AVX2 kernel and current defaults for now. OpenBLAS thread
 settings are process-wide, so isolate changes from other library users.
 Local scripts, logs and images are in `misc/avx-threads-3EGx11`
 (ignored by Git).
+
+## Automatic CPU threading integration
+
+The Linux OpenBLAS CPU CLI now enables the [8 / 4 / 1 schedule tested
+above](#low-load-vnni-repeat) on this laptop. The counts come from
+process affinity, physical cores and the initial OpenBLAS limit. The
+same FLUX.2 code covers prompt encoding, single and double blocks,
+generation and reference edits. Interactive sessions configure the
+policy once when loading the model.
+
+The CLI opts in after model detection. Library callers, GPU builds,
+other model families, explicit thread counts and systems without
+readable topology keep their existing behavior. During parallel
+attention the CLI temporarily sets OpenBLAS to one thread. The tests
+check that the previous count is restored after both joint and
+self-attention. Automatic projection workers are capped at 32 and
+reduced further when the weight panels would crowd out the activation
+tile. A synthetic 32-worker request exercises this limit on the laptop.
+
+The integrated native build generated the same 512×512 Fast portrait
+in **14.28 s** with 4.41 GiB peak RSS. Denoising took 11.00 s. Single
+blocks accounted for 8.48 s, including 5.51 s for input and output
+projections, 2.30 s for attention, 0.33 s for splitting the fused
+projection and 0.14 s for SwiGLU. All 299 compact projections used
+VNNI (189 Qwen3, 70 double-block, 40 single-block). The PNG matched the
+automatic prototype byte for byte. This was a single integration check.
+Use the paired runs above for the comparison with manual threading.
+
+Both `make blas` and `make blas-portable` passed startup checks with
+one logical CPU, sibling pairs, separate cores and a partial affinity
+mask. Manual and environment overrides disabled the automatic policy.
+The CLI flag took precedence over the environment.
+
+The CPU kernel tests passed for grouped projections and tiled attention.
+The native build passed `make test-quick` with the original checkpoint.
+The portable build completed a 128×128 four-step Quality reference edit
+with forced AVX2, covering 189 Qwen3, 280 double-block and 160 single-block
+projections. On the MX330 the CUDA build passed all three FLUX.2
+`make test` cases. These were correctness checks. Local logs and outputs
+are in `misc/threads-integrated-NDb1j8` (ignored by Git).
 
 ## FP32 matrix operations
 

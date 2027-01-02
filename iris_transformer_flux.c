@@ -100,6 +100,9 @@ static double tf_get_time_ms(void) {
 #include <unistd.h>
 #ifdef USE_OPENBLAS
 extern int openblas_get_num_threads(void);
+#ifdef IRIS_CPU_AUTO_THREADS
+extern void openblas_set_num_threads(int);
+#endif
 #endif
 #endif
 
@@ -1675,6 +1678,12 @@ static void *attention_worker(void *arg) {
 static void attention_blas(iris_transformer_flux_t *tf, const attn_stream_t *streams,
                            int count, int seq, int heads, int dim, float scale) {
     int workers = tf->attn_workers;
+#ifdef IRIS_CPU_AUTO_THREADS
+    /* Heads already run concurrently. Avoid nested BLAS teams, then
+     * restore the CLI's process-wide setting once every worker is done. */
+    int restore = iris_cpu_auto_workers && workers > 1 ? openblas_get_num_threads() : 1;
+    if (restore > 1) openblas_set_num_threads(1);
+#endif
     int rows = seq < ATTN_TILE_ROWS ? seq : ATTN_TILE_ROWS;
     pthread_t threads[workers];
     attn_job_t jobs[workers];
@@ -1694,6 +1703,9 @@ static void attention_blas(iris_transformer_flux_t *tf, const attn_stream_t *str
     }
     for (int t = 0; t < workers; t++)
         if (started[t]) pthread_join(threads[t], NULL);
+#ifdef IRIS_CPU_AUTO_THREADS
+    if (restore > 1) openblas_set_num_threads(restore);
+#endif
 }
 #endif
 

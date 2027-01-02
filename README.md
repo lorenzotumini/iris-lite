@@ -732,10 +732,10 @@ quantize activations in groups of 64. The checkpoint stays unchanged,
 though the image can change for a given seed. Attention scores and softmax
 still use FP32 CPU math. Reusing saved embeddings skips Qwen3 entirely.
 
-Run with `-v` to see the kernel and projection counts. Use `--blas-threads`
-to set the CPU thread count. For comparisons, `IRIS_CPU_INT8=avx2` selects
-AVX2 on compatible CPUs. `IRIS_CPU_INT8=0` and the older `IRIS_CPU_VNNI=0`
-both disable integer projections on CPU. See the
+Run with `-v` to see the kernel and projection counts. For comparisons,
+`IRIS_CPU_INT8=avx2` selects AVX2 on compatible CPUs. `IRIS_CPU_INT8=0`
+and the older `IRIS_CPU_VNNI=0` both disable integer projections on CPU.
+See the
 [AVX2 comparison](docs/mx330-baseline-and-setup.md#avx2-cpu-projections),
 [VNNI encoder checks](docs/encoder-and-vae.md#cpu-vnni-integration)
 and [VNNI denoiser checks](docs/mx330-baseline-and-setup.md#double-block-vnni-integration).
@@ -744,6 +744,26 @@ and [VNNI denoiser checks](docs/mx330-baseline-and-setup.md#double-block-vnni-in
 `make blas-portable` with a BLAS library compatible with the target CPUs.
 This removes the global `-march=native` flag while keeping the specialized
 kernels behind runtime checks.
+
+### Automatic CPU threading
+
+The Linux CPU-only CLI (`make blas` or `make blas-portable`, including
+WSL2) selects thread counts after loading a FLUX.2 model. The `Auto threads`
+line shows the settings in use. INT8 projections can use all allowed
+logical CPUs, up to 32. General OpenBLAS work and attention workers use
+the physical core count. When attention workers run in parallel, each
+uses one BLAS thread. The CLI respects CPU affinity and the initial
+OpenBLAS thread limit.
+
+Use `--blas-threads 4` to set a single thread count manually. Setting
+`OPENBLAS_NUM_THREADS`, `OPENBLAS_DEFAULT_NUM_THREADS`, `GOTO_NUM_THREADS`
+or `OMP_NUM_THREADS` also disables automatic selection. The CLI flag takes
+precedence. If Linux CPU topology is unavailable, Iris keeps the OpenBLAS
+settings. GPU builds and applications using `libiris.a` keep their own
+threading policy.
+
+Changing the thread count can slightly change the image for a fixed seed.
+See the [laptop comparison](docs/mx330-baseline-and-setup.md#low-load-vnni-repeat).
 
 ### CPU attention
 

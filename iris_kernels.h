@@ -15,6 +15,13 @@
 /* Forward declarations */
 struct iris_image;
 
+enum { IRIS_CPU_INT8_MAX_THREADS = 32 };
+#if defined(__linux__) && defined(USE_OPENBLAS) && !defined(IRIS_DEV)
+#define IRIS_CPU_AUTO_THREADS
+/* Only the standalone CLI opts in. Zero keeps the caller's BLAS policy. */
+extern int iris_cpu_auto_workers;
+#endif
+
 /* Fast exponential approximation using range reduction + degree-5 polynomial.
  * Relative error < 2e-6 across the full float range.
  * Inlined so the compiler can auto-vectorize loops that use it. */

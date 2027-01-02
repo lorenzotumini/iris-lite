@@ -59,6 +59,15 @@ int main(void) {
     check(5, 16, ATTN_TILE_ROWS + 1, 0);
     check(5, 16, ATTN_TILE_ROWS + 19, 48);
     check(2, 8, 7, ATTN_TILE_ROWS + 3);
+#ifdef IRIS_CPU_AUTO_THREADS
+    assert(!iris_cpu_auto_workers);
+    int threads = openblas_get_num_threads();
+    iris_cpu_auto_workers = threads * 2;
+    check(5, 16, ATTN_TILE_ROWS + 1, 0);
+    assert(openblas_get_num_threads() == threads);
+    check(5, 16, ATTN_TILE_ROWS + 19, 48);
+    assert(openblas_get_num_threads() == threads);
+#endif
     puts("Tiled CPU self-attention and joint attention passed");
     return 0;
 }

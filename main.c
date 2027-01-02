@@ -20,6 +20,9 @@
  *   -h, --help            Show help
  */
 
+#if defined(__linux__) && defined(USE_OPENBLAS) && !defined(IRIS_DEV) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "iris.h"
 #include "iris_kernels.h"
 #include "iris_cli.h"
@@ -32,6 +35,9 @@
 #include <time.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifdef IRIS_CPU_AUTO_THREADS
+#include <sched.h>
+#endif
 
 #ifdef USE_METAL
 #include "iris_metal.h"
@@ -205,6 +211,44 @@ static double timer_end(void) {
 /* Print only in verbose mode */
 #define LOG_VERBOSE(...) do { if (output_level >= OUTPUT_VERBOSE) fprintf(stderr, __VA_ARGS__); } while(0)
 
+#ifdef IRIS_CPU_AUTO_THREADS
+/* Count distinct physical cores within our affinity mask. Use the first
+ * sibling as a core ID even when that sibling itself is outside the mask. */
+static void configure_cpu_threads(void) {
+    if (getenv("OPENBLAS_NUM_THREADS") || getenv("OPENBLAS_DEFAULT_NUM_THREADS") ||
+        getenv("GOTO_NUM_THREADS") || getenv("OMP_NUM_THREADS")) return;
+
+    cpu_set_t allowed, cores;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return;
+    CPU_ZERO(&cores);
+    for (int i = 0; i < CPU_SETSIZE; i++) {
+        if (!CPU_ISSET(i, &allowed)) continue;
+        char path[128];
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", i);
+        FILE *f = fopen(path, "r");
+        if (!f) return;
+        unsigned first;
+        int ok = fscanf(f, "%u", &first);
+        fclose(f);
+        if (ok != 1 || first >= CPU_SETSIZE) return;
+        CPU_SET(first, &cores);
+    }
+
+    int logical = CPU_COUNT(&allowed);
+    int physical = CPU_COUNT(&cores);
+    int limit = openblas_get_num_threads();
+    if (logical > limit) logical = limit;
+    if (physical > logical) physical = logical;
+    if (physical < 1) return;
+
+    openblas_set_num_threads(physical);
+    iris_cpu_auto_workers = logical < IRIS_CPU_INT8_MAX_THREADS ? logical : IRIS_CPU_INT8_MAX_THREADS;
+    LOG_NORMAL("Auto threads: %d BLAS, up to %d INT8 workers, 1 BLAS thread per attention worker\n",
+               openblas_get_num_threads(), iris_cpu_auto_workers);
+}
+#endif
+
 /* ========================================================================
  * Usage and Help
  * ======================================================================== */
@@ -266,7 +310,7 @@ static void print_usage(const char *prog) {
     fprintf(stderr, "  -m, --mmap            Use memory-mapped weights (default, fastest on MPS)\n");
     fprintf(stderr, "      --no-mmap         Disable mmap, load all weights upfront\n");
     fprintf(stderr, "      --no-license-info Suppress non-commercial license warning\n");
-    fprintf(stderr, "      --blas-threads N  Set number of BLAS threads (OpenBLAS only)\n");
+    fprintf(stderr, "      --blas-threads N  Override automatic CPU threading (OpenBLAS only)\n");
     fprintf(stderr, "      --encoder MODE    FLUX.2 reference encoder: auto (default), taef2, original\n");
     fprintf(stderr, "      --decoder MODE    FLUX.2 output decoder: auto (default), taef2, original\n");
     fprintf(stderr, "                        original also selects the original encoder unless overridden\n");
@@ -717,6 +761,10 @@ int main(int argc, char *argv[]) {
 
     double load_time = timer_end();
     LOG_NORMAL(" done (%.1fs)\n", load_time);
+#ifdef IRIS_CPU_AUTO_THREADS
+    if (blas_threads <= 0 && !iris_is_zimage(ctx) && !iris_is_flux3(ctx))
+        configure_cpu_threads();
+#endif
     LOG_NORMAL("Model: %s\n", iris_model_info(ctx));
     if (num_inputs) LOG_NORMAL("Image encoder: %s\n", iris_encoder_name(ctx));
     LOG_NORMAL("Decoder: %s\n", iris_decoder_name(ctx));

@@ -63,6 +63,7 @@ The laptop rows show single-process runs with fresh prompts and PNG output. The 
 
 | Hardware | Build / automatic mode | Quality (4 steps) | Fast (1 step) | Peak RSS | Peak VRAM | Details |
 |---|---|---:|---:|---:|---:|---|
+| **i7-1065G7** (WSL2, automatic threads) | CPU AVX-512 VNNI | — | 14.28 s | 4.41 GiB | — | [Fast](docs/mx330-baseline-and-setup.md#automatic-cpu-threading-integration) |
 | **i7-1065G7** (WSL2, 4 BLAS threads) | CPU AVX-512 VNNI | 73.87 s (earlier build) | 15.15 s | 4.40–4.58 GiB | — | [Quality](docs/encoder-and-vae.md#cpu-vnni-integration) · [Fast](docs/encoder-and-vae.md#shared-cpu-convolution-integration) |
 | **i7-1065G7** (WSL2, 4 BLAS threads) | CPU OpenBLAS (FP32 fallback) | 191.23 s | 62.09–67.14 s | 4.54–4.58 GiB | — | [Quality](docs/mx330-baseline-and-setup.md#four-step-quality-on-the-laptop-cpu) · [Fast](docs/mx330-baseline-and-setup.md#avx-512-vnni-projections) |
 | **MX330 2 GiB** (WSL2, 4 BLAS threads) | Hybrid (FP32/INT8) | 31.87 s | 10.46 s | 4.16 GiB | 345–363 MiB | [Unified CUDA](docs/mx330-baseline-and-setup.md#unified-cuda-on-the-mx330) |
@@ -113,7 +114,7 @@ The laptop rows show single-process runs with fresh prompts and PNG output. The 
 1. **Port partial residency & 2-slot streaming to Z-Image 6B and FLUX.3:** Replace all-or-nothing `iris_dev_weights_fit()` in `iris_transformer_zimage.c` and `iris_transformer_flux3.c` using the FLUX.2 budget and `iris_dev_stage_*` overlap pattern.
 2. **Desktop GUI integration:** Expose the [progressive finish choice](README.md#choose-a-finish-after-the-preview) and clean predicted previews, keep cached prompt embeddings separate for Quality and Fast, add a mid-generation cancel hook, and serialize inference on one worker thread (progress callbacks and `iris_get_error()` are process-global).
 3. **Portable CPU inference.** Extend the [CPU projection kernels](#portable-cpu-inference) to more x86 and Arm processors.
-4. **Broaden hardware validation.** Benchmark physical `SM 7.5` (Turing) and 4 GiB GPUs. Evaluate integrated GPUs with Vulkan or OpenVINO and investigate NPU support where available. Validate ROCm, Metal and full-checkpoint FLUX.3 as hardware and weights become available.
+4. **Broaden hardware validation.** Benchmark physical `SM 7.5` (Turing) and 4 GiB GPUs. Check CPU fallback and hybrid execution on those systems separately from CPU-only threading. Evaluate integrated GPUs with Vulkan or OpenVINO and investigate NPU support where available. Validate ROCm, Metal and full-checkpoint FLUX.3 as hardware and weights become available.
 
 ### Portable CPU inference
 
@@ -123,7 +124,9 @@ The [VNNI kernel](docs/mx330-baseline-and-setup.md#vnni-cache-reuse-and-loop-unr
 
 TAEF2, the original VAE and x2plus share [tiled CPU convolution](docs/encoder-and-vae.md#shared-cpu-convolution-integration). The BLAS path targets 4 MiB per 3×3 tile and copies contiguous rows for stride one with one pixel of padding.
 
-**Next.** Repeat the [automatic threading comparison](docs/mx330-baseline-and-setup.md#low-load-vnni-repeat) on a second CPU. Give INT8 projections and tiled attention separate thread budgets. Respect affinity and explicit settings, and keep process-wide OpenBLAS changes isolated from library callers.
+The Linux FLUX.2 CPU CLI uses [automatic threading](README.md#automatic-cpu-threading). INT8 projections use logical CPUs, while general BLAS and attention workers use physical cores. Concurrent attention workers each use a single BLAS thread. [Integration checks](docs/mx330-baseline-and-setup.md#automatic-cpu-threading-integration)
+
+**Next.** Repeat the [automatic versus manual comparison](docs/mx330-baseline-and-setup.md#low-load-vnni-repeat) on other CPUs, including a desktop with more cores. Check both Quality and Fast.
 
 **Portability.** Validate AVX2 on a physical AVX2-only processor. Evaluate 256-bit AVX-VNNI and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
 

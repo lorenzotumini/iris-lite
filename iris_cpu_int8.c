@@ -2,6 +2,10 @@
  * The caller owns the workspace. No packed weights survive a call. */
 #include "iris_kernels.h"
 
+#ifdef IRIS_CPU_AUTO_THREADS
+int iris_cpu_auto_workers;
+#endif
+
 #if defined(USE_OPENBLAS) && defined(__x86_64__) && \
     ((defined(__clang__) && __clang_major__ >= 12) || __GNUC__ >= 9)
 #include <immintrin.h>
@@ -37,7 +41,7 @@ const char *iris_cpu_int8_name(void) {
     }
 }
 
-enum { GROUP = 64, ROWS = 8, COLS = 32, AVX2_COLS = 8, MAX_THREADS = 32 };
+enum { GROUP = 64, ROWS = 8, COLS = 32, AVX2_COLS = 8, MAX_THREADS = IRIS_CPU_INT8_MAX_THREADS };
 /* One vector per 16 outputs for the offset, then two per four weights. */
 enum { PANEL_VECTORS = 2 + 2 * (GROUP / 4) };
 
@@ -221,6 +225,15 @@ int iris_linear_int8_grouped_cpu(float *out, const float *x, const int8_t *weigh
         : (size_t)k * AVX2_COLS;
     size_t row_bytes = k + (size_t)(k / GROUP) * sizeof(float);
     int threads = openblas_get_num_threads();
+#ifdef IRIS_CPU_AUTO_THREADS
+    if (iris_cpu_auto_workers) {
+        threads = iris_cpu_auto_workers;
+        /* On many-core CPUs the panels alone can exceed the FP32 tile.
+         * Keep room for at least one group of activation rows. */
+        while (threads > 1 && skip + panel_bytes * threads + ROWS * row_bytes > bytes)
+            threads--;
+    }
+#endif
     if (threads < 1) threads = 1;
     if (threads > MAX_THREADS) threads = MAX_THREADS;
     if (threads > n / cols) threads = n / cols;

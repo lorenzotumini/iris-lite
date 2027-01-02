@@ -81,6 +81,13 @@ static void check_backend(void) {
     check(1, 64, 32, 4, 4096);
     check(8, 128, 96, 1, 8192);
     check(37, 128, 160, 3, 16384); /* multiple row chunks, partial last tile */
+#ifdef IRIS_CPU_AUTO_THREADS
+    /* A separate projection budget must still respect the scratch limit. */
+    iris_cpu_auto_workers = IRIS_CPU_INT8_MAX_THREADS;
+    check(9, 64, 1024, 1, 64 * IRIS_INT8_TILE_ROWS * sizeof(float));
+    check(9, 64, 128, 1, 3072);
+    iris_cpu_auto_workers = 0;
+#endif
     check(9, 3072, 64, 4, 3072*256*4);
     check(17, 12288, 96, 4, 12288*256*4);
     /* Double-block text streams, using the shared Klein 4B tile. */
