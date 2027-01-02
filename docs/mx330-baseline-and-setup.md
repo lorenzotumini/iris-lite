@@ -1008,11 +1008,38 @@ projections and attention. Keep the [earlier 15.15 s result](encoder-and-vae.md#
 as a separate measurement. This trial shows the cost of nested
 parallelism, with insufficient evidence for a new best time.
 
-**Decision.** Keep the AVX2 kernel and current defaults. Prioritize a
-controlled repeat with one BLAS thread during attention. OpenBLAS thread
-settings are process-wide, so avoid changing them inside a shared
-library call without isolating other BLAS users. Local scripts, logs
-and images are in `misc/avx-threads-3EGx11` (ignored by Git).
+### Low-load VNNI repeat
+
+On January 2 we repeated the portrait with the same scratch binary
+for both runs. We waited for low background activity before each launch,
+ran automatic selection first and left 24 seconds between generations.
+The control used `--blas-threads 4`, which disables automatic selection.
+
+| Fast 512×512 | Automatic (8 / 4 / 1) | Manual (4 / 4 / 4) |
+|---|---:|---:|
+| Wall time | 14.51 s | 17.83 s |
+| Denoising | 11.43 s | 15.01 s |
+| Single-block input + output projections | 5.63 s | 7.57 s |
+| Single-block attention | 2.50 s | 3.33 s |
+| TAEF2 decode | 1.8 s | 1.8 s |
+| Involuntary context switches | 2,552 | 306,445 |
+| System CPU time across threads | 8.13 s | 41.58 s |
+| Peak RSS | 4.40 GiB | 4.40 GiB |
+
+One-second Windows samples put median CPU use by other measurable
+processes at 2.5% and 1.9%, respectively, excluding WSL, System and
+Idle. Median processor performance was 192% and 204% of nominal.
+Neither run swapped. Only the automatic run incurred major page
+faults (11). Each PNG matched its earlier counterpart byte for byte,
+so the 1.33-level mean RGB difference between settings persisted.
+
+**Decision.** Automatic selection cut wall time by 3.32 s (18.6%) in
+this pair. The lower contention and faster projections make it worth
+testing on a second CPU. One pair cannot establish a typical speedup.
+Keep the AVX2 kernel and current defaults for now. OpenBLAS thread
+settings are process-wide, so isolate changes from other library users.
+Local scripts, logs and images are in `misc/avx-threads-3EGx11`
+(ignored by Git).
 
 ## FP32 matrix operations
 

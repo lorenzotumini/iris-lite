@@ -123,7 +123,7 @@ The [VNNI kernel](docs/mx330-baseline-and-setup.md#vnni-cache-reuse-and-loop-unr
 
 TAEF2, the original VAE and x2plus share [tiled CPU convolution](docs/encoder-and-vae.md#shared-cpu-convolution-integration). The BLAS path targets 4 MiB per 3×3 tile and copies contiguous rows for stride one with one pixel of padding.
 
-**Next.** Validate [automatic CPU threading](docs/mx330-baseline-and-setup.md#avx2-unrolling-and-automatic-cpu-threads) under stable load and on a second CPU. Give INT8 projections and tiled attention separate thread budgets. Respect affinity and explicit settings, and keep process-wide OpenBLAS changes isolated from library callers.
+**Next.** Repeat the [automatic threading comparison](docs/mx330-baseline-and-setup.md#low-load-vnni-repeat) on a second CPU. Give INT8 projections and tiled attention separate thread budgets. Respect affinity and explicit settings, and keep process-wide OpenBLAS changes isolated from library callers.
 
 **Portability.** Validate AVX2 on a physical AVX2-only processor. Evaluate 256-bit AVX-VNNI and Arm NEON dot products independently. Share activation quantization, scratch management and threading. Isolate packing and dot products behind runtime checks. Require a measured benefit over local BLAS before enabling each path.
 
