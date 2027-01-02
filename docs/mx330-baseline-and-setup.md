@@ -19,6 +19,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [VNNI cache reuse and loop unrolling](#vnni-cache-reuse-and-loop-unrolling)
 - [AVX2 unrolling and automatic CPU threads](#avx2-unrolling-and-automatic-cpu-threads)
 - [Automatic CPU threading integration](#automatic-cpu-threading-integration)
+- [Automatic threading in the CUDA CLI](#automatic-threading-in-the-cuda-cli)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -1081,6 +1082,44 @@ with forced AVX2, covering 189 Qwen3, 280 double-block and 160 single-block
 projections. On the MX330 the CUDA build passed all three FLUX.2
 `make test` cases. These were correctness checks. Local logs and outputs
 are in `misc/threads-integrated-NDb1j8` (ignored by Git).
+
+## Automatic threading in the CUDA CLI
+
+We enabled the Linux CPU thread policy in a scratch CUDA/OpenBLAS
+build of `ef3ff26` on the MX330 laptop. The CPU pair used the same
+binary with `--cuda-mode cpu`, first with `--blas-threads 4` and then
+with automatic threading. We repeated the Fast portrait above with
+fresh text encoding, seed 5101, TAEF2 and a 512×512 PNG. We read both
+weight files before each launch. Windows background CPU medians were
+1.4–3.1% and WSL recorded no swap traffic.
+
+| Execution and CPU threads, in run order | Wall (s) | Qwen3 (s) | Denoising (s) |
+|---|---:|---:|---:|
+| CPU, manual four | 18.11 | 0.7 | 15.31 |
+| CPU, automatic | 13.85 | 0.9 | 10.79 |
+| Hybrid, shipped default (eight) | 9.88 | 3.5 | 4.65 |
+| Hybrid, automatic | 8.78 | 2.5 | 4.50 |
+| Hybrid, manual four | 9.30 | 2.5 | 4.44 |
+| Hybrid, automatic | 8.55 | 2.5 | 4.40 |
+| Hybrid, shipped default (eight) | 8.98 | 2.5 | 4.48 |
+
+With CPU execution, automatic threading cut wall time by 23.5% in
+this pair. Involuntary context switches dropped from 439,440 to 2,391.
+Both PNGs matched the respective CPU-only build controls byte for byte.
+The mean RGB difference between thread settings remained 1.33 out of 255.
+
+With `--cuda-mode hybrid`, all five PNGs were identical. CUDA handled
+all 25 attention calls and both block types, with 297.8 MiB peak device
+workspace. The first launch incurred more file I/O. Subsequent in-engine
+generation times were 7.7–7.8 s across settings. The wall-time spread
+does not establish a repeatable hybrid speedup.
+
+**Recommendation.** Apply the CPU policy when the CUDA CLI selects CPU
+execution. Keep hybrid scheduling unchanged. A separate experiment could
+place short-prompt Qwen3 on VNNI while leaving denoising and decode on
+CUDA. Check image differences because the CPU encoder quantizes
+activations. Logs and images are in `misc/cuda-threads-14cG8E` (ignored
+by Git).
 
 ## FP32 matrix operations
 
