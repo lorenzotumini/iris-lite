@@ -17,6 +17,7 @@ This document records the laptop test environment, standalone microbenchmarks, n
 - [Tiled CPU attention](#tiled-cpu-attention)
 - [CPU projection and double-block profile](#cpu-projection-and-double-block-profile)
 - [VNNI cache reuse and loop unrolling](#vnni-cache-reuse-and-loop-unrolling)
+- [AVX2 unrolling and automatic CPU threads](#avx2-unrolling-and-automatic-cpu-threads)
 - [FP32 matrix operations (CPU vs. MX330 vs. Intel Iris Plus)](#fp32-matrix-operations)
 - [Native Windows versus WSL2 transfer latency](#native-windows-versus-wsl2-transfer-latency)
 - [First WSL offload implementation and full-image baseline](#first-wsl-offload-implementation-and-full-image-baseline)
@@ -902,6 +903,116 @@ eight major faults and no WSL swap I/O. Denoising took 13.17 s and
 TAEF2 decode took 5.1 s. This was a correctness check without a paired
 timing control. Local scripts and traces are in `misc/cpu-cache-yr2eHw`
 (ignored by Git).
+
+## AVX2 unrolling and automatic CPU threads
+
+We tested scratch builds of `03ca23f` on the i7-1065G7 under WSL2 on
+AC power. The laptop has four physical cores and eight logical CPUs.
+The AVX2 runs used GCC `-march=haswell`, `OPENBLAS_CORETYPE=Haswell`
+and `IRIS_CPU_INT8=avx2`. This exercises the fallback on a VNNI-capable
+processor. It cannot establish throughput on an AVX2-only processor.
+
+### AVX2 loop
+
+We repeated the [VNNI unrolling experiment](#vnni-cache-reuse-and-loop-unrolling)
+on the AVX2 dot-product loop with the same two 1,072-row Fast captures.
+We used four threads, one warm-up and four measured rounds, reversing
+the order each round. The full FP32 outputs matched byte for byte in
+the warm-up and last round.
+
+| Unroll request | Input median | Output median |
+|---|---:|---:|
+| Current | 614.8 ms | 282.6 ms |
+| 2 | 599.0 ms | 306.0 ms |
+| 4 | 589.5 ms | 285.0 ms |
+| 8 | 580.1 ms | 295.1 ms |
+| 16 | 664.9 ms | 354.7 ms |
+
+GCC emitted identical AVX2 code for the current loop and the 8× request.
+The difference between those rows illustrates run noise. Full unrolling
+lost all eight comparisons. In a separate alternating six-pair check,
+4× won three pairs per shape. Median paired changes were +0.1% for input
+and −0.9% for output. Keep the existing AVX2 loop.
+
+### Where to use more threads
+
+In the stock build, one OpenBLAS setting controls three different kinds
+of parallel work. The INT8 projection workers do their own math, while
+each attention worker calls BLAS twice per query tile. With concurrent
+heads, BLAS can also schedule work internally.
+
+| Median time, 512×512 Fast shapes | Four threads | Eight threads |
+|---|---:|---:|
+| VNNI input projection | 217.8 ms | 166.3 ms |
+| VNNI output projection | 115.1 ms | 93.5 ms |
+| AVX2 input projection | 581.9 ms | 461.7 ms |
+| AVX2 output projection | 304.1 ms | 250.4 ms |
+| Self-attention, 24 heads | 120.7 ms | 464.1 ms |
+
+Projection replays varied the worker count in a single process, with
+four timed calls per VNNI configuration and two for AVX2. Attention used
+six calls per setting in two processes with the thread count set before
+launch. The deterministic attention outputs were identical across 2, 3,
+4, 6 and 8 threads.
+
+In a second sweep we changed the OpenBLAS count at runtime and varied
+the head workers independently. At four head workers, median attention
+times for four, two and one BLAS threads were 262.2, 130.6 and 122.6 ms.
+One BLAS thread changed the result by at most 3.58 × 10⁻⁷ in this replay.
+Two matched four exactly. The startup and runtime sweeps had different
+host loads, so compare settings within each sweep.
+
+### Fast generations and automatic selection
+
+The scratch Linux CLI counted logical CPUs in the process affinity mask
+and distinct physical cores from their sysfs sibling lists. It used the
+logical count for grouped INT8 projections and the physical count for
+OpenBLAS and attention workers, subject to the existing thread limits.
+We then tried capping OpenBLAS at one or two threads during tiled
+attention and restoring the previous setting after the workers joined.
+Startup checks covered a partial affinity mask, two siblings, two separate
+cores, an explicit `OPENBLAS_NUM_THREADS` and a higher-priority
+`--blas-threads` override.
+
+We ran Fast at 512×512 with TAEF2, the same portrait prompt, seed 5101,
+48 text rows and fresh text encoding. We read the transformer and text
+encoder weights before each launch. Each row lists individual runs.
+Counts are INT8 workers / attention head workers / OpenBLAS threads
+during attention. The last column compares decoded RGB against the
+four-thread control for the same backend, on a 0–255 scale.
+
+| Backend and setting | Counts | Wall time (s) | Single-block attention (s) | Mean absolute difference |
+|---|---|---:|---:|---:|
+| VNNI, stock default | 8 / 8 / 8 | 28.87 | 12.91 | 0 |
+| VNNI, `--blas-threads 4` | 4 / 4 / 4 | 22.17, 22.15 | 4.28, 4.48 | 0 |
+| VNNI, `OPENBLAS_NUM_THREADS=4` at launch | 4 / 4 / 4 | 19.83 | 3.74 | 0 |
+| VNNI, automatic | 8 / 4 / 4 | 21.10, 23.80 | 6.08, 8.23 | 0 |
+| VNNI, automatic | 8 / 4 / 2 | 17.85, 24.42 | 3.05, 4.79 | 0 |
+| VNNI, automatic | 8 / 4 / 1 | 16.64, 16.96 | 2.65, 2.78 | 1.33 |
+| AVX2, four threads at launch | 4 / 4 / 4 | 39.44 | 3.44 | 0 |
+| AVX2, automatic | 8 / 4 / 2 | 35.33 | 2.96 | 1.34 |
+| AVX2, automatic | 8 / 4 / 1 | 34.00 | 2.58 | 1.27 |
+
+The stock eight-thread run recorded 4.81 million involuntary context
+switches. The two VNNI runs with one BLAS thread during attention
+recorded 2,355 and 2,774. Their PNGs matched each other. Two BLAS
+threads preserved the VNNI control PNG on both runs. That result did
+not carry over to AVX2. In a separate Haswell attention replay, even
+two BLAS threads changed FP32 values by up to 5.66 × 10⁻⁷ versus four.
+Small rounding differences can grow through subsequent quantized layers.
+
+These are exploratory runs on January 1–2, 2027. Windows background
+load and clock speeds varied, and some runs incurred file I/O. WSL
+reported no swap traffic. The second VNNI 8 / 4 / 2 run slowed in both
+projections and attention. Keep the [earlier 15.15 s result](encoder-and-vae.md#shared-cpu-convolution-integration)
+as a separate measurement. This trial shows the cost of nested
+parallelism, with insufficient evidence for a new best time.
+
+**Decision.** Keep the AVX2 kernel and current defaults. Prioritize a
+controlled repeat with one BLAS thread during attention. OpenBLAS thread
+settings are process-wide, so avoid changing them inside a shared
+library call without isolating other BLAS users. Local scripts, logs
+and images are in `misc/avx-threads-3EGx11` (ignored by Git).
 
 ## FP32 matrix operations
 
