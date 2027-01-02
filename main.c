@@ -20,7 +20,7 @@
  *   -h, --help            Show help
  */
 
-#if defined(__linux__) && defined(USE_OPENBLAS) && !defined(IRIS_DEV) && !defined(_GNU_SOURCE)
+#if defined(__linux__) && defined(USE_OPENBLAS) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
 #include "iris.h"
@@ -217,6 +217,11 @@ static double timer_end(void) {
 static void configure_cpu_threads(void) {
     if (getenv("OPENBLAS_NUM_THREADS") || getenv("OPENBLAS_DEFAULT_NUM_THREADS") ||
         getenv("GOTO_NUM_THREADS") || getenv("OMP_NUM_THREADS")) return;
+
+    /* A CUDA binary can also run entirely on CPU, by request or fallback. */
+    iris_backend_info backend;
+    iris_get_backend_info(&backend);
+    if (backend.gpu_available) return;
 
     cpu_set_t allowed, cores;
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return;

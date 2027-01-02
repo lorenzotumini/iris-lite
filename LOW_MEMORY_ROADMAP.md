@@ -124,7 +124,7 @@ The [VNNI kernel](docs/mx330-baseline-and-setup.md#vnni-cache-reuse-and-loop-unr
 
 TAEF2, the original VAE and x2plus share [tiled CPU convolution](docs/encoder-and-vae.md#shared-cpu-convolution-integration). The BLAS path targets 4 MiB per 3×3 tile and copies contiguous rows for stride one with one pixel of padding.
 
-The Linux FLUX.2 CPU CLI uses [automatic threading](README.md#automatic-cpu-threading). INT8 projections use logical CPUs, while general BLAS and attention workers use physical cores. Concurrent attention workers each use a single BLAS thread. [Integration checks](docs/mx330-baseline-and-setup.md#automatic-cpu-threading-integration)
+The Linux OpenBLAS CLI uses [automatic threading](README.md#automatic-cpu-threading) whenever FLUX.2 runs entirely on CPU, including [CUDA builds in CPU mode](docs/mx330-baseline-and-setup.md#automatic-threading-in-the-cuda-cli). INT8 projections use logical CPUs, while general BLAS and attention workers use physical cores. Concurrent attention workers each use a single BLAS thread. [Integration checks](docs/mx330-baseline-and-setup.md#automatic-cpu-threading-integration)
 
 **Next.** Repeat the [automatic versus manual comparison](docs/mx330-baseline-and-setup.md#low-load-vnni-repeat) on other CPUs, including a desktop with more cores. Check both Quality and Fast.
 
@@ -136,6 +136,7 @@ The Linux FLUX.2 CPU CLI uses [automatic threading](README.md#automatic-cpu-thre
 - **Saved previews.** Retain [predicted latents](docs/encoder-and-vae.md#prediction-integration) so users can decode and save an earlier result on demand.
 - **Small final images.** Compare generating at 384×384 and upscaling the finished image to 512×512 with native three-step Quality. The [progressive trial](docs/mx330-baseline-and-setup.md#progressive-resolution-with-quality) resized latents during sampling.
 - **Distilled text encoder.** Investigate a smaller encoder that reproduces the three Qwen3 hidden states used for 7,680-wide Klein 4B conditioning.
+- **Hybrid prompt encoding.** Check [CPU VNNI with CUDA denoising](docs/encoder-and-vae.md#cpu-qwen3-with-hybrid-cuda-denoising) on more CPU/GPU combinations and Quality images before choosing an automatic policy.
 - **Alternative sampling:** Expand [3-step preset validation](docs/mx330-baseline-and-setup.md#three-step-schedules-for-previews-and-finished-images) to more faces, text, and edits.
 - **Smaller decoders / encoders:** Compare [FLUX.2 small decoder](https://huggingface.co/black-forest-labs/FLUX.2-small-decoder) against TAEF2 on saved latents if textures/lettering need more fidelity.
 - **Offload cutoffs & iGPU:** Profile smaller projections separately; treat Intel Iris Plus / DirectML as a separate backend investigation.

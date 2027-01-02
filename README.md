@@ -747,9 +747,11 @@ kernels behind runtime checks.
 
 ### Automatic CPU threading
 
-The Linux CPU-only CLI (`make blas` or `make blas-portable`, including
-WSL2) selects thread counts after loading a FLUX.2 model. The `Auto threads`
-line shows the settings in use. INT8 projections can use all allowed
+On Linux and WSL2, the OpenBLAS CLI selects thread counts when running
+FLUX.2 entirely on the CPU. This covers `make blas`, `make blas-portable`
+and CUDA builds with OpenBLAS when you select `--cuda-mode cpu` or the
+engine falls back to CPU at startup. The `Auto threads` line shows the
+settings in use. INT8 projections can use all allowed
 logical CPUs, up to 32. General OpenBLAS work and attention workers use
 the physical core count. When attention workers run in parallel, each
 uses one BLAS thread. The CLI respects CPU affinity and the initial
@@ -759,8 +761,8 @@ Use `--blas-threads 4` to set a single thread count manually. Setting
 `OPENBLAS_NUM_THREADS`, `OPENBLAS_DEFAULT_NUM_THREADS`, `GOTO_NUM_THREADS`
 or `OMP_NUM_THREADS` also disables automatic selection. The CLI flag takes
 precedence. If Linux CPU topology is unavailable, Iris keeps the OpenBLAS
-settings. GPU builds and applications using `libiris.a` keep their own
-threading policy.
+settings. Hybrid and device execution and applications using `libiris.a`
+keep their existing threading policy.
 
 Changing the thread count can slightly change the image for a fixed seed.
 See the [laptop comparison](docs/mx330-baseline-and-setup.md#low-load-vnni-repeat).

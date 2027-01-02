@@ -16,7 +16,7 @@
 struct iris_image;
 
 enum { IRIS_CPU_INT8_MAX_THREADS = 32 };
-#if defined(__linux__) && defined(USE_OPENBLAS) && !defined(IRIS_DEV)
+#if defined(__linux__) && defined(USE_OPENBLAS) && (!defined(IRIS_DEV) || defined(IRIS_CUDA_UNIFIED))
 #define IRIS_CPU_AUTO_THREADS
 /* Only the standalone CLI opts in. Zero keeps the caller's BLAS policy. */
 extern int iris_cpu_auto_workers;

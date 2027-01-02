@@ -11,6 +11,7 @@ This document covers Qwen3 prompt encoding, text conditioning, reference encodin
 - [INT8 Qwen3 weights](#int8-qwen3-weights)
   - [CPU VNNI for Qwen3](#cpu-vnni-for-qwen3)
   - [CPU VNNI integration](#cpu-vnni-integration)
+  - [CPU Qwen3 with hybrid CUDA denoising](#cpu-qwen3-with-hybrid-cuda-denoising)
 - [Q6_K gate and up weights in Qwen3](#q6_k-gate-and-up-weights-in-qwen3)
 - [Qwen3 projection profile (MLP chaining dropped)](#qwen3-projection-profile-mlp-chaining-dropped)
 - [Tiled FP32 VAE decode](#tiled-fp32-vae-decode)
@@ -426,6 +427,60 @@ the previous runs, so use the paired exports above to judge encoder speed.
 The GCC and Clang CPU kernel checks and all three FLUX.2 reference
 tests on the CUDA build passed.
 Local comparison images and logs are in `misc/cpu-qwen-KJmIT9`.
+
+### CPU Qwen3 with hybrid CUDA denoising
+
+On January 2, 2027, we compared the usual MX330 hybrid path with an
+experimental build that ran all 189 compact Qwen3 projections on the
+i7-1065G7 using AVX-512 VNNI. Simply bypassing CUDA projection dispatch
+left CPU activations in FP32, as intended for individual hybrid fallbacks.
+That preliminary trial took 3.1–4.2 s for text encoding. The VNNI trial
+explicitly used grouped INT8 activations for the encoder only.
+
+We ran Fast at 512×512 in fresh processes on AC power with the same
+binary, eight OpenBLAS threads and a warm model cache. We reversed the
+order for the second pair. Both paths used CUDA for all 25 attention
+calls, all 25 resident transformer blocks and TAEF2 decode. Peak device
+workspace stayed at 297.8 MiB and host RSS at about 4.16 GiB.
+
+| Prompt and seed | Qwen3 placement | Encoding | Denoising | Wall time including PNG |
+|---|---|---:|---:|---:|
+| Portrait, 5101 (43 tokens) | CPU VNNI | 1.0 s | 4.53 s | 7.58 s |
+| Portrait, 5101 | Hybrid CUDA | 2.7 s | 4.47 s | 9.18 s |
+| Lisbon tram, 5102 (45 tokens) | Hybrid CUDA | 4.1 s | 4.43 s | 10.34 s |
+| Lisbon tram, 5102 | CPU VNNI | 1.5 s | 4.53 s | 8.01 s |
+
+Both pairs used Fast's 48-row context. The mean absolute RGB differences
+were 4.67/255 for the portrait and 13.16/255 for the tram. The face and
+pose stayed close. The poster retained its layout with visible changes
+in the roofs, sky and lettering. Neither version produced legible text.
+WSL recorded no swap traffic. Median background CPU use ranged from
+2.7% to 3.0% across the four runs, with brief spikes. Hybrid text timing
+varied, so treat the savings as observations on this laptop.
+
+In a separate prompt-only check with four BLAS threads, the portrait
+took 2.5 s on hybrid CUDA and 0.8 s on VNNI for Fast. Quality (128 rows)
+took 3.1 s and 1.5 s respectively. Exported FP32 embeddings were finite.
+Relative L2 differences versus hybrid were 0.41% for Fast and 1.10% for
+Quality. We did not render a Quality pair in this trial.
+
+We reproduced the VNNI portrait PNG byte for byte with the regular
+CUDA/OpenBLAS CLI by saving the CPU embeddings and loading them for
+hybrid generation. This workflow uses two processes. The table above
+measures the single-process prototype.
+
+```bash
+model="$HOME/models/iris-lite-fast"
+prompt="Close portrait of a smiling woman with curly dark hair and freckles in a sunlit botanical conservatory, olive linen jacket, shallow depth of field."
+./iris -d "$model" --cuda-mode cpu -p "$prompt" --save-embeddings portrait.f32
+./iris -d "$model" --cuda-mode hybrid -e portrait.f32 --seed 5101 -W 512 -H 512 -o portrait.png
+```
+
+**Decision.** Keep hybrid placement unchanged pending visual review and
+tests on other hardware. The speed advantage applies to fresh prompts.
+Reusing a saved embedding already skips Qwen3. Local logs and an
+interactive image comparison are in `misc/hybrid-qwen-4PGTSG` (ignored
+by Git).
 
 ### Prompt encoding on the MX330
 

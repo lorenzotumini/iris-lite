@@ -1114,12 +1114,15 @@ workspace. The first launch incurred more file I/O. Subsequent in-engine
 generation times were 7.7–7.8 s across settings. The wall-time spread
 does not establish a repeatable hybrid speedup.
 
-**Recommendation.** Apply the CPU policy when the CUDA CLI selects CPU
-execution. Keep hybrid scheduling unchanged. A separate experiment could
-place short-prompt Qwen3 on VNNI while leaving denoising and decode on
-CUDA. Check image differences because the CPU encoder quantizes
-activations. Logs and images are in `misc/cuda-threads-14cG8E` (ignored
-by Git).
+**Integration.** The Linux CUDA CLI with OpenBLAS now applies the policy
+when the active backend reports CPU execution. We verified forced CPU
+mode and automatic fallback with the GPU hidden, as well as manual
+overrides and affinity masks. With the MX330 visible, both automatic
+and forced hybrid mode retained their original thread settings. The
+integrated CPU run took 14.61 s and matched the automatic prototype PNG
+byte for byte. See also the [separate encoder placement experiment](encoder-and-vae.md#cpu-qwen3-with-hybrid-cuda-denoising).
+Trial logs and images are in `misc/cuda-threads-14cG8E` and integration
+logs in `misc/hybrid-qwen-4PGTSG` (ignored by Git).
 
 ## FP32 matrix operations
 
